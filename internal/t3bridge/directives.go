@@ -183,7 +183,7 @@ func ParseDirective(body, reqProject string) Directive {
 				target = strings.TrimSpace(target[3:])
 			}
 			prov, model, effort := parseSwitchTarget(target)
-			if prov != "" || model != "" {
+			if prov != "" || model != "" || effort != "" {
 				d.Kind = DirectiveSwitch
 				d.ThreadID = tid
 				if prov != "" {

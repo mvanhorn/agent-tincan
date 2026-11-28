@@ -962,13 +962,9 @@ func t3SwitchCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			caps, err := mcpCli.Capabilities(cmd.Context())
+			sel, err := t3bridge.ResolveThreadModelSelection(cmd.Context(), mcpCli, tid, provider, model, effort)
 			if err != nil {
-				return err
-			}
-			sel := t3bridge.ResolveModelSelection(caps, provider, model, effort)
-			if sel == nil || sel.Model == "" {
-				return errors.New("could not resolve a matching T3 provider/model; run `tincan t3 models` to see available choices")
+				return fmt.Errorf("%w (run `tincan t3 models` to see available choices)", err)
 			}
 			if _, err := mcpCli.ConfigureThread(cmd.Context(), tid, sel); err != nil {
 				return err

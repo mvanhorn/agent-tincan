@@ -237,6 +237,7 @@ func buildModelSelection(p CapabilityProvider, m CapabilityModel, wantEffort str
 
 func matchEffortOption(opts []CapabilityOption, want string) (key string, val any, ok bool) {
 	effortKeys := []string{"effort", "reasoningEffort", "thought_level", "variant"}
+	candidates := effortFallbackCandidates(want)
 	for _, opt := range opts {
 		isEffort := false
 		for _, ek := range effortKeys {
@@ -248,9 +249,11 @@ func matchEffortOption(opts []CapabilityOption, want string) (key string, val an
 		if !isEffort {
 			continue
 		}
-		for _, v := range opt.Values {
-			if s, ok := v.(string); ok && strings.EqualFold(s, want) {
-				return opt.ID, s, true
+		for _, cand := range candidates {
+			for _, v := range opt.Values {
+				if s, ok := v.(string); ok && strings.EqualFold(s, cand) {
+					return opt.ID, s, true
+				}
 			}
 		}
 		// If T3 did not enumerate values, pass the normalized string through.
@@ -261,6 +264,22 @@ func matchEffortOption(opts []CapabilityOption, want string) (key string, val an
 	return "", nil, false
 }
 
+func effortFallbackCandidates(want string) []string {
+	w := strings.ToLower(strings.TrimSpace(want))
+	switch w {
+	case "max":
+		return []string{"max", "xhigh", "extra_high", "very_high", "high"}
+	case "xhigh":
+		return []string{"xhigh", "max", "high"}
+	case "med":
+		return []string{"med", "medium"}
+	case "minimal", "min":
+		return []string{w, "low"}
+	default:
+		return []string{w}
+	}
+}
+
 // ResolveModelSelection resolves a ModelSelection using live T3 capabilities.
 // Exported so CLI commands (such as `tincan t3 switch`) reuse the exact same
 // alias and effort logic as the bridge.
@@ -268,34 +287,91 @@ func ResolveModelSelection(caps CapabilitiesResult, provider, model, effort stri
 	return pickModelSelectionWithEffort(caps, provider, model, effort)
 }
 
-func (b *Bridge) handleThreadsDirective(ctx context.Context, req envelope.Request, dir Directive) {
-	in := ListThreadsInput{AllProjects: true, Limit: 15}
-	q := strings.ToLower(strings.TrimSpace(dir.Query))
-	switch q {
-	case "", "all":
-	case "running", "active":
-		in.Statuses = []string{"running", "starting", "preparing", "queued", "waiting"}
-	case "unsettled", "open":
-		f := false
-		in.Settled = &f
-	case "settled", "done":
-		tr := true
-		in.Settled = &tr
-	default:
-		if projects, err := b.cfg.T3.ListProjects(ctx); err == nil {
-			if matched, ok := matchProjectRecord(projects, dir.Query); ok {
-				in.ProjectID = matched.ID
-				in.AllProjects = false
+// ResolveThreadModelSelection resolves a ModelSelection for an existing T3
+// thread. When only effort is requested (provider and model are both empty), it
+// reads the thread's current configuration via t3_thread_configure so changing
+// effort preserves the thread's existing provider and model.
+func ResolveThreadModelSelection(ctx context.Context, cli *MCPClient, threadID, provider, model, effort string) (*ModelSelection, error) {
+	wantProv := strings.TrimSpace(provider)
+	wantModel := strings.TrimSpace(model)
+	wantEffort := strings.TrimSpace(effort)
+
+	caps, err := cli.Capabilities(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("read T3 capabilities: %w", err)
+	}
+
+	if wantProv == "" && wantModel == "" {
+		if wantEffort == "" {
+			return nil, fmt.Errorf("specify provider, model, or effort")
+		}
+		cur, err := cli.ConfigureThread(ctx, threadID, nil)
+		if err != nil {
+			return nil, fmt.Errorf("read current configuration of T3 thread %s: %w", threadID, err)
+		}
+		if cur.ModelSelection != nil {
+			wantProv = cur.ModelSelection.InstanceID
+			if wantProv == "" {
+				wantProv = cur.ModelSelection.Provider
 			}
+			wantModel = cur.ModelSelection.Model
+		}
+		if wantProv == "" {
+			wantProv = cur.InstanceID
+			if wantProv == "" {
+				wantProv = cur.Provider
+			}
+		}
+		if wantModel == "" {
+			wantModel = cur.Model
+		}
+		if wantModel == "" {
+			return nil, fmt.Errorf("T3 thread %s did not report its current model; pass provider/model explicitly with effort", threadID)
 		}
 	}
-	if dir.Project != "" && in.ProjectID == "" {
-		if projects, err := b.cfg.T3.ListProjects(ctx); err == nil {
-			if matched, ok := matchProjectRecord(projects, dir.Project); ok {
-				in.ProjectID = matched.ID
-				in.AllProjects = false
-			}
+
+	sel := pickModelSelectionWithEffort(caps, wantProv, wantModel, wantEffort)
+	if sel == nil || sel.Model == "" {
+		return nil, fmt.Errorf("could not resolve model %q (provider %q)", wantModel, wantProv)
+	}
+	return sel, nil
+}
+
+func (b *Bridge) handleThreadsDirective(ctx context.Context, req envelope.Request, dir Directive) {
+	in := ListThreadsInput{AllProjects: true, Limit: 15}
+	var projectTokens []string
+	for tok := range strings.FieldsSeq(dir.Query) {
+		switch strings.ToLower(tok) {
+		case "all":
+		case "running", "active":
+			in.Statuses = []string{"running", "starting", "preparing", "queued", "waiting"}
+		case "unsettled", "open":
+			f := false
+			in.Settled = &f
+		case "settled", "done":
+			tr := true
+			in.Settled = &tr
+		default:
+			projectTokens = append(projectTokens, tok)
 		}
+	}
+	wantProject := strings.TrimSpace(strings.Join(projectTokens, " "))
+	if wantProject == "" {
+		wantProject = strings.TrimSpace(dir.Project)
+	}
+	if wantProject != "" {
+		projects, err := b.cfg.T3.ListProjects(ctx)
+		if err != nil {
+			_, _ = b.cfg.Relay.Reply(ctx, req.ID, fmt.Sprintf("Failed to list T3 projects for filter %q: %v", wantProject, err), envelope.StatusFailed)
+			return
+		}
+		matched, ok := matchProjectRecord(projects, wantProject)
+		if !ok {
+			_, _ = b.cfg.Relay.Reply(ctx, req.ID, fmt.Sprintf("No T3 project matched %q.", wantProject), envelope.StatusAnswered)
+			return
+		}
+		in.ProjectID = matched.ID
+		in.AllProjects = false
 	}
 	threads, err := b.cfg.T3.ListThreads(ctx, in)
 	if err != nil {
@@ -382,13 +458,9 @@ func FormatCapabilitiesSummary(caps CapabilitiesResult) string {
 }
 
 func (b *Bridge) handleSwitchDirective(ctx context.Context, req envelope.Request, dir Directive) {
-	sel, capsErr := b.resolveDirectiveModel(ctx, dir.Provider, dir.Model, dir.Effort, false)
-	if sel == nil {
-		msg := fmt.Sprintf("Could not resolve model %q (provider %q).", dir.Model, dir.Provider)
-		if capsErr != nil {
-			msg += fmt.Sprintf(" (orchestrator_capabilities failed: %v)", capsErr)
-		}
-		_, _ = b.cfg.Relay.Reply(ctx, req.ID, msg, envelope.StatusFailed)
+	sel, err := ResolveThreadModelSelection(ctx, b.cfg.T3, dir.ThreadID, dir.Provider, dir.Model, dir.Effort)
+	if err != nil {
+		_, _ = b.cfg.Relay.Reply(ctx, req.ID, fmt.Sprintf("Failed to resolve switch for T3 thread %s: %v", dir.ThreadID, err), envelope.StatusFailed)
 		return
 	}
 	res, err := b.cfg.T3.ConfigureThread(ctx, dir.ThreadID, sel)
@@ -437,13 +509,16 @@ func (b *Bridge) handleForkDirective(ctx context.Context, req envelope.Request, 
 	}
 	switchedInfo := ""
 	if dir.Provider != "" || dir.Model != "" || dir.Effort != "" {
-		if sel, _ := b.resolveDirectiveModel(ctx, dir.Provider, dir.Model, dir.Effort, false); sel != nil {
-			if _, cfgErr := b.cfg.T3.ConfigureThread(ctx, newTID, sel); cfgErr != nil {
-				b.cfg.Logger.Printf("t3 bridge: configure forked thread %s failed: %v", newTID, cfgErr)
-			} else {
-				switchedInfo = fmt.Sprintf(" on %s (%s)", sel.Model, sel.InstanceID)
-			}
+		sel, err := ResolveThreadModelSelection(ctx, b.cfg.T3, newTID, dir.Provider, dir.Model, dir.Effort)
+		if err != nil {
+			_, _ = b.cfg.Relay.Reply(ctx, req.ID, fmt.Sprintf("Forked T3 thread %s -> %s, but failed to resolve requested model/effort: %v (prompt not sent).", dir.ThreadID, threadDisplay(newTID, newLink), err), envelope.StatusFailed)
+			return
 		}
+		if _, cfgErr := b.cfg.T3.ConfigureThread(ctx, newTID, sel); cfgErr != nil {
+			_, _ = b.cfg.Relay.Reply(ctx, req.ID, fmt.Sprintf("Forked T3 thread %s -> %s, but failed to switch it to %s: %v (prompt not sent).", dir.ThreadID, threadDisplay(newTID, newLink), sel.Model, cfgErr), envelope.StatusFailed)
+			return
+		}
+		switchedInfo = fmt.Sprintf(" on %s (%s)", sel.Model, sel.InstanceID)
 	}
 	if strings.TrimSpace(dir.Message) == "" {
 		_, _ = b.cfg.Relay.Reply(ctx, req.ID, fmt.Sprintf("Forked T3 thread %s -> %s%s.", dir.ThreadID, threadDisplay(newTID, newLink), switchedInfo), envelope.StatusAnswered)
@@ -546,6 +621,9 @@ func (b *Bridge) pollExternalRouteReplies(ctx context.Context) {
 		}
 		if latest.DeliveredGen >= gen {
 			_ = ext.AckReplies(ctx, nil, envelope.ReplyAck{ID: rt.RequestID, Generation: res.Reply.Generation})
+			if isTerminalExternalStatus(res.Status) {
+				_ = b.cfg.Routes.MarkInlineDone(rt.RequestID)
+			}
 			continue
 		}
 
@@ -562,8 +640,15 @@ func (b *Bridge) pollExternalRouteReplies(ctx context.Context) {
 			continue
 		}
 		_ = b.cfg.Routes.MarkDelivered(rt.RequestID, gen)
+		if isTerminalExternalStatus(res.Status) {
+			_ = b.cfg.Routes.MarkInlineDone(rt.RequestID)
+		}
 		_ = ext.AckReplies(ctx, nil, envelope.ReplyAck{ID: rt.RequestID, Generation: res.Reply.Generation})
 	}
+}
+
+func isTerminalExternalStatus(st envelope.Status) bool {
+	return st.Terminal() || st == envelope.StatusCancelled || st == envelope.StatusExpired
 }
 
 func (b *Bridge) externalRelayFor(cfgPath string) (ExternalReplyClient, error) {

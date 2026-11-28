@@ -39,6 +39,7 @@ type DispatchedAsk struct {
 	IgnoreRunID      string    `json:"ignore_run_id,omitempty"`
 	Sending          bool      `json:"sending,omitempty"`
 	PendingSendBody  string    `json:"pending_send_body,omitempty"`
+	PendingSendMode  string    `json:"pending_send_mode,omitempty"`
 	PendingRequestID string    `json:"pending_request_id,omitempty"`
 	AnsweredCount    int       `json:"answered_count,omitempty"`
 	PermissionNoted  bool      `json:"permission_noted,omitempty"`
@@ -230,8 +231,11 @@ func (r *RouteStore) RecordOutbound(rt OutboundRoute) error {
 	})
 }
 
-// PendingExternalRoutes returns active undelivered routes whose originating
+// PendingExternalRoutes returns active non-terminal routes whose originating
 // agent config differs from ownAgent (e.g. claude-code or codex inside T3).
+// Routes with DeliveredGen > 0 remain eligible until marked InlineDone (when a
+// terminal reply is delivered) so follow-up generations after needs_input still
+// wake the originating T3 thread.
 func (r *RouteStore) PendingExternalRoutes(ownAgent string) ([]OutboundRoute, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -242,7 +246,7 @@ func (r *RouteStore) PendingExternalRoutes(ownAgent string) ([]OutboundRoute, er
 			return err
 		}
 		for _, rt := range d.Routes {
-			if rt.Notice || rt.InlineDone || rt.DeliveredGen > 0 || rt.ThreadID == "" || rt.FromConfig == "" {
+			if rt.Notice || rt.InlineDone || rt.ThreadID == "" || rt.FromConfig == "" {
 				continue
 			}
 			if ownAgent != "" && rt.FromAgent == ownAgent {

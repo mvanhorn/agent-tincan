@@ -250,7 +250,7 @@ func (b *Bridge) recoverOneSend(ctx context.Context, ask DispatchedAsk) {
 
 	if ask.PendingSendBody != "" {
 		clientReqID := "tincan-send-" + ask.RequestID
-		if err := b.cfg.T3.SendThreadMessage(ctx, ask.ThreadID, ask.PendingSendBody, clientReqID); err != nil {
+		if err := b.cfg.T3.SendThreadMessageWithMode(ctx, ask.ThreadID, ask.PendingSendBody, ask.PendingSendMode, clientReqID); err != nil {
 			if isThreadGoneError(err) {
 				_ = b.cfg.State.Update(func(d *StateData) error {
 					delete(d.Asks, ask.RequestID)
@@ -267,6 +267,7 @@ func (b *Bridge) recoverOneSend(ctx context.Context, ask DispatchedAsk) {
 		if c, ok := d.Asks[ask.RequestID]; ok {
 			c.Sending = false
 			c.PendingSendBody = ""
+			c.PendingSendMode = ""
 			c.UpdatedAt = b.cfg.Now().UTC()
 			d.Asks[ask.RequestID] = c
 		}
@@ -761,10 +762,24 @@ func (b *Bridge) handleSendDirective(ctx context.Context, req envelope.Request, 
 		return
 	}
 	defer b.releaseSend(req.ID)
+	// Optional pre-send model/provider/effort switch when headers accompany thread:/send/steer/queue.
+	// Run and verify this BEFORE persisting Sending=true or sending the prompt so a
+	// failed switch never runs the prompt on the wrong model.
+	if dir.Provider != "" || dir.Model != "" || dir.Effort != "" {
+		sel, err := ResolveThreadModelSelection(ctx, b.cfg.T3, dir.ThreadID, dir.Provider, dir.Model, dir.Effort)
+		if err != nil {
+			_, _ = b.cfg.Relay.Reply(ctx, req.ID, fmt.Sprintf("Failed to resolve requested model/effort for T3 thread %s: %v (message not sent).", dir.ThreadID, err), envelope.StatusFailed)
+			return
+		}
+		if _, cfgErr := b.cfg.T3.ConfigureThread(ctx, dir.ThreadID, sel); cfgErr != nil {
+			_, _ = b.cfg.Relay.Reply(ctx, req.ID, fmt.Sprintf("Failed to switch T3 thread %s to %s: %v (message not sent).", dir.ThreadID, sel.Model, cfgErr), envelope.StatusFailed)
+			return
+		}
+	}
 	// Capture the prior run id (best-effort) and register the ask with
-	// Sending=true + IgnoreRunID BEFORE calling SendThreadMessage so:
+	// Sending=true + IgnoreRunID BEFORE calling SendThreadMessageWithMode so:
 	// (a) an in-flight previous run settling cannot answer this new ask, and
-	// (b) once SendThreadMessage succeeds and Sending clears, recheckThread
+	// (b) once SendThreadMessageWithMode succeeds and Sending clears, recheckThread
 	// catches any fast new run that settled before Sending cleared.
 	prevTR, _ := b.cfg.T3.ReadThread(ctx, dir.ThreadID, 1)
 	prevRunID := latestRunID(prevTR)
@@ -778,6 +793,7 @@ func (b *Bridge) handleSendDirective(ctx context.Context, req envelope.Request, 
 			IgnoreRunID:     prevRunID,
 			Sending:         true,
 			PendingSendBody: dir.Message,
+			PendingSendMode: dir.SendMode,
 			CreatedAt:       now,
 			UpdatedAt:       now,
 		}
@@ -785,14 +801,6 @@ func (b *Bridge) handleSendDirective(ctx context.Context, req envelope.Request, 
 	}); err != nil {
 		_, _ = b.cfg.Relay.Reply(ctx, req.ID, fmt.Sprintf("Failed to record ask state for T3 thread %s: %v", dir.ThreadID, err), envelope.StatusFailed)
 		return
-	}
-	// Optional pre-send model/provider/effort switch when headers accompany thread:/send/steer/queue.
-	if dir.Provider != "" || dir.Model != "" || dir.Effort != "" {
-		if sel, _ := b.resolveDirectiveModel(ctx, dir.Provider, dir.Model, dir.Effort, false); sel != nil {
-			if _, cfgErr := b.cfg.T3.ConfigureThread(ctx, dir.ThreadID, sel); cfgErr != nil {
-				b.cfg.Logger.Printf("t3 bridge: pre-send configure thread %s failed: %v", dir.ThreadID, cfgErr)
-			}
-		}
 	}
 	clientReqID := "tincan-send-" + req.ID
 	if err := b.cfg.T3.SendThreadMessageWithMode(ctx, dir.ThreadID, dir.Message, dir.SendMode, clientReqID); err != nil {
@@ -807,6 +815,7 @@ func (b *Bridge) handleSendDirective(ctx context.Context, req envelope.Request, 
 		if a, ok := d.Asks[req.ID]; ok {
 			a.Sending = false
 			a.PendingSendBody = ""
+			a.PendingSendMode = ""
 			a.UpdatedAt = b.cfg.Now().UTC()
 			d.Asks[req.ID] = a
 		}
