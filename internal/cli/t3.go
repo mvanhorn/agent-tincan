@@ -162,7 +162,7 @@ pass --token-file <path>.`,
 }
 
 func t3ServeCmd() *cobra.Command {
-	var configPath, t3URL, t3HomeFlag, defaultProject string
+	var configPath, t3URL, t3HomeFlag, defaultProject, defaultProvider, defaultModel string
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Run the T3 Code bridge service (relay <-> T3 Code /mcp + SEP-3415 events)",
@@ -212,13 +212,15 @@ func t3ServeCmd() *cobra.Command {
 			routes := t3bridge.NewRouteStore(t3bridge.RoutesPathForConfig(cfgPath))
 			logger := log.New(cmd.ErrOrStderr(), serviceStamp(), 0)
 			br, err := t3bridge.NewBridge(t3bridge.Config{
-				Relay:          r,
-				T3:             mcpCli,
-				State:          state,
-				Routes:         routes,
-				DefaultProject: defaultProject,
-				Logger:         logger,
-				LateReplyGrace: 5 * time.Second,
+				Relay:           r,
+				T3:              mcpCli,
+				State:           state,
+				Routes:          routes,
+				DefaultProject:  defaultProject,
+				DefaultProvider: defaultProvider,
+				DefaultModel:    defaultModel,
+				Logger:          logger,
+				LateReplyGrace:  5 * time.Second,
 			})
 			if err != nil {
 				return err
@@ -238,6 +240,8 @@ func t3ServeCmd() *cobra.Command {
 	cmd.Flags().StringVar(&t3URL, "t3-url", "", "T3 Code server origin (default: discovered from server-runtime.json)")
 	cmd.Flags().StringVar(&t3HomeFlag, "t3-home", "", "T3 Code data directory (default: $T3CODE_HOME, else ~/.t3)")
 	cmd.Flags().StringVar(&defaultProject, "default-project", "", "default T3 project title or folder basename for asks without a project")
+	cmd.Flags().StringVar(&defaultProvider, "default-provider", "", "default T3 provider instance or driver (e.g. claudeAgent, codex, antigravity) for launched threads")
+	cmd.Flags().StringVar(&defaultModel, "default-model", "", "default T3 model id for launched threads (default: auto-selected from orchestrator_capabilities)")
 	return cmd
 }
 

@@ -59,6 +59,8 @@ type Config struct {
 	State             *StateStore
 	Routes            *RouteStore
 	DefaultProject    string
+	DefaultProvider   string
+	DefaultModel      string
 	Logger            *log.Logger
 	PollHold          time.Duration
 	LateReplyGrace    time.Duration
@@ -778,6 +780,7 @@ func (b *Bridge) handleSendDirective(ctx context.Context, req envelope.Request, 
 func (b *Bridge) handleLaunchDirective(ctx context.Context, req envelope.Request, dir Directive) {
 	// Resolve project (guests are always forced to isolated Scratch).
 	projectID := ""
+	projectHasDefaultModel := false
 	scratch := true
 	if !req.FromGuest {
 		wantProj := dir.Project
@@ -788,12 +791,15 @@ func (b *Bridge) handleLaunchDirective(ctx context.Context, req envelope.Request
 			projects, err := b.cfg.T3.ListProjects(ctx)
 			if err != nil {
 				b.cfg.Logger.Printf("t3 bridge: list projects failed (falling back to Scratch): %v", err)
-			} else if matched := matchProject(projects, wantProj); matched != "" {
-				projectID = matched
+			} else if matched, ok := matchProjectRecord(projects, wantProj); ok {
+				projectID = matched.ID
+				projectHasDefaultModel = matched.DefaultModelSelection != nil && matched.DefaultModelSelection.Model != ""
 				scratch = false
 			}
 		}
 	}
+
+	modelSel := b.resolveLaunchModel(ctx, projectHasDefaultModel)
 
 	var uploaded []T3AttachmentRef
 	for _, att := range req.Attachments {
@@ -832,6 +838,7 @@ func (b *Bridge) handleLaunchDirective(ctx context.Context, req envelope.Request
 		Message:         prompt,
 		ProjectID:       projectID,
 		Scratch:         scratch,
+		ModelSelection:  modelSel,
 		ClientRequestID: "tincan-ask-" + req.ID,
 		Attachments:     uploaded,
 	})
@@ -1394,22 +1401,114 @@ func (b *Bridge) markAskDone(reqID string) {
 	})
 }
 
-func matchProject(projects []T3Project, query string) string {
+func matchProjectRecord(projects []T3Project, query string) (T3Project, bool) {
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" {
-		return ""
+		return T3Project{}, false
 	}
 	for _, p := range projects {
 		if strings.ToLower(p.ID) == q || strings.ToLower(strings.TrimSpace(p.Title)) == q {
-			return p.ID
+			return p, true
 		}
 	}
 	for _, p := range projects {
 		if p.WorkspaceRoot != "" && strings.ToLower(filepath.Base(p.WorkspaceRoot)) == q {
-			return p.ID
+			return p, true
 		}
 	}
-	return ""
+	return T3Project{}, false
+}
+
+// resolveLaunchModel picks modelSelection for external t3_thread_launch calls.
+// External callers have no parent thread to inherit a model from, so T3 Code
+// rejects Scratch or projects with defaultModelSelection == null unless
+// modelSelection is supplied.
+func (b *Bridge) resolveLaunchModel(ctx context.Context, projectHasDefault bool) *ModelSelection {
+	wantProv := strings.TrimSpace(b.cfg.DefaultProvider)
+	wantModel := strings.TrimSpace(b.cfg.DefaultModel)
+	if wantProv == "" && wantModel == "" && projectHasDefault {
+		return nil
+	}
+	caps, err := b.cfg.T3.Capabilities(ctx)
+	if err != nil {
+		if wantModel != "" {
+			return &ModelSelection{Provider: wantProv, Model: wantModel}
+		}
+		return nil
+	}
+	return pickModelSelection(caps, wantProv, wantModel)
+}
+
+func pickModelSelection(caps CapabilitiesResult, wantProv, wantModel string) *ModelSelection {
+	// If an explicit provider/instance was requested, match it first.
+	if wantProv != "" {
+		q := strings.ToLower(wantProv)
+		for _, p := range caps.Providers {
+			if !p.CanRunChildTask {
+				continue
+			}
+			if strings.ToLower(p.ProviderInstanceID) == q || strings.ToLower(p.DriverKind) == q {
+				model := wantModel
+				if model == "" && len(p.Models) > 0 {
+					model = p.Models[0].ID
+				}
+				if model != "" {
+					return &ModelSelection{
+						Provider:   p.DriverKind,
+						InstanceID: p.ProviderInstanceID,
+						Model:      model,
+					}
+				}
+			}
+		}
+		if wantModel != "" {
+			return &ModelSelection{Provider: wantProv, Model: wantModel}
+		}
+		return nil
+	}
+
+	// If an explicit model was requested without a provider, find the enabled provider offering it.
+	if wantModel != "" {
+		for _, p := range caps.Providers {
+			if !p.CanRunChildTask {
+				continue
+			}
+			for _, m := range p.Models {
+				if m.ID == wantModel {
+					return &ModelSelection{
+						Provider:   p.DriverKind,
+						InstanceID: p.ProviderInstanceID,
+						Model:      m.ID,
+					}
+				}
+			}
+		}
+		return &ModelSelection{Model: wantModel}
+	}
+
+	// Auto-select from enabled providers in a predictable order.
+	preferredDrivers := []string{"claudeAgent", "codex", "antigravity", "opencode"}
+	for _, drv := range preferredDrivers {
+		for _, p := range caps.Providers {
+			if p.CanRunChildTask && p.DriverKind == drv && len(p.Models) > 0 {
+				return &ModelSelection{
+					Provider:   p.DriverKind,
+					InstanceID: p.ProviderInstanceID,
+					Model:      p.Models[0].ID,
+				}
+			}
+		}
+	}
+	for _, p := range caps.Providers {
+		if p.CanRunChildTask && len(p.Models) > 0 {
+			return &ModelSelection{
+				Provider:   p.DriverKind,
+				InstanceID: p.ProviderInstanceID,
+				Model:      p.Models[0].ID,
+			}
+		}
+	}
+	return nil
 }
 
 func makeThreadTitle(from, body string) string {

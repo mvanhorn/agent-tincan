@@ -794,3 +794,52 @@ func TestBridgeRecoversInterruptedSendAndDedupsRecheckWatchNotices(t *testing.T)
 		t.Fatalf("expected recovered ask reply, got %+v", grokIn.Replies)
 	}
 }
+
+func TestPickModelSelection(t *testing.T) {
+	caps := CapabilitiesResult{
+		Providers: []CapabilityProvider{
+			{
+				ProviderInstanceID: "cursor",
+				DriverKind:         "cursor",
+				CanRunChildTask:    false,
+				Models:             []CapabilityModel{{ID: "cursor-1"}},
+			},
+			{
+				ProviderInstanceID: "antigravity",
+				DriverKind:         "antigravity",
+				CanRunChildTask:    true,
+				Models:             []CapabilityModel{{ID: "gemini-4-neon"}},
+			},
+			{
+				ProviderInstanceID: "claude-gmail",
+				DriverKind:         "claudeAgent",
+				CanRunChildTask:    true,
+				Models:             []CapabilityModel{{ID: "claude-opus-5-5"}, {ID: "claude-sonnet-5-5"}},
+			},
+			{
+				ProviderInstanceID: "codex",
+				DriverKind:         "codex",
+				CanRunChildTask:    true,
+				Models:             []CapabilityModel{{ID: "gpt-6.2-sol"}},
+			},
+		},
+	}
+
+	// Auto-select prefers enabled claudeAgent first and skips disabled providers.
+	auto := pickModelSelection(caps, "", "")
+	if auto == nil || auto.Provider != "claudeAgent" || auto.InstanceID != "claude-gmail" || auto.Model != "claude-opus-5-5" {
+		t.Fatalf("auto pick = %+v", auto)
+	}
+
+	// Explicit provider instance without model selects that provider's first model.
+	byProv := pickModelSelection(caps, "antigravity", "")
+	if byProv == nil || byProv.Provider != "antigravity" || byProv.InstanceID != "antigravity" || byProv.Model != "gemini-4-neon" {
+		t.Fatalf("provider pick = %+v", byProv)
+	}
+
+	// Explicit model without provider resolves its owning enabled provider.
+	byModel := pickModelSelection(caps, "", "gpt-6.2-sol")
+	if byModel == nil || byModel.Provider != "codex" || byModel.InstanceID != "codex" || byModel.Model != "gpt-6.2-sol" {
+		t.Fatalf("model pick = %+v", byModel)
+	}
+}

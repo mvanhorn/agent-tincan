@@ -47,18 +47,24 @@ func TestOnboardKindT3Code(t *testing.T) {
 
 func TestT3ServicePlistAndSystemd(t *testing.T) {
 	plist := t3ServicePlist(t3ServiceOptions{
-		binary:      "/Users/test/bin/tincan",
-		config:      "/Users/test/.config/tincan/t3.json",
-		path:        "/usr/local/bin:/usr/bin",
-		home:        "/Users/test",
-		t3URL:       "http://127.0.0.1:3773",
-		defaultProj: "agent-tincan & co",
+		binary:          "/Users/test/bin/tincan",
+		config:          "/Users/test/.config/tincan/t3.json",
+		path:            "/usr/local/bin:/usr/bin",
+		home:            "/Users/test",
+		t3URL:           "http://127.0.0.1:3773",
+		defaultProj:     "agent-tincan & co",
+		defaultProvider: "claudeAgent",
+		defaultModel:    "claude-sonnet-5-5",
 	})
 	for _, want := range []string{
 		"<string>com.agenttincan.t3</string>",
 		"<string>serve</string>",
 		"<string>--t3-url</string>",
 		"<string>agent-tincan &amp; co</string>",
+		"<string>--default-provider</string>",
+		"<string>claudeAgent</string>",
+		"<string>--default-model</string>",
+		"<string>claude-sonnet-5-5</string>",
 		"tincan-t3.log",
 	} {
 		if !strings.Contains(plist, want) {

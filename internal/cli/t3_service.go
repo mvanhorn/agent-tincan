@@ -17,8 +17,9 @@ import (
 const t3ServiceLabel = "com.agenttincan.t3"
 
 type t3ServiceOptions struct {
-	binary, config, path, home string
-	t3URL, t3Home, defaultProj string
+	binary, config, path, home    string
+	t3URL, t3Home, defaultProj    string
+	defaultProvider, defaultModel string
 }
 
 func t3ServicePlist(o t3ServiceOptions) string {
@@ -31,6 +32,12 @@ func t3ServicePlist(o t3ServiceOptions) string {
 	}
 	if o.defaultProj != "" {
 		args = append(args, "--default-project", o.defaultProj)
+	}
+	if o.defaultProvider != "" {
+		args = append(args, "--default-provider", o.defaultProvider)
+	}
+	if o.defaultModel != "" {
+		args = append(args, "--default-model", o.defaultModel)
 	}
 	var a strings.Builder
 	for _, s := range args {
@@ -85,6 +92,12 @@ func t3ServiceSystemd(o t3ServiceOptions) string {
 	if o.defaultProj != "" {
 		args = append(args, "--default-project", shellQuote(o.defaultProj))
 	}
+	if o.defaultProvider != "" {
+		args = append(args, "--default-provider", shellQuote(o.defaultProvider))
+	}
+	if o.defaultModel != "" {
+		args = append(args, "--default-model", shellQuote(o.defaultModel))
+	}
 	return fmt.Sprintf(`[Unit]
 Description=Agent Tincan T3 Code bridge
 After=network-online.target
@@ -102,7 +115,7 @@ WantedBy=default.target
 }
 
 func t3InstallCmd() *cobra.Command {
-	var configPath, binary, t3URL, t3HomeFlag, defaultProj string
+	var configPath, binary, t3URL, t3HomeFlag, defaultProj, defaultProvider, defaultModel string
 	var wireProviders, overrideShared, start bool
 	cmd := &cobra.Command{
 		Use:   "install",
@@ -174,13 +187,15 @@ Join the t3 teammate and authorize with T3 Code first:
 				pathEnv = "/usr/bin:/bin:/usr/sbin:/sbin"
 			}
 			opts := t3ServiceOptions{
-				binary:      binary,
-				config:      cfgPath,
-				path:        pathEnv,
-				home:        home,
-				t3URL:       t3URL,
-				t3Home:      t3HomeFlag,
-				defaultProj: defaultProj,
+				binary:          binary,
+				config:          cfgPath,
+				path:            pathEnv,
+				home:            home,
+				t3URL:           t3URL,
+				t3Home:          t3HomeFlag,
+				defaultProj:     defaultProj,
+				defaultProvider: defaultProvider,
+				defaultModel:    defaultModel,
 			}
 
 			switch runtime.GOOS {
@@ -233,6 +248,8 @@ Join the t3 teammate and authorize with T3 Code first:
 	cmd.Flags().StringVar(&t3URL, "t3-url", "", "T3 Code server origin (default: discovered from server-runtime.json)")
 	cmd.Flags().StringVar(&t3HomeFlag, "t3-home", "", "T3 Code data directory (default: $T3CODE_HOME, else ~/.t3)")
 	cmd.Flags().StringVar(&defaultProj, "default-project", "", "default T3 project title or folder basename for asks without a project")
+	cmd.Flags().StringVar(&defaultProvider, "default-provider", "", "default T3 provider instance or driver for launched threads")
+	cmd.Flags().StringVar(&defaultModel, "default-model", "", "default T3 model id for launched threads (default: auto-selected from orchestrator_capabilities)")
 	cmd.Flags().BoolVar(&wireProviders, "wire-providers", true, "add agent-tincan to unconfigured T3 provider MCP configs")
 	cmd.Flags().BoolVar(&overrideShared, "override-shared", false, "also repoint shared configs (e.g. ~/.claude.json, ~/.codex/config.toml) that already have another agent-tincan entry")
 	cmd.Flags().BoolVar(&start, "start", false, "load/restart the launchd service right away (macOS)")
