@@ -43,6 +43,15 @@ tincan t3 install --config ~/.config/tincan/t3.json --start
 
 On macOS this writes `~/Library/LaunchAgents/com.agenttincan.t3.plist` (logging to `~/Library/Logs/tincan-t3.log`) and loads it. On Linux it writes `~/.config/systemd/user/tincan-t3.service`. Pass `--wire-providers=false` to skip editing provider MCP configs, or `--override-shared` to repoint shared `~/.claude.json` / `~/.codex/config.toml` entries to `t3.json`.
 
+Model selection for launched threads: external `t3_thread_launch` calls have no parent thread to inherit a model from. When an ask targets Scratch or a T3 project with no `defaultModelSelection`, `tincan t3 serve` queries `orchestrator_capabilities` and automatically selects the first enabled provider and model (`claudeAgent`, then `codex`, `antigravity`, `opencode`, or any other enabled provider). When the target project already defines a `defaultModelSelection`, the bridge lets T3 Code use it unless you set `--default-provider` or `--default-model` on `tincan t3 install` or `tincan t3 serve`, which override project defaults:
+
+```bash
+tincan t3 install --config ~/.config/tincan/t3.json --default-provider claudeAgent --default-model claude-sonnet-5-5 --start
+tincan t3 serve --config ~/.config/tincan/t3.json --default-provider codex --default-model gpt-6.2-sol
+```
+
+`--default-provider` matches an exact T3 provider instance ID first (such as `claude-gmail` or `claudeAgent`) before falling back to driver kind.
+
 5. Check everything with:
 
 ```bash

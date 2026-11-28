@@ -799,7 +799,7 @@ func (b *Bridge) handleLaunchDirective(ctx context.Context, req envelope.Request
 		}
 	}
 
-	modelSel := b.resolveLaunchModel(ctx, projectHasDefaultModel)
+	modelSel, capsErr := b.resolveLaunchModel(ctx, projectHasDefaultModel)
 
 	var uploaded []T3AttachmentRef
 	for _, att := range req.Attachments {
@@ -843,7 +843,11 @@ func (b *Bridge) handleLaunchDirective(ctx context.Context, req envelope.Request
 		Attachments:     uploaded,
 	})
 	if err != nil {
-		_, _ = b.cfg.Relay.Reply(ctx, req.ID, fmt.Sprintf("Failed to launch T3 thread: %v", err), envelope.StatusFailed)
+		msg := fmt.Sprintf("Failed to launch T3 thread: %v", err)
+		if capsErr != nil {
+			msg += fmt.Sprintf(" (orchestrator_capabilities lookup also failed: %v)", capsErr)
+		}
+		_, _ = b.cfg.Relay.Reply(ctx, req.ID, msg, envelope.StatusFailed)
 		return
 	}
 	threadID := res.ResolvedThreadID()
@@ -1423,41 +1427,55 @@ func matchProjectRecord(projects []T3Project, query string) (T3Project, bool) {
 // External callers have no parent thread to inherit a model from, so T3 Code
 // rejects Scratch or projects with defaultModelSelection == null unless
 // modelSelection is supplied.
-func (b *Bridge) resolveLaunchModel(ctx context.Context, projectHasDefault bool) *ModelSelection {
+func (b *Bridge) resolveLaunchModel(ctx context.Context, projectHasDefault bool) (*ModelSelection, error) {
 	wantProv := strings.TrimSpace(b.cfg.DefaultProvider)
 	wantModel := strings.TrimSpace(b.cfg.DefaultModel)
 	if wantProv == "" && wantModel == "" && projectHasDefault {
-		return nil
+		return nil, nil
 	}
 	caps, err := b.cfg.T3.Capabilities(ctx)
 	if err != nil {
+		b.cfg.Logger.Printf("t3 bridge: orchestrator_capabilities lookup failed: %v", err)
 		if wantModel != "" {
-			return &ModelSelection{Provider: wantProv, Model: wantModel}
+			return &ModelSelection{Provider: wantProv, Model: wantModel}, nil
 		}
-		return nil
+		return nil, err
 	}
-	return pickModelSelection(caps, wantProv, wantModel)
+	return pickModelSelection(caps, wantProv, wantModel), nil
 }
 
 func pickModelSelection(caps CapabilitiesResult, wantProv, wantModel string) *ModelSelection {
-	// If an explicit provider/instance was requested, match it first.
+	// If an explicit provider/instance was requested, match an exact
+	// providerInstanceId first before falling back to driverKind so a driver
+	// with multiple accounts (e.g. claude-gmail and claudeAgent) always picks
+	// the requested instance.
 	if wantProv != "" {
 		q := strings.ToLower(wantProv)
-		for _, p := range caps.Providers {
-			if !p.CanRunChildTask {
-				continue
+		selectFrom := func(p CapabilityProvider) *ModelSelection {
+			model := wantModel
+			if model == "" && len(p.Models) > 0 {
+				model = p.Models[0].ID
 			}
-			if strings.ToLower(p.ProviderInstanceID) == q || strings.ToLower(p.DriverKind) == q {
-				model := wantModel
-				if model == "" && len(p.Models) > 0 {
-					model = p.Models[0].ID
+			if model == "" {
+				return nil
+			}
+			return &ModelSelection{
+				Provider:   p.DriverKind,
+				InstanceID: p.ProviderInstanceID,
+				Model:      model,
+			}
+		}
+		for _, p := range caps.Providers {
+			if p.CanRunChildTask && strings.ToLower(p.ProviderInstanceID) == q {
+				if sel := selectFrom(p); sel != nil {
+					return sel
 				}
-				if model != "" {
-					return &ModelSelection{
-						Provider:   p.DriverKind,
-						InstanceID: p.ProviderInstanceID,
-						Model:      model,
-					}
+			}
+		}
+		for _, p := range caps.Providers {
+			if p.CanRunChildTask && strings.ToLower(p.DriverKind) == q {
+				if sel := selectFrom(p); sel != nil {
+					return sel
 				}
 			}
 		}
