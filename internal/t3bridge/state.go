@@ -39,6 +39,7 @@ type DispatchedAsk struct {
 	IgnoreRunID      string    `json:"ignore_run_id,omitempty"`
 	Sending          bool      `json:"sending,omitempty"`
 	PendingSendBody  string    `json:"pending_send_body,omitempty"`
+	PendingSendMode  string    `json:"pending_send_mode,omitempty"`
 	PendingRequestID string    `json:"pending_request_id,omitempty"`
 	AnsweredCount    int       `json:"answered_count,omitempty"`
 	PermissionNoted  bool      `json:"permission_noted,omitempty"`
@@ -73,9 +74,10 @@ func (w ThreadWatch) Key() string {
 
 // StateData is the persisted JSON body of t3-state.json.
 type StateData struct {
-	Cursors map[string]string        `json:"cursors,omitempty"`
-	Asks    map[string]DispatchedAsk `json:"asks,omitempty"`
-	Watches map[string][]ThreadWatch `json:"watches,omitempty"`
+	Cursors             map[string]string        `json:"cursors,omitempty"`
+	Asks                map[string]DispatchedAsk `json:"asks,omitempty"`
+	Watches             map[string][]ThreadWatch `json:"watches,omitempty"`
+	LastExpiryAlertDate string                   `json:"last_expiry_alert_date,omitempty"`
 }
 
 // StateStore provides cross-process locked, atomic persistence for t3-state.json.
@@ -172,14 +174,17 @@ func (s *StateStore) prune(st *StateData) {
 // OutboundRoute maps an outbound Tincan request sent from a T3 thread back to
 // that originating T3 thread for late-reply delivery.
 type OutboundRoute struct {
-	RequestID    string    `json:"request_id"`
-	ThreadID     string    `json:"thread_id,omitempty"`
-	ToAgent      string    `json:"to_agent,omitempty"`
-	DeliveredGen int64     `json:"delivered_gen,omitempty"`
-	InlineDone   bool      `json:"inline_done,omitempty"`
-	Notice       bool      `json:"notice,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	RequestID     string    `json:"request_id"`
+	ThreadID      string    `json:"thread_id,omitempty"`
+	ToAgent       string    `json:"to_agent,omitempty"`
+	FromAgent     string    `json:"from_agent,omitempty"`
+	FromConfig    string    `json:"from_config,omitempty"`
+	PromptSnippet string    `json:"prompt_snippet,omitempty"`
+	DeliveredGen  int64     `json:"delivered_gen,omitempty"`
+	InlineDone    bool      `json:"inline_done,omitempty"`
+	Notice        bool      `json:"notice,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 // RouteData is the persisted JSON body of t3-routes.json.
@@ -204,19 +209,54 @@ func (r *RouteStore) Path() string { return r.path }
 
 // Record registers a newly sent outbound ask from threadID.
 func (r *RouteStore) Record(requestID, threadID, toAgent string) error {
-	if requestID == "" || threadID == "" {
+	return r.RecordOutbound(OutboundRoute{
+		RequestID: requestID,
+		ThreadID:  threadID,
+		ToAgent:   toAgent,
+	})
+}
+
+// RecordOutbound registers a newly sent outbound ask from a T3 thread with full
+// origin metadata (including FromAgent/FromConfig for non-t3 standalone configs
+// such as claude-code or codex running inside T3 Code, plus PromptSnippet).
+func (r *RouteStore) RecordOutbound(rt OutboundRoute) error {
+	if rt.RequestID == "" || rt.ThreadID == "" {
 		return nil
 	}
 	return r.Update(func(d *RouteData) {
 		now := r.now().UTC()
-		d.Routes[requestID] = OutboundRoute{
-			RequestID: requestID,
-			ThreadID:  threadID,
-			ToAgent:   toAgent,
-			CreatedAt: now,
-			UpdatedAt: now,
-		}
+		rt.CreatedAt = now
+		rt.UpdatedAt = now
+		d.Routes[rt.RequestID] = rt
 	})
+}
+
+// PendingExternalRoutes returns active non-terminal routes whose originating
+// agent config differs from ownAgent (e.g. claude-code or codex inside T3).
+// Routes with DeliveredGen > 0 remain eligible until marked InlineDone (when a
+// terminal reply is delivered) so follow-up generations after needs_input still
+// wake the originating T3 thread.
+func (r *RouteStore) PendingExternalRoutes(ownAgent string) ([]OutboundRoute, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []OutboundRoute
+	err := withFileLock(r.path, func() error {
+		d, err := r.readLocked()
+		if err != nil {
+			return err
+		}
+		for _, rt := range d.Routes {
+			if rt.Notice || rt.InlineDone || rt.ThreadID == "" || rt.FromConfig == "" {
+				continue
+			}
+			if ownAgent != "" && rt.FromAgent == ownAgent {
+				continue
+			}
+			out = append(out, rt)
+		}
+		return nil
+	})
+	return out, err
 }
 
 // RecordNotice records a bridge-originated notification ask (for example a watch

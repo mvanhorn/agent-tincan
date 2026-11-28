@@ -543,8 +543,11 @@ instead, as a new request with every send check applied at that time.
 			}
 			t3ThreadID := strings.TrimSpace(os.Getenv("T3CODE_THREAD_ID"))
 			var t3Routes *t3bridge.RouteStore
-			if t3ThreadID != "" && t3LateReplyRoutingActive(client.ConfigPath(), cfg) {
-				t3Routes = t3bridge.NewRouteStore(t3bridge.RoutesPathForConfig(client.ConfigPath()))
+			t3FromCfg := cleanAbsPath(client.ConfigPath())
+			if t3ThreadID != "" {
+				if routesPath, ok := t3BridgeRoutesPath(client.ConfigPath(), cfg); ok {
+					t3Routes = t3bridge.NewRouteStore(routesPath)
+				}
 			}
 			defer printHeld(cmd, r)
 			ctx := client.WithAskSource(client.WithProject(cmd.Context(), project), source)
@@ -582,7 +585,7 @@ instead, as a new request with every send check applied at that time.
 					}
 					if t3Routes != nil {
 						for _, gr := range g.Results {
-							recordT3OutboundResult(t3Routes, t3ThreadID, gr.Result)
+							recordT3OutboundResult(t3Routes, t3ThreadID, cfg.Agent, t3FromCfg, gr.Result)
 						}
 					}
 				}
@@ -623,7 +626,7 @@ instead, as a new request with every send check applied at that time.
 				return err
 			}
 			if t3Routes != nil {
-				recordT3OutboundResult(t3Routes, t3ThreadID, res)
+				recordT3OutboundResult(t3Routes, t3ThreadID, cfg.Agent, t3FromCfg, res)
 			}
 			if asJSON {
 				return printResultJSON(cmd.OutOrStdout(), res)

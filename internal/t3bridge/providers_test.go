@@ -275,3 +275,37 @@ func TestDiscoverAntigravityIncludesProfilesWithoutMCPConfigYet(t *testing.T) {
 		t.Fatalf("expected both Antigravity profiles discovered, got %d: %+v", len(targets), targets)
 	}
 }
+
+func TestDiscoverProvidersAlwaysFindsCodexBesideSettingsJSON(t *testing.T) {
+	home := t.TempDir()
+	t3Home := filepath.Join(home, ".t3")
+	ud := filepath.Join(t3Home, "userdata")
+	if err := os.MkdirAll(ud, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// settings.json only lists claudeAgent, NOT codex.
+	if err := os.WriteFile(filepath.Join(ud, "settings.json"), []byte(`{"providerInstances":{"claudeAgent":{"driver":"claudeAgent","enabled":true}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	codexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexDir, "config.toml"), []byte("model = \"gpt-6.2-sol\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	targets, err := DiscoverProviders(home, t3Home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundCodex bool
+	for _, tgt := range targets {
+		if tgt.Driver == "codex" {
+			foundCodex = true
+		}
+	}
+	if !foundCodex {
+		t.Fatalf("expected codex to be discovered alongside settings.json, got %+v", targets)
+	}
+}

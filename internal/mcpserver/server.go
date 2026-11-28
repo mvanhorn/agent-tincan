@@ -106,12 +106,21 @@ type options struct {
 	// onAskResult is called after ask/askThen/askAttached/group ask returns,
 	// so hosts like T3 Code can route late replies back to the originating thread.
 	onAskResult func(client.Result)
+	// extraInstructions, when non-empty, is appended to the MCP ServerOptions
+	// Instructions sent to the client at connect time.
+	extraInstructions string
 }
 
 // OnAskResult registers a callback invoked with each ask Result returned by
 // the ask tool (single or group).
 func OnAskResult(fn func(client.Result)) Option {
 	return func(o *options) { o.onAskResult = fn }
+}
+
+// ExtraInstructions appends runtime-specific guidance to the MCP server
+// instructions sent to the client on connect.
+func ExtraInstructions(text string) Option {
+	return func(o *options) { o.extraInstructions = strings.TrimSpace(text) }
 }
 
 // WorkerRequest makes the server one window's, working on request id alone
@@ -487,10 +496,21 @@ func NewWithOptions(b Backend, version string, opts *mcp.ServerOptions, more ...
 	for _, o := range more {
 		o(&f.options)
 	}
-	if f.filesDir == "" && opts != nil && strings.Contains(opts.Instructions, attachLocal) {
-		o := *opts
-		o.Instructions = strings.Replace(o.Instructions, attachLocal, attachRemote, 1)
-		opts = &o
+	if opts != nil {
+		needCopy := (f.filesDir == "" && strings.Contains(opts.Instructions, attachLocal)) || f.extraInstructions != ""
+		if needCopy {
+			o := *opts
+			if f.filesDir == "" && strings.Contains(o.Instructions, attachLocal) {
+				o.Instructions = strings.Replace(o.Instructions, attachLocal, attachRemote, 1)
+			}
+			if f.extraInstructions != "" {
+				if o.Instructions != "" {
+					o.Instructions += "\n"
+				}
+				o.Instructions += f.extraInstructions
+			}
+			opts = &o
+		}
 	}
 	s := mcp.NewServer(&mcp.Implementation{Name: "agent-tincan", Version: version}, opts)
 	if f.watch != nil {

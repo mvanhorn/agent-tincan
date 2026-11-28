@@ -117,11 +117,16 @@ and --no-project sends none.`,
 			files := mcpserver.LocalFiles(client.AttachmentDir(cfg))
 			watch := mcpserver.Watch(mcpserver.NewBuildWatch(ownBinary(), Version))
 			var extraOpts []mcpserver.Option
-			if t3Routing {
-				routes := t3bridge.NewRouteStore(t3bridge.RoutesPathForConfig(client.ConfigPath()))
-				extraOpts = append(extraOpts, mcpserver.OnAskResult(func(res client.Result) {
-					recordT3OutboundResult(routes, t3ThreadID, res)
-				}))
+			if t3ThreadID != "" {
+				extraOpts = append(extraOpts, mcpserver.ExtraInstructions(t3ThreadMCPInstructions))
+				if routesPath, ok := t3BridgeRoutesPath(client.ConfigPath(), cfg); ok {
+					routes := t3bridge.NewRouteStore(routesPath)
+					fromCfg := cleanAbsPath(client.ConfigPath())
+					fromAgent := cfg.Agent
+					extraOpts = append(extraOpts, mcpserver.OnAskResult(func(res client.Result) {
+						recordT3OutboundResult(routes, t3ThreadID, fromAgent, fromCfg, res)
+					}))
+				}
 			}
 			if id := os.Getenv("TINCAN_WORKER_REQUEST"); id != "" {
 				// A window tincan window serve opened for one request: no
@@ -158,7 +163,8 @@ and --no-project sends none.`,
 			ctx, cancel := context.WithCancel(runCtx)
 			defer cancel()
 			go pushWaiting(ctx, r, t)
-			return mcpserver.NewWithOptions(r, Version, mcpserver.ChannelOptions(), files, watch).Run(ctx, t)
+			opts := append([]mcpserver.Option{files, watch}, extraOpts...)
+			return mcpserver.NewWithOptions(r, Version, mcpserver.ChannelOptions(), opts...).Run(ctx, t)
 		},
 	}
 	cmd.Flags().BoolVar(&channel, "channel", false, "announce waiting teammate requests and replies in a running Claude Code session (channels preview)")

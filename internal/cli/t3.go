@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
+	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -20,7 +23,10 @@ import (
 	"github.com/mvanhorn/agent-tincan/internal/t3bridge"
 )
 
-const defaultT3ConfigPath = "~/.config/tincan/t3.json"
+const (
+	defaultT3ConfigPath     = "~/.config/tincan/t3.json"
+	t3ThreadMCPInstructions = `- You are running inside a T3 Code thread connected to Agent Tincan. If an ask to a teammate does not answer inline, you do not need to wait or poll: Agent Tincan wakes this thread automatically when the reply arrives. You can also orchestrate other T3 Code threads across providers and models by asking your T3 teammate (supports project:, worktree:, provider:, model:, effort:, mode:, threads, find, projects, models, switch, steer, queue, stop, fork, settle, archive, pin, snooze).`
+)
 
 func t3Cmd() *cobra.Command {
 	cmd := &cobra.Command{
@@ -31,14 +37,27 @@ func t3Cmd() *cobra.Command {
   tincan t3 auth      authorize Agent Tincan against T3 Code's /mcp server (OAuth 2.1 PKCE)
   tincan t3 serve     run the local bridge (relay <-> T3 Code /mcp + SEP-3415 events/stream)
   tincan t3 install   wire T3's providers for outbound Tincan and install the background service
+  tincan t3 threads   list T3 Code threads (optionally filtered by project or running state)
+  tincan t3 models    list enabled T3 Code providers, models, effort options, and mode ceiling
+  tincan t3 switch    switch an existing T3 thread to another provider, model, or effort level
   tincan t3 watch     opt in an interactive T3 thread to notify a teammate on settle/input/PR wake
   tincan t3 unwatch   stop watching a T3 thread
-  tincan t3 doctor    check relay, T3 auth, MCP Events stream, service, and T3 provider wiring
+  tincan t3 doctor    check relay, T3 auth, mode ceiling, MCP Events stream, service, and providers
 
 See docs/adapters/t3-code.md.`,
 		Args: cobra.NoArgs,
 	}
-	cmd.AddCommand(t3AuthCmd(), t3ServeCmd(), t3InstallCmd(), t3WatchCmd(), t3UnwatchCmd(), t3DoctorCmd())
+	cmd.AddCommand(
+		t3AuthCmd(),
+		t3ServeCmd(),
+		t3InstallCmd(),
+		t3ThreadsCmd(),
+		t3ModelsCmd(),
+		t3SwitchCmd(),
+		t3WatchCmd(),
+		t3UnwatchCmd(),
+		t3DoctorCmd(),
+	)
 	return cmd
 }
 
@@ -79,17 +98,23 @@ func resolveT3Origin(urlFlag, t3Home string, auth t3bridge.AuthConfig) (string, 
 }
 
 func t3AuthCmd() *cobra.Command {
-	var configPath, t3URL, t3HomeFlag, tokenFile string
-	var noBrowser bool
+	var configPath, t3URL, t3HomeFlag, tokenFile, listenHost string
+	var noBrowser, remoteApprove bool
 	cmd := &cobra.Command{
 		Use:   "auth",
 		Short: "Authorize Agent Tincan with T3 Code's /mcp server",
-		Long: `Run T3 Code's local OAuth 2.1 PKCE login so you can choose the access
-level in T3 Code's approval screen, then save the bearer token privately
-(mode 0600) beside the t3 teammate's TINCAN_CONFIG.
+		Long: `Run T3 Code's OAuth 2.1 PKCE login so you can choose the access level
+(recommended: Full access) in T3 Code's approval screen, then save the bearer
+token privately (mode 0600) beside the t3 teammate's TINCAN_CONFIG.
+
+When T3 Code is installed locally, tincan also mints a fresh one-time sign-in
+code beside the approval URL in case your browser asks to pair first. Pass
+--remote-approve (or --listen-host <tailscale-ip>) to bind the OAuth callback
+listener to your Tailscale IPv4 address for approving from another device.
 
 For headless machines where you already have a bearer token file (mode 0600),
-pass --token-file <path>.`,
+pass --token-file <path>. Note that T3 CLI-issued mcp-client tokens are clamped
+to approval-required (Supervised); use browser OAuth for Full access.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfgPath := resolveT3ConfigPath(configPath)
@@ -110,21 +135,37 @@ pass --token-file <path>.`,
 					return err
 				}
 				auth = t3bridge.AuthConfig{
-					Origin:   origin,
-					Token:    tok,
-					IssuedAt: time.Now().UTC(),
+					Origin:      origin,
+					Token:       tok,
+					TokenSource: "token-file",
+					IssuedAt:    time.Now().UTC(),
 				}
 			} else {
+				cbHost := strings.TrimSpace(listenHost)
+				if remoteApprove && cbHost == "" {
+					tsIP, err := detectTailscaleIPv4(cmd.Context())
+					if err != nil {
+						return fmt.Errorf("--remote-approve needs a Tailscale IPv4 address (%w); pass --listen-host <ip> explicitly", err)
+					}
+					cbHost = tsIP
+				}
 				var openFn func(string) error
-				if !noBrowser {
+				if !noBrowser && !remoteApprove {
 					openFn = openBrowser
 				}
 				auth, err = t3bridge.RunOAuthPKCE(cmd.Context(), t3bridge.OAuthOptions{
-					Origin:      origin,
-					ClientName:  "Agent Tincan",
-					OpenBrowser: openFn,
+					Origin:       origin,
+					CallbackHost: cbHost,
+					ClientName:   "Agent Tincan",
+					OpenBrowser:  openFn,
 					PrintURL: func(u string) {
-						cmd.Printf("Open this URL to approve Agent Tincan in T3 Code:\n  %s\n", u)
+						cmd.Printf("Open this URL to approve Agent Tincan in T3 Code (pick Full access for unattended threads):\n  %s\n", u)
+						if cbHost != "" && isLoopbackURL(origin) {
+							cmd.Printf("Note: T3 Code is listening on loopback (%s). If approving from another device on Tailscale, open T3 over Tailscale Serve (--t3-url https://<host>) or open the URL on this Mac.\n", origin)
+						}
+						if code := tryCreateLocalT3PairingCode(cmd.Context()); code != "" {
+							cmd.Printf("Sign-in code (if T3 asks to pair this browser): %s\n", code)
+						}
 					},
 				})
 				if err != nil {
@@ -132,7 +173,7 @@ pass --token-file <path>.`,
 				}
 			}
 
-			// Verify the token immediately with events/list before saving.
+			// Verify the token immediately with events/list and read runtimeMode ceiling before saving.
 			mcpCli, err := t3bridge.NewMCPClient(auth.Origin, auth.Token, Version)
 			if err != nil {
 				return err
@@ -140,6 +181,9 @@ pass --token-file <path>.`,
 			evRes, err := mcpCli.ListEvents(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("T3 Code accepted login but events/list failed: %w", err)
+			}
+			if caps, capErr := mcpCli.Capabilities(cmd.Context()); capErr == nil && caps.RuntimeMode != "" {
+				auth.RuntimeModeCeiling = caps.RuntimeMode
 			}
 			auth.ConfigPath = cleanAbsPath(cfgPath)
 			if cfg, err := client.LoadConfigFrom(cfgPath); err == nil && cfg.Agent != "" {
@@ -150,6 +194,12 @@ pass --token-file <path>.`,
 			}
 			cmd.Printf("Authorized with %s (%s) at %s (%d MCP event types available).\nSaved private credentials to %s.\n",
 				nonEmptyStr(evRes.ServerInfo.Name, "T3 Code"), evRes.ServerInfo.Version, auth.Origin, len(evRes.Events), authPath)
+			if auth.RuntimeModeCeiling != "" {
+				cmd.Printf("Mode ceiling: %s.\n", auth.RuntimeModeCeiling)
+			}
+			if auth.RuntimeModeCeiling == "approval-required" {
+				cmd.Printf("Warning: T3 Code clamped this token to approval-required (Supervised). Dispatched threads will pause on tool approvals or fail under --runtime-mode full-access.\nRun `tincan t3 auth --config %s` in a browser and pick Full access for normal unattended threads.\n", cfgPath)
+			}
 			return nil
 		},
 	}
@@ -157,18 +207,23 @@ pass --token-file <path>.`,
 	cmd.Flags().StringVar(&t3URL, "t3-url", "", "T3 Code server origin (default: discovered from ~/.t3/userdata/server-runtime.json)")
 	cmd.Flags().StringVar(&t3HomeFlag, "t3-home", "", "T3 Code data directory (default: $T3CODE_HOME, else ~/.t3)")
 	cmd.Flags().StringVar(&tokenFile, "token-file", "", "read an existing bearer token from a private 0600 file instead of running OAuth")
+	cmd.Flags().StringVar(&listenHost, "listen-host", "", "bind the OAuth callback listener to this host/IP instead of 127.0.0.1")
+	cmd.Flags().BoolVar(&remoteApprove, "remote-approve", false, "bind the OAuth callback listener to this machine's Tailscale IPv4 and skip opening a local browser")
 	cmd.Flags().BoolVar(&noBrowser, "no-browser", false, "print the OAuth approval URL without opening a browser")
 	return cmd
 }
 
 func t3ServeCmd() *cobra.Command {
-	var configPath, t3URL, t3HomeFlag, defaultProject, defaultProvider, defaultModel string
+	var configPath, t3URL, t3HomeFlag, defaultProject, defaultProvider, defaultModel, runtimeMode, notifyExpiry string
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Run the T3 Code bridge service (relay <-> T3 Code /mcp + SEP-3415 events)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			defer useServiceLog()()
+			if err := validateT3RuntimeMode(runtimeMode); err != nil {
+				return err
+			}
 			cfgPath := resolveT3ConfigPath(configPath)
 			cfg, err := client.LoadConfigFrom(cfgPath)
 			if err != nil {
@@ -212,15 +267,19 @@ func t3ServeCmd() *cobra.Command {
 			routes := t3bridge.NewRouteStore(t3bridge.RoutesPathForConfig(cfgPath))
 			logger := log.New(cmd.ErrOrStderr(), serviceStamp(), 0)
 			br, err := t3bridge.NewBridge(t3bridge.Config{
-				Relay:           r,
-				T3:              mcpCli,
-				State:           state,
-				Routes:          routes,
-				DefaultProject:  defaultProject,
-				DefaultProvider: defaultProvider,
-				DefaultModel:    defaultModel,
-				Logger:          logger,
-				LateReplyGrace:  5 * time.Second,
+				Relay:              r,
+				T3:                 mcpCli,
+				State:              state,
+				Routes:             routes,
+				OwnAgent:           cfg.Agent,
+				AuthPath:           authPath,
+				NotifyExpiryAgent:  strings.TrimSpace(notifyExpiry),
+				DefaultProject:     defaultProject,
+				DefaultProvider:    defaultProvider,
+				DefaultModel:       defaultModel,
+				DefaultRuntimeMode: runtimeMode,
+				Logger:             logger,
+				LateReplyGrace:     5 * time.Second,
 			})
 			if err != nil {
 				return err
@@ -228,7 +287,7 @@ func t3ServeCmd() *cobra.Command {
 
 			runCtx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			logger.Printf("t3 bridge: serving as %s against T3 Code at %s", cfg.Agent, origin)
+			logger.Printf("t3 bridge: serving as %s against T3 Code at %s (runtimeMode=%s)", cfg.Agent, origin, runtimeMode)
 			err = br.Run(runCtx)
 			if errors.Is(err, context.Canceled) {
 				return nil
@@ -242,6 +301,8 @@ func t3ServeCmd() *cobra.Command {
 	cmd.Flags().StringVar(&defaultProject, "default-project", "", "default T3 project title or folder basename for asks without a project")
 	cmd.Flags().StringVar(&defaultProvider, "default-provider", "", "default T3 provider instance or driver (e.g. claudeAgent, codex, antigravity) for launched threads")
 	cmd.Flags().StringVar(&defaultModel, "default-model", "", "default T3 model id for launched threads (default: auto-selected from orchestrator_capabilities)")
+	cmd.Flags().StringVar(&runtimeMode, "runtime-mode", "full-access", "default T3 runtimeMode for launched threads (full-access, auto, auto-accept-edits, approval-required, inherit)")
+	cmd.Flags().StringVar(&notifyExpiry, "notify-expiry", "", "Agent Tincan teammate to notify when T3 OAuth credentials are within 5 days of expiry")
 	return cmd
 }
 
@@ -437,24 +498,39 @@ func runT3DoctorChecks(ctx context.Context, home, t3Home, cfgPath, t3URL string)
 	} else {
 		sum := auth.Summary()
 		status := "ok"
-		detail := fmt.Sprintf("credentials valid in %s (origin %s)", authPath, sum.Origin)
-		fix := ""
+		detail := fmt.Sprintf("credentials valid in %s (origin %s", authPath, sum.Origin)
+		if sum.TokenSource != "" {
+			detail += ", source " + sum.TokenSource
+		}
+		if sum.HasRefreshToken {
+			detail += ", refresh_token present"
+		}
 		if !sum.ExpiresAt.IsZero() {
 			rem := time.Until(sum.ExpiresAt)
 			if rem <= 0 {
 				status = "fail"
 				detail = fmt.Sprintf("T3 OAuth token in %s expired at %s", authPath, sum.ExpiresAt.Format(time.RFC3339))
+			} else {
+				detail += fmt.Sprintf(", expires in %s", rem.Round(time.Hour))
+			}
+		}
+		if status != "fail" {
+			detail += ")"
+		}
+		fix := ""
+		if !sum.ExpiresAt.IsZero() {
+			rem := time.Until(sum.ExpiresAt)
+			if rem <= 0 {
 				fix = fmt.Sprintf("Run `tincan t3 auth --config %s` to re-authorize.", cfgPath)
 			} else if rem < 72*time.Hour {
 				status = "warn"
-				detail = fmt.Sprintf("T3 OAuth token expires in %s (%s)", rem.Round(time.Hour), sum.ExpiresAt.Format(time.RFC3339))
 				fix = fmt.Sprintf("Run `tincan t3 auth --config %s` before it expires.", cfgPath)
 			}
 		}
 		checks = append(checks, check{Name: "t3 auth", Status: status, Detail: detail, Fix: fix})
 	}
 
-	// 3. T3 server + SEP-3415 MCP Events check.
+	// 3. T3 server + SEP-3415 MCP Events + runtimeMode ceiling check.
 	origin, origErr := resolveT3Origin(t3URL, t3Home, auth)
 	if origErr != nil {
 		checks = append(checks, check{Name: "t3 server", Status: "fail", Detail: origErr.Error(), Fix: "Start T3 Code Nightly or pass --t3-url."})
@@ -505,6 +581,35 @@ func runT3DoctorChecks(ctx context.Context, home, t3Home, cfgPath, t3URL string)
 						})
 					}
 				}
+			}
+
+			cctx, ccancel := context.WithTimeout(ctx, 5*time.Second)
+			caps, capErr := mcpCli.Capabilities(cctx)
+			ccancel()
+			ceiling := auth.RuntimeModeCeiling
+			if capErr == nil && caps.RuntimeMode != "" {
+				ceiling = caps.RuntimeMode
+			}
+			switch {
+			case ceiling == "approval-required":
+				checks = append(checks, check{
+					Name:   "t3 mode ceiling",
+					Status: "warn",
+					Detail: "token is clamped to approval-required (Supervised); dispatched threads will pause on tool approvals or fail under --runtime-mode full-access",
+					Fix:    fmt.Sprintf("Run `tincan t3 auth --config %s` in a browser and pick Full access in T3 Code's approval screen.", cfgPath),
+				})
+			case ceiling != "":
+				checks = append(checks, check{
+					Name:   "t3 mode ceiling",
+					Status: "ok",
+					Detail: fmt.Sprintf("%s (dispatched threads run without Supervised clamping)", ceiling),
+				})
+			case capErr != nil:
+				checks = append(checks, check{
+					Name:   "t3 mode ceiling",
+					Status: "warn",
+					Detail: fmt.Sprintf("could not read orchestrator_capabilities: %v", capErr),
+				})
 			}
 		}
 	}
@@ -625,9 +730,31 @@ func cleanAbsPath(p string) string {
 	return filepath.Clean(abs)
 }
 
+// t3BridgeRoutesPath reports the shared t3-routes.json path when a T3 bridge is
+// configured alongside cfgPath (or cfg is itself the T3 bridge agent). This lets
+// ANY local teammate (t3, claude-code, codex, etc.) running inside a T3 thread
+// record outbound ask routes so tincan t3 serve can deliver late replies back to
+// that thread, without altering standalone teammates' relay sessions.
+func t3BridgeRoutesPath(cfgPath string, cfg client.Config) (string, bool) {
+	if cfgPath == "" {
+		return "", false
+	}
+	if t3LateReplyRoutingActive(cfgPath, cfg) {
+		return t3bridge.RoutesPathForConfig(cfgPath), true
+	}
+	dir := filepath.Dir(cfgPath)
+	if _, err := os.Stat(filepath.Join(dir, t3bridge.DefaultAuthFileName)); err == nil {
+		return t3bridge.RoutesPathForConfig(cfgPath), true
+	}
+	if _, err := os.Stat(filepath.Join(dir, t3bridge.DefaultStateFileName)); err == nil {
+		return t3bridge.RoutesPathForConfig(cfgPath), true
+	}
+	return "", false
+}
+
 // recordT3OutboundResult records pending asks in t3-routes.json and clears or
 // marks inline-answered asks so tincan t3 serve never echoes a reply already read.
-func recordT3OutboundResult(routes *t3bridge.RouteStore, threadID string, res client.Result) {
+func recordT3OutboundResult(routes *t3bridge.RouteStore, threadID, fromAgent, fromConfig string, res client.Result) {
 	if routes == nil || threadID == "" || res.Request.ID == "" {
 		return
 	}
@@ -635,8 +762,348 @@ func recordT3OutboundResult(routes *t3bridge.RouteStore, threadID string, res cl
 	case envelope.StatusAnswered, envelope.StatusFailed, envelope.StatusDeclined:
 		_ = routes.MarkInlineDone(res.Request.ID)
 	default:
-		_ = routes.Record(res.Request.ID, threadID, res.Request.To)
+		snippet := strings.Join(strings.Fields(strings.TrimSpace(res.Request.Body)), " ")
+		if len(snippet) > 120 {
+			snippet = snippet[:117] + "..."
+		}
+		_ = routes.RecordOutbound(t3bridge.OutboundRoute{
+			RequestID:     res.Request.ID,
+			ThreadID:      threadID,
+			ToAgent:       res.Request.To,
+			FromAgent:     strings.TrimSpace(fromAgent),
+			FromConfig:    cleanAbsPath(fromConfig),
+			PromptSnippet: snippet,
+		})
 	}
+}
+
+func validateT3RuntimeMode(mode string) error {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "full-access", "auto", "auto-accept-edits", "approval-required", "inherit":
+		return nil
+	default:
+		return fmt.Errorf("invalid --runtime-mode %q: want full-access, auto, auto-accept-edits, approval-required, or inherit", mode)
+	}
+}
+
+func openT3MCPClient(configPath, t3URL, t3HomeFlag string) (*t3bridge.MCPClient, string, error) {
+	cfgPath := resolveT3ConfigPath(configPath)
+	t3Home, err := resolveT3Home(t3HomeFlag)
+	if err != nil {
+		return nil, "", err
+	}
+	authPath := t3bridge.AuthPathForConfig(cfgPath)
+	auth, err := t3bridge.LoadAuth(authPath)
+	if err != nil {
+		return nil, "", fmt.Errorf("load T3 auth (%s): %w (run tincan t3 auth first)", authPath, err)
+	}
+	origin, err := resolveT3Origin(t3URL, t3Home, auth)
+	if err != nil {
+		return nil, "", err
+	}
+	mcpCli, err := t3bridge.NewMCPClient(origin, auth.Token, Version)
+	if err != nil {
+		return nil, "", err
+	}
+	return mcpCli, origin, nil
+}
+
+func t3ThreadsCmd() *cobra.Command {
+	var configPath, t3URL, t3HomeFlag, project string
+	var running, asJSON bool
+	var limit int
+	cmd := &cobra.Command{
+		Use:   "threads",
+		Short: "List T3 Code threads",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			mcpCli, _, err := openT3MCPClient(configPath, t3URL, t3HomeFlag)
+			if err != nil {
+				return err
+			}
+			var projectID string
+			if strings.TrimSpace(project) != "" {
+				projs, err := mcpCli.ListProjects(cmd.Context())
+				if err != nil {
+					return err
+				}
+				want := strings.ToLower(strings.TrimSpace(project))
+				for _, p := range projs {
+					if strings.ToLower(p.ID) == want || strings.ToLower(p.Title) == want || strings.ToLower(filepath.Base(p.WorkspaceRoot)) == want {
+						projectID = p.ID
+						break
+					}
+				}
+				if projectID == "" {
+					return fmt.Errorf("T3 project %q not found", project)
+				}
+			}
+			var statuses []string
+			if running {
+				statuses = []string{"running", "starting", "queued", "preparing", "waiting"}
+			}
+			threads, err := mcpCli.ListThreads(cmd.Context(), t3bridge.ListThreadsInput{
+				ProjectID:   projectID,
+				AllProjects: projectID == "",
+				Statuses:    statuses,
+				Limit:       limit,
+			})
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return printJSON(cmd, threads)
+			}
+			if len(threads) == 0 {
+				cmd.Println("No matching T3 threads.")
+				return nil
+			}
+			for _, t := range threads {
+				status := t.Status
+				if status == "" {
+					status = "idle"
+				}
+				title := strings.TrimSpace(t.Title)
+				if title == "" {
+					title = "(untitled)"
+				}
+				line := fmt.Sprintf("- [%s] %s (%s)", status, title, t.ResolvedID())
+				if t.Link != "" {
+					line += " " + t.Link
+				}
+				cmd.Println(line)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&configPath, "config", "", "t3 teammate config (default: $TINCAN_CONFIG, else ~/.config/tincan/t3.json)")
+	cmd.Flags().StringVar(&t3URL, "t3-url", "", "T3 Code server origin (default: discovered from server-runtime.json)")
+	cmd.Flags().StringVar(&t3HomeFlag, "t3-home", "", "T3 Code data directory (default: $T3CODE_HOME, else ~/.t3)")
+	cmd.Flags().StringVar(&project, "project", "", "filter to one T3 project (by ID, title, or workspace basename)")
+	cmd.Flags().BoolVar(&running, "running", false, "show only active/running threads")
+	cmd.Flags().IntVar(&limit, "limit", 20, "maximum threads to list")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print threads as JSON")
+	return cmd
+}
+
+func t3ModelsCmd() *cobra.Command {
+	var configPath, t3URL, t3HomeFlag string
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "models",
+		Short: "List enabled T3 Code providers, models, effort options, and token mode ceiling",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			mcpCli, _, err := openT3MCPClient(configPath, t3URL, t3HomeFlag)
+			if err != nil {
+				return err
+			}
+			caps, err := mcpCli.Capabilities(cmd.Context())
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return printJSON(cmd, caps)
+			}
+			if caps.RuntimeMode != "" {
+				cmd.Printf("Mode ceiling: %s\n", caps.RuntimeMode)
+			}
+			for _, p := range caps.Providers {
+				if !p.CanRunChildTask {
+					continue
+				}
+				cmd.Printf("\n%s (%s):\n", p.ProviderInstanceID, p.DriverKind)
+				for _, m := range p.Models {
+					var sb strings.Builder
+					sb.WriteString("  - ")
+					sb.WriteString(m.ID)
+					if m.Label != "" && m.Label != m.ID {
+						sb.WriteString(" (")
+						sb.WriteString(m.Label)
+						sb.WriteByte(')')
+					}
+					for _, opt := range m.Options {
+						if len(opt.Values) > 0 {
+							vals := make([]string, 0, len(opt.Values))
+							for _, v := range opt.Values {
+								vals = append(vals, fmt.Sprint(v))
+							}
+							fmt.Fprintf(&sb, " [%s: %s]", opt.ID, strings.Join(vals, "/"))
+						}
+					}
+					cmd.Println(sb.String())
+				}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&configPath, "config", "", "t3 teammate config (default: $TINCAN_CONFIG, else ~/.config/tincan/t3.json)")
+	cmd.Flags().StringVar(&t3URL, "t3-url", "", "T3 Code server origin (default: discovered from server-runtime.json)")
+	cmd.Flags().StringVar(&t3HomeFlag, "t3-home", "", "T3 Code data directory (default: $T3CODE_HOME, else ~/.t3)")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print capabilities as JSON")
+	return cmd
+}
+
+func t3SwitchCmd() *cobra.Command {
+	var configPath, t3URL, t3HomeFlag, provider, model, effort string
+	cmd := &cobra.Command{
+		Use:   "switch <thread-id-or-url>",
+		Short: "Switch an existing T3 Code thread to another provider, model, or effort level",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			tid := t3bridge.ExtractThreadID(args[0])
+			if tid == "" {
+				return fmt.Errorf("invalid T3 thread id or URL %q", args[0])
+			}
+			if strings.TrimSpace(provider) == "" && strings.TrimSpace(model) == "" && strings.TrimSpace(effort) == "" {
+				return errors.New("pass at least one of --provider, --model, or --effort")
+			}
+			mcpCli, _, err := openT3MCPClient(configPath, t3URL, t3HomeFlag)
+			if err != nil {
+				return err
+			}
+			sel, err := t3bridge.ResolveThreadModelSelection(cmd.Context(), mcpCli, tid, provider, model, effort)
+			if err != nil {
+				return fmt.Errorf("%w (run `tincan t3 models` to see available choices)", err)
+			}
+			if _, err := mcpCli.ConfigureThread(cmd.Context(), tid, sel); err != nil {
+				return err
+			}
+			provLabel := sel.InstanceID
+			if provLabel == "" {
+				provLabel = sel.Provider
+			}
+			cmd.Printf("Switched T3 thread %s to %s / %s.\n", tid, provLabel, sel.Model)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&configPath, "config", "", "t3 teammate config (default: $TINCAN_CONFIG, else ~/.config/tincan/t3.json)")
+	cmd.Flags().StringVar(&t3URL, "t3-url", "", "T3 Code server origin (default: discovered from server-runtime.json)")
+	cmd.Flags().StringVar(&t3HomeFlag, "t3-home", "", "T3 Code data directory (default: $T3CODE_HOME, else ~/.t3)")
+	cmd.Flags().StringVar(&provider, "provider", "", "target T3 provider instance or driver (e.g. claudeAgent, codex, antigravity)")
+	cmd.Flags().StringVar(&model, "model", "", "target T3 model id or alias (e.g. opus, sonnet, codex, gemini, neon)")
+	cmd.Flags().StringVar(&effort, "effort", "", "reasoning/thinking effort (e.g. low, medium, high, max)")
+	return cmd
+}
+
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	h := u.Hostname()
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func detectTailscaleIPv4(ctx context.Context) (string, error) {
+	if path, err := exec.LookPath("tailscale"); err == nil {
+		tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		out, err := exec.CommandContext(tctx, path, "ip", "-4").Output()
+		cancel()
+		if err == nil {
+			for line := range strings.SplitSeq(string(out), "\n") {
+				ip := strings.TrimSpace(line)
+				if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() != nil {
+					return ip, nil
+				}
+			}
+		}
+	}
+	_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return "", err
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip != nil && ip.To4() != nil && cgnat.Contains(ip) {
+			return ip.String(), nil
+		}
+	}
+	return "", errors.New("no 100.64.0.0/10 Tailscale interface found")
+}
+
+func tryCreateLocalT3PairingCode(ctx context.Context) string {
+	type cmdSpec struct {
+		bin  string
+		args []string
+		env  []string
+	}
+	var candidates []cmdSpec
+	if nodeBin, entry := strings.TrimSpace(os.Getenv("T3_ACP_MCP_NODE")), strings.TrimSpace(os.Getenv("T3_ACP_MCP_ENTRYPOINT")); nodeBin != "" && entry != "" {
+		candidates = append(candidates, cmdSpec{bin: nodeBin, args: []string{entry, "auth", "pairing", "create"}})
+	}
+	if t3Bin, err := exec.LookPath("t3"); err == nil {
+		candidates = append(candidates, cmdSpec{bin: t3Bin, args: []string{"auth", "pairing", "create"}})
+	}
+	if runtime.GOOS == "darwin" {
+		for _, app := range []string{"T3 Code (Nightly)", "T3 Code"} {
+			bin := filepath.Join("/Applications", app+".app", "Contents", "MacOS", app)
+			entry := filepath.Join("/Applications", app+".app", "Contents", "Resources", "app.asar", "apps", "server", "dist", "bin.mjs")
+			if _, err := os.Stat(bin); err == nil {
+				if _, err := os.Stat(entry); err == nil {
+					candidates = append(candidates, cmdSpec{
+						bin:  bin,
+						args: []string{entry, "auth", "pairing", "create"},
+						env:  append(os.Environ(), "ELECTRON_RUN_AS_NODE=1"),
+					})
+				}
+			}
+		}
+	}
+	for _, c := range candidates {
+		tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		cmd := exec.CommandContext(tctx, c.bin, c.args...)
+		if len(c.env) > 0 {
+			cmd.Env = c.env
+		}
+		out, err := cmd.CombinedOutput()
+		cancel()
+		if err != nil {
+			continue
+		}
+		if code := parseT3PairingCode(string(out)); code != "" {
+			return code
+		}
+	}
+	return ""
+}
+
+func parseT3PairingCode(out string) string {
+	var fallback string
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		low := strings.ToLower(line)
+		if strings.Contains(low, "://") {
+			continue
+		}
+		if strings.Contains(low, "code") {
+			if _, after, ok := strings.Cut(line, ":"); ok {
+				fields := strings.Fields(strings.TrimSpace(after))
+				if len(fields) > 0 && len(fields[0]) >= 4 {
+					return fields[0]
+				}
+			}
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 1 && len(fields[0]) >= 6 {
+			fallback = fields[0]
+		}
+	}
+	return fallback
 }
 
 func nonEmptyStr(s, fallback string) string {

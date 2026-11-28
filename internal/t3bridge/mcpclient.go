@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -56,6 +57,7 @@ func (e *RPCError) Error() string {
 // 2026-07-28 Streamable HTTP JSON-RPC and SSE.
 type MCPClient struct {
 	origin     string
+	tokenMu    sync.RWMutex
 	token      string
 	version    string
 	httpClient *http.Client
@@ -86,6 +88,20 @@ func NewMCPClient(origin, token, clientVersion string) (*MCPClient, error) {
 
 // Origin returns the validated T3 server origin.
 func (c *MCPClient) Origin() string { return c.origin }
+
+// SetToken replaces the active bearer token safely (used after refresh_token rotation).
+func (c *MCPClient) SetToken(token string) {
+	c.tokenMu.Lock()
+	c.token = strings.TrimSpace(token)
+	c.tokenMu.Unlock()
+}
+
+func (c *MCPClient) bearerToken() string {
+	c.tokenMu.RLock()
+	tok := c.token
+	c.tokenMu.RUnlock()
+	return tok
+}
 
 type rpcRequest struct {
 	JSONRPC string         `json:"jsonrpc"`
@@ -528,7 +544,7 @@ func (c *MCPClient) encodeRequest(method string, params map[string]any) ([]byte,
 }
 
 func (c *MCPClient) setHeaders(req *http.Request, method, mcpName string) {
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("MCP-Protocol-Version", ProtocolVersion20260728)
@@ -540,11 +556,13 @@ func (c *MCPClient) setHeaders(req *http.Request, method, mcpName string) {
 
 // --- Typed T3 Code tool wrappers ---
 
-// ModelSelection identifies the T3 provider instance and model for t3_thread_launch.
+// ModelSelection identifies the T3 provider instance, model, and options for
+// t3_thread_launch and t3_thread_configure.
 type ModelSelection struct {
-	Provider   string `json:"provider,omitempty"`
-	InstanceID string `json:"instanceId,omitempty"`
-	Model      string `json:"model"`
+	Provider   string         `json:"provider,omitempty"`
+	InstanceID string         `json:"instanceId,omitempty"`
+	Model      string         `json:"model"`
+	Options    map[string]any `json:"options,omitempty"`
 }
 
 // T3Project is one entry returned by t3_project_list.
@@ -569,10 +587,19 @@ func (c *MCPClient) ListProjects(ctx context.Context) ([]T3Project, error) {
 	return out.Projects, nil
 }
 
+// CapabilityOption describes one provider-specific model option (such as
+// effort, reasoningEffort, thought_level, or variant).
+type CapabilityOption struct {
+	ID      string `json:"id"`
+	Values  []any  `json:"values,omitempty"`
+	Default any    `json:"default,omitempty"`
+}
+
 // CapabilityModel is one model listed by orchestrator_capabilities.
 type CapabilityModel struct {
-	ID    string `json:"id"`
-	Label string `json:"label,omitempty"`
+	ID      string             `json:"id"`
+	Label   string             `json:"label,omitempty"`
+	Options []CapabilityOption `json:"options,omitempty"`
 }
 
 // CapabilityProvider is one provider instance listed by orchestrator_capabilities.
@@ -581,15 +608,20 @@ type CapabilityProvider struct {
 	DriverKind         string            `json:"driverKind"`
 	DisplayName        string            `json:"displayName,omitempty"`
 	Models             []CapabilityModel `json:"models"`
+	RuntimeModes       []string          `json:"runtimeModes,omitempty"`
 	CanRunChildTask    bool              `json:"canRunChildTask"`
 }
 
 // CapabilitiesResult is the decoded response from orchestrator_capabilities.
 type CapabilitiesResult struct {
-	Providers []CapabilityProvider `json:"providers"`
+	RuntimeMode                 string               `json:"runtimeMode,omitempty"`
+	InteractionMode             string               `json:"interactionMode,omitempty"`
+	InheritedProviderInstanceID string               `json:"inheritedProviderInstanceId,omitempty"`
+	InheritedModel              string               `json:"inheritedModel,omitempty"`
+	Providers                   []CapabilityProvider `json:"providers"`
 }
 
-// Capabilities returns T3 Code's enabled providers and models.
+// Capabilities returns T3 Code's enabled providers, models, and runtime mode ceiling.
 func (c *MCPClient) Capabilities(ctx context.Context) (CapabilitiesResult, error) {
 	var out CapabilitiesResult
 	if err := c.CallTool(ctx, "orchestrator_capabilities", map[string]any{}, &out); err != nil {
@@ -598,15 +630,28 @@ func (c *MCPClient) Capabilities(ctx context.Context) (CapabilitiesResult, error
 	return out, nil
 }
 
+// WorkspaceStrategy configures git workspace checkout behavior on t3_thread_launch.
+type WorkspaceStrategy struct {
+	Type            string `json:"type"`
+	Branch          string `json:"branch,omitempty"`
+	BaseRef         string `json:"baseRef,omitempty"`
+	WorktreePath    string `json:"worktreePath,omitempty"`
+	StartFromOrigin *bool  `json:"startFromOrigin,omitempty"`
+}
+
 // LaunchThreadInput configures a t3_thread_launch call.
 type LaunchThreadInput struct {
-	Title           string
-	Message         string
-	ProjectID       string
-	Scratch         bool
-	ModelSelection  *ModelSelection
-	ClientRequestID string
-	Attachments     []T3AttachmentRef
+	Title             string
+	GenerateTitle     bool
+	Message           string
+	ProjectID         string
+	Scratch           bool
+	ModelSelection    *ModelSelection
+	RuntimeMode       string
+	InteractionMode   string
+	WorkspaceStrategy *WorkspaceStrategy
+	ClientRequestID   string
+	Attachments       []T3AttachmentRef
 }
 
 // T3AttachmentRef is an uploaded attachment descriptor accepted by T3 thread tools.
@@ -659,16 +704,28 @@ func (c *MCPClient) LaunchThread(ctx context.Context, in LaunchThreadInput) (Lau
 		"title":   in.Title,
 		"message": in.Message,
 	}
+	if in.GenerateTitle {
+		args["generateTitle"] = true
+	}
 	if in.ClientRequestID != "" {
 		args["clientRequestId"] = in.ClientRequestID
 	}
 	if in.ProjectID != "" {
 		args["projectId"] = in.ProjectID
+		if in.WorkspaceStrategy != nil && in.WorkspaceStrategy.Type != "" {
+			args["workspaceStrategy"] = in.WorkspaceStrategy
+		}
 	} else if in.Scratch {
 		args["scratch"] = true
 	}
 	if in.ModelSelection != nil && in.ModelSelection.Model != "" {
 		args["modelSelection"] = in.ModelSelection
+	}
+	if in.RuntimeMode != "" {
+		args["runtimeMode"] = in.RuntimeMode
+	}
+	if in.InteractionMode != "" {
+		args["interactionMode"] = in.InteractionMode
 	}
 	if len(in.Attachments) > 0 {
 		args["attachments"] = in.Attachments
@@ -682,15 +739,181 @@ func (c *MCPClient) LaunchThread(ctx context.Context, in LaunchThreadInput) (Lau
 
 // SendThreadMessage sends a message into an existing T3 thread with mode "auto".
 func (c *MCPClient) SendThreadMessage(ctx context.Context, threadID, message, clientRequestID string) error {
+	return c.SendThreadMessageWithMode(ctx, threadID, message, "auto", clientRequestID)
+}
+
+// SendThreadMessageWithMode sends a message into an existing T3 thread using
+// mode ("auto", "steer", "queue", or "restart").
+func (c *MCPClient) SendThreadMessageWithMode(ctx context.Context, threadID, message, mode, clientRequestID string) error {
+	if mode == "" {
+		mode = "auto"
+	}
 	args := map[string]any{
 		"threadId": threadID,
 		"message":  message,
-		"mode":     "auto",
+		"mode":     mode,
 	}
 	if clientRequestID != "" {
 		args["clientRequestId"] = clientRequestID
 	}
 	return c.CallTool(ctx, "t3_thread_send", args, nil)
+}
+
+// ThreadConfigResult is returned by t3_thread_configure.
+type ThreadConfigResult struct {
+	ThreadID        string          `json:"threadId"`
+	Provider        string          `json:"provider"`
+	InstanceID      string          `json:"instanceId"`
+	Model           string          `json:"model"`
+	RuntimeMode     string          `json:"runtimeMode"`
+	InteractionMode string          `json:"interactionMode"`
+	ModelSelection  *ModelSelection `json:"modelSelection,omitempty"`
+}
+
+// ConfigureThread reads or updates a thread's provider, model, and options.
+func (c *MCPClient) ConfigureThread(ctx context.Context, threadID string, modelSel *ModelSelection) (ThreadConfigResult, error) {
+	args := map[string]any{
+		"threadId": threadID,
+	}
+	if modelSel != nil && modelSel.Model != "" {
+		args["modelSelection"] = modelSel
+	}
+	var out ThreadConfigResult
+	err := c.CallTool(ctx, "t3_thread_configure", args, &out)
+	return out, err
+}
+
+// ThreadListItem is one thread entry returned by t3_thread_list or t3_thread_search.
+type ThreadListItem struct {
+	ThreadID     string `json:"threadId"`
+	ID           string `json:"id"`
+	ProjectID    string `json:"projectId"`
+	ProjectTitle string `json:"projectTitle"`
+	Title        string `json:"title"`
+	Link         string `json:"link"`
+	Status       string `json:"status"`
+	Branch       string `json:"branch"`
+	Model        string `json:"model"`
+	Provider     string `json:"provider"`
+	Settled      bool   `json:"settled"`
+}
+
+// ResolvedID returns the thread's ID from either threadId or id.
+func (t ThreadListItem) ResolvedID() string {
+	if t.ThreadID != "" {
+		return t.ThreadID
+	}
+	return t.ID
+}
+
+// ListThreadsInput filters t3_thread_list.
+type ListThreadsInput struct {
+	ProjectID   string
+	AllProjects bool
+	Statuses    []string
+	Settled     *bool
+	Limit       int
+}
+
+// ListThreads lists recent T3 Code threads.
+func (c *MCPClient) ListThreads(ctx context.Context, in ListThreadsInput) ([]ThreadListItem, error) {
+	args := map[string]any{}
+	if in.ProjectID != "" {
+		args["projectId"] = in.ProjectID
+	} else if in.AllProjects {
+		args["allProjects"] = true
+	}
+	if len(in.Statuses) > 0 {
+		args["statuses"] = in.Statuses
+	}
+	if in.Settled != nil {
+		args["settled"] = *in.Settled
+	}
+	if in.Limit > 0 {
+		args["limit"] = in.Limit
+	} else {
+		args["limit"] = 15
+	}
+	var out struct {
+		Threads []ThreadListItem `json:"threads"`
+		Items   []ThreadListItem `json:"items"`
+	}
+	if err := c.CallTool(ctx, "t3_thread_list", args, &out); err != nil {
+		return nil, err
+	}
+	if len(out.Threads) > 0 {
+		return out.Threads, nil
+	}
+	return out.Items, nil
+}
+
+// SearchThreads searches T3 Code threads by title, branch, PR, project, or text.
+func (c *MCPClient) SearchThreads(ctx context.Context, query, projectID string, limit int) ([]ThreadListItem, error) {
+	args := map[string]any{
+		"query": query,
+	}
+	if projectID != "" {
+		args["projectId"] = projectID
+	}
+	if limit > 0 {
+		args["limit"] = limit
+	} else {
+		args["limit"] = 10
+	}
+	var out struct {
+		Threads []ThreadListItem `json:"threads"`
+		Results []ThreadListItem `json:"results"`
+		Matches []ThreadListItem `json:"matches"`
+	}
+	if err := c.CallTool(ctx, "t3_thread_search", args, &out); err != nil {
+		return nil, err
+	}
+	switch {
+	case len(out.Threads) > 0:
+		return out.Threads, nil
+	case len(out.Results) > 0:
+		return out.Results, nil
+	default:
+		return out.Matches, nil
+	}
+}
+
+// InterruptThread stops a running turn on threadID.
+func (c *MCPClient) InterruptThread(ctx context.Context, threadID, reason string) error {
+	args := map[string]any{
+		"threadId": threadID,
+		"stop":     true,
+	}
+	if strings.TrimSpace(reason) != "" {
+		args["reason"] = strings.TrimSpace(reason)
+	}
+	return c.CallTool(ctx, "t3_thread_interrupt", args, nil)
+}
+
+// ForkThread copies context from threadID into a new idle thread.
+func (c *MCPClient) ForkThread(ctx context.Context, threadID, title string) (LaunchThreadResult, error) {
+	args := map[string]any{
+		"action":   "fork",
+		"threadId": threadID,
+	}
+	if strings.TrimSpace(title) != "" {
+		args["title"] = strings.TrimSpace(title)
+	}
+	var out LaunchThreadResult
+	err := c.CallTool(ctx, "t3_thread_transfer", args, &out)
+	return out, err
+}
+
+// OrganizeThread pins, snoozes, settles, or archives threadID.
+func (c *MCPClient) OrganizeThread(ctx context.Context, threadID, action, snoozedUntil string) error {
+	args := map[string]any{
+		"threadId": threadID,
+		"action":   action,
+	}
+	if snoozedUntil != "" {
+		args["snoozedUntil"] = snoozedUntil
+	}
+	return c.CallTool(ctx, "t3_thread_organize", args, nil)
 }
 
 // ThreadSummary is the thread object inside t3_thread_read.
@@ -862,7 +1085,7 @@ func (c *MCPClient) UploadAttachment(ctx context.Context, name, mimeType string,
 	if err != nil {
 		return T3AttachmentRef{}, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
 	req.Header.Set("Content-Type", mimeType)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
