@@ -20,6 +20,7 @@ type t3ServiceOptions struct {
 	binary, config, path, home    string
 	t3URL, t3Home, defaultProj    string
 	defaultProvider, defaultModel string
+	runtimeMode, notifyExpiry     string
 }
 
 func t3ServicePlist(o t3ServiceOptions) string {
@@ -38,6 +39,12 @@ func t3ServicePlist(o t3ServiceOptions) string {
 	}
 	if o.defaultModel != "" {
 		args = append(args, "--default-model", o.defaultModel)
+	}
+	if o.runtimeMode != "" {
+		args = append(args, "--runtime-mode", o.runtimeMode)
+	}
+	if o.notifyExpiry != "" {
+		args = append(args, "--notify-expiry", o.notifyExpiry)
 	}
 	var a strings.Builder
 	for _, s := range args {
@@ -98,6 +105,12 @@ func t3ServiceSystemd(o t3ServiceOptions) string {
 	if o.defaultModel != "" {
 		args = append(args, "--default-model", shellQuote(o.defaultModel))
 	}
+	if o.runtimeMode != "" {
+		args = append(args, "--runtime-mode", shellQuote(o.runtimeMode))
+	}
+	if o.notifyExpiry != "" {
+		args = append(args, "--notify-expiry", shellQuote(o.notifyExpiry))
+	}
 	return fmt.Sprintf(`[Unit]
 Description=Agent Tincan T3 Code bridge
 After=network-online.target
@@ -115,7 +128,7 @@ WantedBy=default.target
 }
 
 func t3InstallCmd() *cobra.Command {
-	var configPath, binary, t3URL, t3HomeFlag, defaultProj, defaultProvider, defaultModel string
+	var configPath, binary, t3URL, t3HomeFlag, defaultProj, defaultProvider, defaultModel, runtimeMode, notifyExpiry string
 	var wireProviders, overrideShared, start bool
 	cmd := &cobra.Command{
 		Use:   "install",
@@ -186,6 +199,11 @@ Join the t3 teammate and authorize with T3 Code first:
 			if pathEnv == "" {
 				pathEnv = "/usr/bin:/bin:/usr/sbin:/sbin"
 			}
+			if runtimeMode != "" {
+				if err := validateT3RuntimeMode(runtimeMode); err != nil {
+					return err
+				}
+			}
 			opts := t3ServiceOptions{
 				binary:          binary,
 				config:          cfgPath,
@@ -196,6 +214,8 @@ Join the t3 teammate and authorize with T3 Code first:
 				defaultProj:     defaultProj,
 				defaultProvider: defaultProvider,
 				defaultModel:    defaultModel,
+				runtimeMode:     runtimeMode,
+				notifyExpiry:    strings.TrimSpace(notifyExpiry),
 			}
 
 			switch runtime.GOOS {
@@ -250,6 +270,8 @@ Join the t3 teammate and authorize with T3 Code first:
 	cmd.Flags().StringVar(&defaultProj, "default-project", "", "default T3 project title or folder basename for asks without a project")
 	cmd.Flags().StringVar(&defaultProvider, "default-provider", "", "default T3 provider instance or driver for launched threads")
 	cmd.Flags().StringVar(&defaultModel, "default-model", "", "default T3 model id for launched threads (default: auto-selected from orchestrator_capabilities)")
+	cmd.Flags().StringVar(&runtimeMode, "runtime-mode", "", "default T3 runtimeMode for launched threads (full-access, auto, auto-accept-edits, approval-required, inherit; default: full-access)")
+	cmd.Flags().StringVar(&notifyExpiry, "notify-expiry", "", "Agent Tincan teammate to notify when T3 OAuth credentials are within 5 days of expiry")
 	cmd.Flags().BoolVar(&wireProviders, "wire-providers", true, "add agent-tincan to unconfigured T3 provider MCP configs")
 	cmd.Flags().BoolVar(&overrideShared, "override-shared", false, "also repoint shared configs (e.g. ~/.claude.json, ~/.codex/config.toml) that already have another agent-tincan entry")
 	cmd.Flags().BoolVar(&start, "start", false, "load/restart the launchd service right away (macOS)")

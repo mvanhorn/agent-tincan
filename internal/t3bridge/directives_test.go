@@ -1,6 +1,9 @@
 package t3bridge
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestExtractThreadID(t *testing.T) {
 	cases := []struct {
@@ -56,5 +59,67 @@ func TestParseDirective(t *testing.T) {
 	d = ParseDirective("just fix the build", "my-repo")
 	if d.Kind != DirectiveLaunch || d.Project != "my-repo" || d.Message != "just fix the build" {
 		t.Fatalf("unexpected default launch directive: %+v", d)
+	}
+}
+
+func TestParseStackedHeadersAndMagicDirectives(t *testing.T) {
+	d := ParseDirective("project: agent-tincan\nworktree: feat/magic from origin/main\nprovider: codex\nmodel: astra\neffort: high\nmode: plan\n\nAudit the bridge", "")
+	if d.Kind != DirectiveLaunch || d.Project != "agent-tincan" || d.Worktree != "feat/magic from origin/main" || d.Provider != "codex" || d.Model != "astra" || d.Effort != "high" || d.Mode != "plan" || d.Message != "Audit the bridge" || d.TargetsExistingThread() {
+		t.Fatalf("stacked headers mismatch: %+v", d)
+	}
+
+	d = ParseDirective("threads agent-tincan running", "")
+	if d.Kind != DirectiveThreads || d.Query != "agent-tincan running" || !d.TargetsExistingThread() {
+		t.Fatalf("threads mismatch: %+v", d)
+	}
+
+	d = ParseDirective("find oauth ceiling", "")
+	if d.Kind != DirectiveSearch || d.Query != "oauth ceiling" || !d.TargetsExistingThread() {
+		t.Fatalf("find mismatch: %+v", d)
+	}
+
+	d = ParseDirective("projects", "")
+	if d.Kind != DirectiveProjects || !d.TargetsExistingThread() {
+		t.Fatalf("projects mismatch: %+v", d)
+	}
+
+	d = ParseDirective("models", "")
+	if d.Kind != DirectiveModels || !d.TargetsExistingThread() {
+		t.Fatalf("models mismatch: %+v", d)
+	}
+
+	d = ParseDirective("switch https://app.t3.codes/threads/e/thr-5 to gemini effort high", "")
+	if d.Kind != DirectiveSwitch || d.ThreadID != "thr-5" || d.Model != "gemini" || d.Effort != "high" || !d.TargetsExistingThread() {
+		t.Fatalf("switch mismatch: %+v", d)
+	}
+
+	d = ParseDirective("steer thr-5: skip linting", "")
+	if d.Kind != DirectiveSteer || d.ThreadID != "thr-5" || d.SendMode != "steer" || d.Message != "skip linting" || !d.TargetsExistingThread() {
+		t.Fatalf("steer mismatch: %+v", d)
+	}
+
+	d = ParseDirective("queue thr-5: then push", "")
+	if d.Kind != DirectiveQueue || d.ThreadID != "thr-5" || d.SendMode != "queue" || d.Message != "then push" || !d.TargetsExistingThread() {
+		t.Fatalf("queue mismatch: %+v", d)
+	}
+
+	d = ParseDirective("stop thr-5", "")
+	if d.Kind != DirectiveStop || d.ThreadID != "thr-5" || !d.TargetsExistingThread() {
+		t.Fatalf("stop mismatch: %+v", d)
+	}
+
+	d = ParseDirective("fork thr-5 to codex effort max: review this diff", "")
+	if d.Kind != DirectiveFork || d.ThreadID != "thr-5" || d.Model != "codex" || d.Effort != "max" || d.Message != "review this diff" || !d.TargetsExistingThread() {
+		t.Fatalf("fork mismatch: %+v", d)
+	}
+
+	d = ParseDirective("settle thr-5", "")
+	if d.Kind != DirectiveOrganize || d.ThreadID != "thr-5" || d.OrganizeAction != "settle" || !d.TargetsExistingThread() {
+		t.Fatalf("settle mismatch: %+v", d)
+	}
+
+	d = ParseDirective("snooze thr-5 2h", "")
+	if d.Kind != DirectiveOrganize || d.ThreadID != "thr-5" || d.OrganizeAction != "snooze" || d.SnoozeDuration != 2*time.Hour || !d.TargetsExistingThread() {
+		t.Fatalf("snooze mismatch: %+v", d)
 	}
 }

@@ -26,8 +26,8 @@ func TestOnboardKindT3Code(t *testing.T) {
 	if onboard.RuntimeKind("t3") != onboard.KindT3Code || onboard.RuntimeKind("t3-code") != onboard.KindT3Code {
 		t.Fatalf("unexpected RuntimeKind for t3: %q", onboard.RuntimeKind("t3"))
 	}
-	if got := onboard.StockGoodAt("t3", ""); got == "" {
-		t.Fatal("StockGoodAt(t3) is empty")
+	if got := onboard.StockGoodAt("t3", ""); got == "" || len(got) > 120 {
+		t.Fatalf("StockGoodAt(t3) invalid (len=%d): %q", len(got), got)
 	}
 	kit, err := onboard.Build(onboard.Options{
 		RelayURL: "http://tincan-relay",
@@ -40,8 +40,10 @@ func TestOnboardKindT3Code(t *testing.T) {
 	if len(kit.Agents) != 1 || kit.Agents[0].Kind != onboard.KindT3Code || kit.Agents[0].Wake != "wait" {
 		t.Fatalf("unexpected t3 agent block: %+v", kit.Agents)
 	}
-	if !strings.Contains(kit.Agents[0].Instructions, "watch <thread-url-or-id>") {
-		t.Fatalf("t3 instructions missing watch guidance: %q", kit.Agents[0].Instructions)
+	for _, want := range []string{"worktree:", "switch <thread>", "fork <thread>"} {
+		if !strings.Contains(kit.Agents[0].Instructions, want) {
+			t.Fatalf("t3 instructions missing %q: %q", want, kit.Agents[0].Instructions)
+		}
 	}
 }
 
@@ -55,6 +57,8 @@ func TestT3ServicePlistAndSystemd(t *testing.T) {
 		defaultProj:     "agent-tincan & co",
 		defaultProvider: "claudeAgent",
 		defaultModel:    "claude-sonnet-5-5",
+		runtimeMode:     "full-access",
+		notifyExpiry:    "grokbot",
 	})
 	for _, want := range []string{
 		"<string>com.agenttincan.t3</string>",
@@ -65,6 +69,10 @@ func TestT3ServicePlistAndSystemd(t *testing.T) {
 		"<string>claudeAgent</string>",
 		"<string>--default-model</string>",
 		"<string>claude-sonnet-5-5</string>",
+		"<string>--runtime-mode</string>",
+		"<string>full-access</string>",
+		"<string>--notify-expiry</string>",
+		"<string>grokbot</string>",
 		"tincan-t3.log",
 	} {
 		if !strings.Contains(plist, want) {
@@ -193,17 +201,19 @@ func TestT3DoctorJSONNeverLeaksToken(t *testing.T) {
 }
 
 func TestRecordT3OutboundResult(t *testing.T) {
-	rs := t3bridge.NewRouteStore(filepath.Join(t.TempDir(), "t3-routes.json"))
-	recordT3OutboundResult(rs, "thr-9", client.Result{
-		Request: envelope.Request{ID: "req-pending", To: "grokbot"},
+	dir := t.TempDir()
+	codexCfg := filepath.Join(dir, "codex.json")
+	rs := t3bridge.NewRouteStore(filepath.Join(dir, "t3-routes.json"))
+	recordT3OutboundResult(rs, "thr-9", "codex", codexCfg, client.Result{
+		Request: envelope.Request{ID: "req-pending", To: "grokbot", Body: "Check deploy status\nfor staging"},
 		Status:  envelope.StatusQueued,
 	})
 	rt, ok, err := rs.Lookup("req-pending")
-	if err != nil || !ok || rt.ThreadID != "thr-9" || rt.InlineDone {
+	if err != nil || !ok || rt.ThreadID != "thr-9" || rt.InlineDone || rt.FromAgent != "codex" || rt.PromptSnippet != "Check deploy status for staging" {
 		t.Fatalf("pending route mismatch: %+v, %v, %v", rt, ok, err)
 	}
 
-	recordT3OutboundResult(rs, "thr-9", client.Result{
+	recordT3OutboundResult(rs, "thr-9", "codex", codexCfg, client.Result{
 		Request: envelope.Request{ID: "req-pending", To: "grokbot"},
 		Status:  envelope.StatusAnswered,
 	})
@@ -263,6 +273,103 @@ func TestT3LateReplyRoutingDoesNotAffectNeighborConfigs(t *testing.T) {
 	}
 	if t3LateReplyRoutingActive(claudeCfg, client.Config{Agent: "claude"}) {
 		t.Fatal("standalone claude.json sharing directory with t3-auth.json must NOT activate T3 routing")
+	}
+	// However, standalone claude.json inside a T3 thread SHOULD discover the shared
+	// t3-routes.json path so tincan t3 serve can deliver its late replies via Get().
+	routesPath, ok := t3BridgeRoutesPath(claudeCfg, client.Config{Agent: "claude"})
+	if !ok || routesPath != t3bridge.RoutesPathForConfig(t3Cfg) {
+		t.Fatalf("t3BridgeRoutesPath(claudeCfg) = (%q, %v), want %q", routesPath, ok, t3bridge.RoutesPathForConfig(t3Cfg))
+	}
+}
+
+func TestParseT3PairingCode(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"Created pairing code\nCode: ABCD-1234\nExpires in 10m", "ABCD-1234"},
+		{"Pairing code: 987654\n", "987654"},
+		{"XYZZY99\n", "XYZZY99"},
+		{"https://app.t3.codes/pair\n", ""},
+	}
+	for _, tc := range cases {
+		if got := parseT3PairingCode(tc.in); got != tc.want {
+			t.Errorf("parseT3PairingCode(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestT3DoctorModeCeilingCheck(t *testing.T) {
+	mesh := testrelay.New(t, relay.Config{})
+	t3Relay := mesh.JoinOnMachineOf(t, "muse", "t3")
+
+	for _, tc := range []struct {
+		ceiling    string
+		wantStatus string
+	}{
+		{"approval-required", "warn"},
+		{"full-access", "ok"},
+	} {
+		home := t.TempDir()
+		t3Home := filepath.Join(home, ".t3")
+		cfgDir := filepath.Join(home, ".config", "tincan")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(cfgDir, "t3.json")
+		if err := client.SaveConfigTo(cfgPath, client.Config{Agent: "t3", Relay: t3Relay.Base()}); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Header.Get("MCP-Method") {
+			case "events/stream":
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte("data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/active\",\"params\":{\"cursor\":\"c1\",\"heartbeatMs\":5000}}\n\n"))
+			case "tools/call":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      1,
+					"result": map[string]any{
+						"isError":           false,
+						"structuredContent": map[string]any{"runtimeMode": tc.ceiling, "providers": []any{}},
+					},
+				})
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				events := make([]map[string]any, 0, len(t3bridge.WatchedMilestoneEvents))
+				for _, name := range t3bridge.WatchedMilestoneEvents {
+					events = append(events, map[string]any{"name": name})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      1,
+					"result": map[string]any{
+						"_meta":  map[string]any{"io.modelcontextprotocol/serverInfo": map[string]any{"name": "T3 Code", "version": "0.1.13"}},
+						"events": events,
+					},
+				})
+			}
+		}))
+		if err := t3bridge.SaveAuth(t3bridge.AuthPathForConfig(cfgPath), t3bridge.AuthConfig{
+			Origin:   srv.URL,
+			Token:    "tok",
+			IssuedAt: time.Now().UTC(),
+		}); err != nil {
+			srv.Close()
+			t.Fatal(err)
+		}
+		setHome(t, home)
+		checks, _ := runT3DoctorChecks(t.Context(), home, t3Home, cfgPath, srv.URL)
+		srv.Close()
+		var got check
+		for _, c := range checks {
+			if c.Name == "t3 mode ceiling" {
+				got = c
+			}
+		}
+		if got.Status != tc.wantStatus {
+			t.Fatalf("ceiling %q: got status=%q detail=%q, want %q", tc.ceiling, got.Status, got.Detail, tc.wantStatus)
+		}
 	}
 }
 

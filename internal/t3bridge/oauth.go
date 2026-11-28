@@ -33,37 +33,47 @@ const (
 // AuthConfig holds the OAuth bearer credential for T3 Code's /mcp endpoint.
 // Token must never be logged, printed in errors, or returned in status JSON.
 type AuthConfig struct {
-	Origin     string    `json:"origin"`
-	Token      string    `json:"token"`
-	ClientID   string    `json:"client_id,omitempty"`
-	Scope      string    `json:"scope,omitempty"`
-	Agent      string    `json:"agent,omitempty"`
-	ConfigPath string    `json:"config_path,omitempty"`
-	IssuedAt   time.Time `json:"issued_at"`
-	ExpiresAt  time.Time `json:"expires_at,omitempty"`
+	Origin             string    `json:"origin"`
+	Token              string    `json:"token"`
+	RefreshToken       string    `json:"refresh_token,omitempty"`
+	TokenEndpoint      string    `json:"token_endpoint,omitempty"`
+	TokenSource        string    `json:"token_source,omitempty"`
+	RuntimeModeCeiling string    `json:"runtime_mode_ceiling,omitempty"`
+	ClientID           string    `json:"client_id,omitempty"`
+	Scope              string    `json:"scope,omitempty"`
+	Agent              string    `json:"agent,omitempty"`
+	ConfigPath         string    `json:"config_path,omitempty"`
+	IssuedAt           time.Time `json:"issued_at"`
+	ExpiresAt          time.Time `json:"expires_at,omitempty"`
 }
 
 // AuthSummary is the non-secret view of AuthConfig for doctor and logs.
 type AuthSummary struct {
-	Origin     string    `json:"origin"`
-	ClientID   string    `json:"client_id,omitempty"`
-	Scope      string    `json:"scope,omitempty"`
-	Agent      string    `json:"agent,omitempty"`
-	ConfigPath string    `json:"config_path,omitempty"`
-	IssuedAt   time.Time `json:"issued_at"`
-	ExpiresAt  time.Time `json:"expires_at,omitempty"`
+	Origin             string    `json:"origin"`
+	HasRefreshToken    bool      `json:"has_refresh_token,omitempty"`
+	TokenSource        string    `json:"token_source,omitempty"`
+	RuntimeModeCeiling string    `json:"runtime_mode_ceiling,omitempty"`
+	ClientID           string    `json:"client_id,omitempty"`
+	Scope              string    `json:"scope,omitempty"`
+	Agent              string    `json:"agent,omitempty"`
+	ConfigPath         string    `json:"config_path,omitempty"`
+	IssuedAt           time.Time `json:"issued_at"`
+	ExpiresAt          time.Time `json:"expires_at,omitempty"`
 }
 
 // Summary strips secrets from AuthConfig.
 func (a AuthConfig) Summary() AuthSummary {
 	return AuthSummary{
-		Origin:     a.Origin,
-		ClientID:   a.ClientID,
-		Scope:      a.Scope,
-		Agent:      a.Agent,
-		ConfigPath: a.ConfigPath,
-		IssuedAt:   a.IssuedAt,
-		ExpiresAt:  a.ExpiresAt,
+		Origin:             a.Origin,
+		HasRefreshToken:    strings.TrimSpace(a.RefreshToken) != "",
+		TokenSource:        a.TokenSource,
+		RuntimeModeCeiling: a.RuntimeModeCeiling,
+		ClientID:           a.ClientID,
+		Scope:              a.Scope,
+		Agent:              a.Agent,
+		ConfigPath:         a.ConfigPath,
+		IssuedAt:           a.IssuedAt,
+		ExpiresAt:          a.ExpiresAt,
 	}
 }
 
@@ -295,13 +305,14 @@ func writePrivateAtomic(path string, data []byte) error {
 
 // OAuthOptions configures the interactive OAuth 2.1 PKCE login against T3 Code.
 type OAuthOptions struct {
-	Origin      string
-	ClientName  string
-	Scopes      []string
-	OpenBrowser func(string) error
-	PrintURL    func(string)
-	HTTPClient  *http.Client
-	Timeout     time.Duration
+	Origin       string
+	CallbackHost string // default "127.0.0.1"; set to a Tailscale IP for remote/iPhone approval
+	ClientName   string
+	Scopes       []string
+	OpenBrowser  func(string) error
+	PrintURL     func(string)
+	HTTPClient   *http.Client
+	Timeout      time.Duration
 }
 
 type protectedResourceMeta struct {
@@ -338,7 +349,7 @@ func RunOAuthPKCE(ctx context.Context, opts OAuthOptions) (AuthConfig, error) {
 	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
-		timeout = 5 * time.Minute
+		timeout = 15 * time.Minute
 	}
 
 	// 1. Discover protected-resource and authorization-server metadata.
@@ -370,8 +381,12 @@ func RunOAuthPKCE(ctx context.Context, opts OAuthOptions) (AuthConfig, error) {
 		}
 	}
 
-	// 2. Bind a loopback callback listener before registering the client.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	// 2. Bind callback listener before registering the client.
+	cbHost := strings.TrimSpace(opts.CallbackHost)
+	if cbHost == "" {
+		cbHost = "127.0.0.1"
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(cbHost, "0"))
 	if err != nil {
 		return AuthConfig{}, fmt.Errorf("listen for OAuth callback: %w", err)
 	}
@@ -535,10 +550,11 @@ func RunOAuthPKCE(ctx context.Context, opts OAuthOptions) (AuthConfig, error) {
 		return AuthConfig{}, fmt.Errorf("T3 OAuth token exchange failed: HTTP %d", resp.StatusCode)
 	}
 	var tok struct {
-		AccessToken string `json:"access_token"`
-		TokenType   string `json:"token_type"`
-		ExpiresIn   int64  `json:"expires_in"`
-		Scope       string `json:"scope"`
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		TokenType    string `json:"token_type"`
+		ExpiresIn    int64  `json:"expires_in"`
+		Scope        string `json:"scope"`
 	}
 	if err := json.Unmarshal(raw, &tok); err != nil {
 		return AuthConfig{}, fmt.Errorf("decode T3 OAuth token response: %w", err)
@@ -548,16 +564,98 @@ func RunOAuthPKCE(ctx context.Context, opts OAuthOptions) (AuthConfig, error) {
 	}
 	now := time.Now().UTC()
 	out := AuthConfig{
-		Origin:   origin,
-		Token:    tok.AccessToken,
-		ClientID: clientID,
-		Scope:    tok.Scope,
-		IssuedAt: now,
+		Origin:        origin,
+		Token:         tok.AccessToken,
+		RefreshToken:  strings.TrimSpace(tok.RefreshToken),
+		TokenEndpoint: asm.TokenEndpoint,
+		TokenSource:   "oauth",
+		ClientID:      clientID,
+		Scope:         tok.Scope,
+		IssuedAt:      now,
 	}
 	if tok.ExpiresIn > 0 {
 		out.ExpiresAt = now.Add(time.Duration(tok.ExpiresIn) * time.Second)
 	}
 	return out, nil
+}
+
+// RefreshOAuthToken exchanges auth.RefreshToken for a fresh bearer token when
+// the T3 Code server supports OAuth refresh_token grants.
+func RefreshOAuthToken(ctx context.Context, auth AuthConfig, httpClient *http.Client) (AuthConfig, error) {
+	if strings.TrimSpace(auth.RefreshToken) == "" {
+		return AuthConfig{}, errors.New("no refresh_token stored")
+	}
+	origin, err := ValidateOrigin(auth.Origin)
+	if err != nil {
+		return AuthConfig{}, err
+	}
+	if httpClient == nil {
+		httpClient = newNoRedirectClient(oauthHTTPTimeout)
+	}
+	tokURL := strings.TrimSpace(auth.TokenEndpoint)
+	if tokURL == "" {
+		var asm authServerMeta
+		if err := getJSON(ctx, httpClient, origin+"/.well-known/oauth-authorization-server", &asm); err != nil {
+			return AuthConfig{}, fmt.Errorf("discover token endpoint for refresh: %w", err)
+		}
+		tokURL = asm.TokenEndpoint
+	}
+	if err := validateSameOriginEndpoint(origin, tokURL); err != nil {
+		return AuthConfig{}, err
+	}
+	form := url.Values{}
+	form.Set("grant_type", "refresh_token")
+	form.Set("refresh_token", auth.RefreshToken)
+	if auth.ClientID != "" {
+		form.Set("client_id", auth.ClientID)
+	}
+	form.Set("resource", origin+"/mcp")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return AuthConfig{}, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return AuthConfig{}, fmt.Errorf("refresh T3 OAuth token: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes))
+	if err != nil {
+		return AuthConfig{}, fmt.Errorf("read refresh response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return AuthConfig{}, fmt.Errorf("T3 OAuth token refresh failed: HTTP %d", resp.StatusCode)
+	}
+	var tok struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		ExpiresIn    int64  `json:"expires_in"`
+		Scope        string `json:"scope"`
+	}
+	if err := json.Unmarshal(raw, &tok); err != nil {
+		return AuthConfig{}, fmt.Errorf("decode refresh response: %w", err)
+	}
+	if strings.TrimSpace(tok.AccessToken) == "" {
+		return AuthConfig{}, errors.New("T3 OAuth refresh response contained no access_token")
+	}
+	now := time.Now().UTC()
+	next := auth
+	next.Token = tok.AccessToken
+	if strings.TrimSpace(tok.RefreshToken) != "" {
+		next.RefreshToken = strings.TrimSpace(tok.RefreshToken)
+	}
+	if tok.Scope != "" {
+		next.Scope = tok.Scope
+	}
+	next.TokenEndpoint = tokURL
+	next.IssuedAt = now
+	if tok.ExpiresIn > 0 {
+		next.ExpiresAt = now.Add(time.Duration(tok.ExpiresIn) * time.Second)
+	}
+	return next, nil
 }
 
 func validateSameOriginEndpoint(baseOrigin, endpoint string) error {

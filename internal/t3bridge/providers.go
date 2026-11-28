@@ -153,16 +153,16 @@ func DiscoverProviders(home, t3Home string) ([]ProviderTarget, error) {
 		})
 	}
 
-	// Include default Claude/OpenCode/Codex files if settings.json did not exist and they are present.
-	if _, err := os.Stat(settingsPath); errors.Is(err, fs.ErrNotExist) {
-		for _, cand := range []ProviderTarget{
-			{InstanceID: "claudeAgent", Driver: "claudeAgent", ConfigPath: filepath.Join(home, ".claude.json"), Format: "mcpServers"},
-			{InstanceID: "opencode", Driver: "opencode", ConfigPath: filepath.Join(home, ".config", "opencode", "opencode.json"), Format: "opencode"},
-			{InstanceID: "codex", Driver: "codex", ConfigPath: filepath.Join(home, ".codex", "config.toml"), Format: "codex"},
-		} {
-			if _, err := os.Stat(cand.ConfigPath); err == nil {
-				add(cand)
-			}
+	// Always include default Claude/OpenCode/Codex config files that exist on
+	// disk even when settings.json omits them (e.g. default codex instance),
+	// deduplicated by add().
+	for _, cand := range []ProviderTarget{
+		{InstanceID: "claudeAgent", Driver: "claudeAgent", ConfigPath: filepath.Join(home, ".claude.json"), Format: "mcpServers"},
+		{InstanceID: "opencode", Driver: "opencode", ConfigPath: filepath.Join(home, ".config", "opencode", "opencode.json"), Format: "opencode"},
+		{InstanceID: "codex", Driver: "codex", ConfigPath: filepath.Join(home, ".codex", "config.toml"), Format: "codex"},
+	} {
+		if _, err := os.Stat(cand.ConfigPath); err == nil {
+			add(cand)
 		}
 	}
 

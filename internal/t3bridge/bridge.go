@@ -54,20 +54,25 @@ type RelayClient interface {
 
 // Config configures a Bridge instance.
 type Config struct {
-	Relay             RelayClient
-	T3                *MCPClient
-	State             *StateStore
-	Routes            *RouteStore
-	DefaultProject    string
-	DefaultProvider   string
-	DefaultModel      string
-	Logger            *log.Logger
-	PollHold          time.Duration
-	LateReplyGrace    time.Duration
-	RetryInterval     time.Duration
-	UnmatchedReplyTTL time.Duration
-	HeartbeatMs       int
-	Now               func() time.Time
+	Relay                RelayClient
+	T3                   *MCPClient
+	State                *StateStore
+	Routes               *RouteStore
+	DefaultProject       string
+	DefaultProvider      string
+	DefaultModel         string
+	DefaultRuntimeMode   string
+	OwnAgent             string
+	AuthPath             string
+	NotifyExpiryAgent    string
+	ExternalRelayFactory func(configPath string) (ExternalReplyClient, error)
+	Logger               *log.Logger
+	PollHold             time.Duration
+	LateReplyGrace       time.Duration
+	RetryInterval        time.Duration
+	UnmatchedReplyTTL    time.Duration
+	HeartbeatMs          int
+	Now                  func() time.Time
 }
 
 type pendingEvent struct {
@@ -95,6 +100,10 @@ type Bridge struct {
 	pendingRechecks []pendingRecheck
 	unmatchedMu     sync.Mutex
 	unmatchedSeen   map[string]int
+	extMu           sync.Mutex
+	extRelays       map[string]ExternalReplyClient
+	authMaintMu     sync.Mutex
+	lastAuthCheck   time.Time
 }
 
 // NewBridge creates a Bridge from cfg.
@@ -132,12 +141,16 @@ func NewBridge(cfg Config) (*Bridge, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if strings.TrimSpace(cfg.DefaultRuntimeMode) == "" {
+		cfg.DefaultRuntimeMode = "full-access"
+	}
 	return &Bridge{
 		cfg:             cfg,
 		activeSends:     map[string]struct{}{},
 		seenIDs:         map[string]struct{}{},
 		inFlightPending: map[string]int{},
 		unmatchedSeen:   map[string]int{},
+		extRelays:       map[string]ExternalReplyClient{},
 	}, nil
 }
 
@@ -165,6 +178,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 func (b *Bridge) runRetryLoop(ctx context.Context) {
 	ticker := time.NewTicker(b.cfg.RetryInterval)
 	defer ticker.Stop()
+	b.checkAuthMaintenance(ctx)
 	for {
 		select {
 		case <-ctx.Done():
@@ -173,6 +187,8 @@ func (b *Bridge) runRetryLoop(ctx context.Context) {
 			b.recoverInterruptedSends(ctx)
 			b.flushPendingEvents(ctx)
 			b.flushPendingRechecks(ctx)
+			b.pollExternalRouteReplies(ctx)
+			b.checkAuthMaintenance(ctx)
 		}
 	}
 }
@@ -591,8 +607,24 @@ func (b *Bridge) handleInboundRequest(ctx context.Context, req envelope.Request)
 		b.handleUnwatchDirective(ctx, req, dir)
 	case DirectiveStatus:
 		b.handleStatusDirective(ctx, req, dir)
-	case DirectiveSend:
+	case DirectiveSend, DirectiveSteer, DirectiveQueue:
 		b.handleSendDirective(ctx, req, dir)
+	case DirectiveStop:
+		b.handleStopDirective(ctx, req, dir)
+	case DirectiveSwitch:
+		b.handleSwitchDirective(ctx, req, dir)
+	case DirectiveFork:
+		b.handleForkDirective(ctx, req, dir)
+	case DirectiveOrganize:
+		b.handleOrganizeDirective(ctx, req, dir)
+	case DirectiveThreads:
+		b.handleThreadsDirective(ctx, req, dir)
+	case DirectiveSearch:
+		b.handleSearchDirective(ctx, req, dir)
+	case DirectiveProjects:
+		b.handleProjectsDirective(ctx, req)
+	case DirectiveModels:
+		b.handleModelsDirective(ctx, req)
 	default:
 		b.handleLaunchDirective(ctx, req, dir)
 	}
@@ -754,8 +786,16 @@ func (b *Bridge) handleSendDirective(ctx context.Context, req envelope.Request, 
 		_, _ = b.cfg.Relay.Reply(ctx, req.ID, fmt.Sprintf("Failed to record ask state for T3 thread %s: %v", dir.ThreadID, err), envelope.StatusFailed)
 		return
 	}
+	// Optional pre-send model/provider/effort switch when headers accompany thread:/send/steer/queue.
+	if dir.Provider != "" || dir.Model != "" || dir.Effort != "" {
+		if sel, _ := b.resolveDirectiveModel(ctx, dir.Provider, dir.Model, dir.Effort, false); sel != nil {
+			if _, cfgErr := b.cfg.T3.ConfigureThread(ctx, dir.ThreadID, sel); cfgErr != nil {
+				b.cfg.Logger.Printf("t3 bridge: pre-send configure thread %s failed: %v", dir.ThreadID, cfgErr)
+			}
+		}
+	}
 	clientReqID := "tincan-send-" + req.ID
-	if err := b.cfg.T3.SendThreadMessage(ctx, dir.ThreadID, dir.Message, clientReqID); err != nil {
+	if err := b.cfg.T3.SendThreadMessageWithMode(ctx, dir.ThreadID, dir.Message, dir.SendMode, clientReqID); err != nil {
 		_ = b.cfg.State.Update(func(d *StateData) error {
 			delete(d.Asks, req.ID)
 			return nil
@@ -799,7 +839,42 @@ func (b *Bridge) handleLaunchDirective(ctx context.Context, req envelope.Request
 		}
 	}
 
-	modelSel, capsErr := b.resolveLaunchModel(ctx, projectHasDefaultModel)
+	var modelSel *ModelSelection
+	var capsErr error
+	var ws *WorkspaceStrategy
+	runtimeMode := ""
+	interactionMode := ""
+	if req.FromGuest {
+		// Guest isolation: always Scratch, no worktree, no model/provider overrides,
+		// and never full-access.
+		modelSel, capsErr = b.resolveDirectiveModel(ctx, "", "", "", false)
+	} else {
+		modelSel, capsErr = b.resolveDirectiveModel(ctx, dir.Provider, dir.Model, dir.Effort, projectHasDefaultModel)
+		if projectID != "" && dir.Worktree != "" {
+			startOrigin := true
+			ws = &WorkspaceStrategy{
+				Type:            "worktree",
+				StartFromOrigin: &startOrigin,
+			}
+			if dir.Worktree != "true" {
+				if branch, base, ok := strings.Cut(dir.Worktree, " from "); ok {
+					ws.Branch = strings.TrimSpace(branch)
+					ws.BaseRef = strings.TrimSpace(base)
+				} else {
+					ws.Branch = dir.Worktree
+				}
+			}
+		}
+		switch dir.Mode {
+		case "":
+			runtimeMode = b.cfg.DefaultRuntimeMode
+		case "plan":
+			interactionMode = "plan"
+			runtimeMode = b.cfg.DefaultRuntimeMode
+		default:
+			runtimeMode = dir.Mode
+		}
+	}
 
 	var uploaded []T3AttachmentRef
 	for _, att := range req.Attachments {
@@ -834,16 +909,23 @@ func (b *Bridge) handleLaunchDirective(ctx context.Context, req envelope.Request
 	}
 
 	res, err := b.cfg.T3.LaunchThread(ctx, LaunchThreadInput{
-		Title:           title,
-		Message:         prompt,
-		ProjectID:       projectID,
-		Scratch:         scratch,
-		ModelSelection:  modelSel,
-		ClientRequestID: "tincan-ask-" + req.ID,
-		Attachments:     uploaded,
+		Title:             title,
+		GenerateTitle:     true,
+		Message:           prompt,
+		ProjectID:         projectID,
+		Scratch:           scratch,
+		ModelSelection:    modelSel,
+		RuntimeMode:       runtimeMode,
+		InteractionMode:   interactionMode,
+		WorkspaceStrategy: ws,
+		ClientRequestID:   "tincan-ask-" + req.ID,
+		Attachments:       uploaded,
 	})
 	if err != nil {
 		msg := fmt.Sprintf("Failed to launch T3 thread: %v", err)
+		if isRuntimeModeCeilingError(err) {
+			msg += " (Your T3 token's mode ceiling is narrower than " + runtimeMode + "; run `tincan t3 auth` and approve Full access, or pass `mode: supervised` / `--runtime-mode approval-required`.)"
+		}
 		if capsErr != nil {
 			msg += fmt.Sprintf(" (orchestrator_capabilities lookup also failed: %v)", capsErr)
 		}
@@ -1341,7 +1423,7 @@ func (b *Bridge) handleUnseenReplies(ctx context.Context, replies []client.Resul
 			continue
 		}
 
-		msg := formatLateReply(res)
+		msg := formatLateReplyWithRoute(res, rt)
 		clientReqID := fmt.Sprintf("tincan-reply-%s-g%d", res.Request.ID, gen)
 		if err := b.cfg.T3.SendThreadMessage(ctx, rt.ThreadID, msg, clientReqID); err != nil {
 			if isThreadGoneError(err) {
@@ -1423,14 +1505,17 @@ func matchProjectRecord(projects []T3Project, query string) (T3Project, bool) {
 	return T3Project{}, false
 }
 
-// resolveLaunchModel picks modelSelection for external t3_thread_launch calls.
-// External callers have no parent thread to inherit a model from, so T3 Code
-// rejects Scratch or projects with defaultModelSelection == null unless
-// modelSelection is supplied.
-func (b *Bridge) resolveLaunchModel(ctx context.Context, projectHasDefault bool) (*ModelSelection, error) {
-	wantProv := strings.TrimSpace(b.cfg.DefaultProvider)
-	wantModel := strings.TrimSpace(b.cfg.DefaultModel)
-	if wantProv == "" && wantModel == "" && projectHasDefault {
+// resolveDirectiveModel picks modelSelection using per-directive overrides
+// first, then bridge defaults, then T3 orchestrator_capabilities auto-selection.
+func (b *Bridge) resolveDirectiveModel(ctx context.Context, dirProv, dirModel, dirEffort string, projectHasDefault bool) (*ModelSelection, error) {
+	wantProv := strings.TrimSpace(dirProv)
+	wantModel := strings.TrimSpace(dirModel)
+	wantEffort := strings.TrimSpace(dirEffort)
+	if wantProv == "" && wantModel == "" && wantEffort == "" {
+		wantProv = strings.TrimSpace(b.cfg.DefaultProvider)
+		wantModel = strings.TrimSpace(b.cfg.DefaultModel)
+	}
+	if wantProv == "" && wantModel == "" && wantEffort == "" && projectHasDefault {
 		return nil, nil
 	}
 	caps, err := b.cfg.T3.Capabilities(ctx)
@@ -1441,92 +1526,11 @@ func (b *Bridge) resolveLaunchModel(ctx context.Context, projectHasDefault bool)
 		}
 		return nil, err
 	}
-	return pickModelSelection(caps, wantProv, wantModel), nil
+	return pickModelSelectionWithEffort(caps, wantProv, wantModel, wantEffort), nil
 }
 
 func pickModelSelection(caps CapabilitiesResult, wantProv, wantModel string) *ModelSelection {
-	// If an explicit provider/instance was requested, match an exact
-	// providerInstanceId first before falling back to driverKind so a driver
-	// with multiple accounts (e.g. claude-gmail and claudeAgent) always picks
-	// the requested instance.
-	if wantProv != "" {
-		q := strings.ToLower(wantProv)
-		selectFrom := func(p CapabilityProvider) *ModelSelection {
-			model := wantModel
-			if model == "" && len(p.Models) > 0 {
-				model = p.Models[0].ID
-			}
-			if model == "" {
-				return nil
-			}
-			return &ModelSelection{
-				Provider:   p.DriverKind,
-				InstanceID: p.ProviderInstanceID,
-				Model:      model,
-			}
-		}
-		for _, p := range caps.Providers {
-			if p.CanRunChildTask && strings.ToLower(p.ProviderInstanceID) == q {
-				if sel := selectFrom(p); sel != nil {
-					return sel
-				}
-			}
-		}
-		for _, p := range caps.Providers {
-			if p.CanRunChildTask && strings.ToLower(p.DriverKind) == q {
-				if sel := selectFrom(p); sel != nil {
-					return sel
-				}
-			}
-		}
-		if wantModel != "" {
-			return &ModelSelection{Provider: wantProv, Model: wantModel}
-		}
-		return nil
-	}
-
-	// If an explicit model was requested without a provider, find the enabled provider offering it.
-	if wantModel != "" {
-		for _, p := range caps.Providers {
-			if !p.CanRunChildTask {
-				continue
-			}
-			for _, m := range p.Models {
-				if m.ID == wantModel {
-					return &ModelSelection{
-						Provider:   p.DriverKind,
-						InstanceID: p.ProviderInstanceID,
-						Model:      m.ID,
-					}
-				}
-			}
-		}
-		return &ModelSelection{Model: wantModel}
-	}
-
-	// Auto-select from enabled providers in a predictable order.
-	preferredDrivers := []string{"claudeAgent", "codex", "antigravity", "opencode"}
-	for _, drv := range preferredDrivers {
-		for _, p := range caps.Providers {
-			if p.CanRunChildTask && p.DriverKind == drv && len(p.Models) > 0 {
-				return &ModelSelection{
-					Provider:   p.DriverKind,
-					InstanceID: p.ProviderInstanceID,
-					Model:      p.Models[0].ID,
-				}
-			}
-		}
-	}
-	for _, p := range caps.Providers {
-		if p.CanRunChildTask && len(p.Models) > 0 {
-			return &ModelSelection{
-				Provider:   p.DriverKind,
-				InstanceID: p.ProviderInstanceID,
-				Model:      p.Models[0].ID,
-			}
-		}
-	}
-	return nil
+	return pickModelSelectionWithEffort(caps, wantProv, wantModel, "")
 }
 
 func makeThreadTitle(from, body string) string {
@@ -1604,17 +1608,6 @@ func formatPendingQuestion(threadID string, pq PendingQuestion) string {
 	return sb.String()
 }
 
-func formatLateReply(res client.Result) string {
-	from := res.Reply.From
-	if from == "" {
-		from = res.Request.To
-	}
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "Agent Tincan reply from %s (request %s, status %s):\n\n", from, res.Request.ID, res.Reply.Status)
-	sb.WriteString(truncateText(strings.TrimSpace(res.Reply.Body), maxReplyBodyChars))
-	return sb.String()
-}
-
 func watchWantsEvent(w ThreadWatch, ev string) bool {
 	if len(w.Events) == 0 {
 		return true
@@ -1631,9 +1624,14 @@ func isThreadGoneError(err error) bool {
 }
 
 func unwrapGuestText(body string) string {
-	_, after, ok := strings.Cut(body, "<<<GUEST ")
+	// Match the line-anchored opener so we skip the prose header
+	// ("Below, between the line <<<GUEST <nonce>>>> ...").
+	_, after, ok := strings.Cut(body, "\n<<<GUEST ")
 	if !ok {
-		return ""
+		var found bool
+		if after, found = strings.CutPrefix(body, "<<<GUEST "); !found {
+			return ""
+		}
 	}
 	nonce, content, ok := strings.Cut(after, ">>>\n")
 	if !ok {

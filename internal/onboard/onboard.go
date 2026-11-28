@@ -148,7 +148,7 @@ var defaultWake = map[string]string{
 var stockGoodAt = map[string]string{
 	KindHistory:       "chats, images: ChatGPT, claude.ai, Grok, Gemini, Copilot, Codex, Claude Code, Cursor, OpenCode, Gemini/Copilot/Grok CLI",
 	KindNotes:         "saves, finds, reads owner's Agent Notes (family names, birthdays, loyalty numbers); search before asking the owner",
-	KindT3Code:        "runs coding tasks as T3 Code threads and babysits opted-in interactive T3 threads via MCP Events",
+	KindT3Code:        "orchestrates T3 Code threads across models/worktrees, babysits live threads, and routes replies back to T3",
 	KindCouncil:       "asks web, CLI and webhook agents (not Claude Code) one question, ranks answers blind; slow, held for approval by default",
 	KindPass:          "moves one of the owner's chats (by URL or id) into a new chat on a web chat teammate; held for approval by default",
 	KindChatGPTWeb:    "asks ChatGPT (chatgpt.com) in the owner's browser and replies with the answer and any images ChatGPT made",
