@@ -24,6 +24,7 @@ type fakeT3Server struct {
 
 	mu             sync.Mutex
 	projects       []T3Project
+	capabilities   CapabilitiesResult
 	threads        map[string]ThreadReadResult
 	pendingIDs     map[string][]string
 	pendingDetails map[string]PendingQuestion
@@ -38,8 +39,30 @@ type fakeT3Server struct {
 func newFakeT3Server(t *testing.T) *fakeT3Server {
 	t.Helper()
 	f := &fakeT3Server{
-		t:              t,
-		projects:       []T3Project{{ID: "proj-1", Title: "Agent Tincan", WorkspaceRoot: "/Users/test/agent-tincan"}},
+		t:        t,
+		projects: []T3Project{{ID: "proj-1", Title: "Agent Tincan", WorkspaceRoot: "/Users/test/agent-tincan"}},
+		capabilities: CapabilitiesResult{
+			Providers: []CapabilityProvider{
+				{
+					ProviderInstanceID: "claude-gmail",
+					DriverKind:         "claudeAgent",
+					CanRunChildTask:    true,
+					Models:             []CapabilityModel{{ID: "claude-opus-5-5"}},
+				},
+				{
+					ProviderInstanceID: "claudeAgent",
+					DriverKind:         "claudeAgent",
+					CanRunChildTask:    true,
+					Models:             []CapabilityModel{{ID: "claude-sonnet-5-5"}},
+				},
+				{
+					ProviderInstanceID: "codex",
+					DriverKind:         "codex",
+					CanRunChildTask:    true,
+					Models:             []CapabilityModel{{ID: "gpt-6.2-sol"}},
+				},
+			},
+		},
 		threads:        map[string]ThreadReadResult{},
 		pendingIDs:     map[string][]string{},
 		pendingDetails: map[string]PendingQuestion{},
@@ -130,6 +153,8 @@ func (f *fakeT3Server) handleTool(w http.ResponseWriter, id int64, tool string, 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch tool {
+	case "orchestrator_capabilities":
+		writeTool(w, id, f.capabilities)
 	case "t3_project_list":
 		writeTool(w, id, ProjectListResult{Projects: f.projects})
 	case "t3_thread_launch":
@@ -792,5 +817,155 @@ func TestBridgeRecoversInterruptedSendAndDedupsRecheckWatchNotices(t *testing.T)
 	}
 	if len(grokIn.Replies) != 1 || !strings.Contains(grokIn.Replies[0].Reply.Body, "Recovered after crash.") {
 		t.Fatalf("expected recovered ask reply, got %+v", grokIn.Replies)
+	}
+}
+
+func TestPickModelSelection(t *testing.T) {
+	caps := CapabilitiesResult{
+		Providers: []CapabilityProvider{
+			{
+				ProviderInstanceID: "cursor",
+				DriverKind:         "cursor",
+				CanRunChildTask:    false,
+				Models:             []CapabilityModel{{ID: "cursor-1"}},
+			},
+			{
+				ProviderInstanceID: "antigravity",
+				DriverKind:         "antigravity",
+				CanRunChildTask:    true,
+				Models:             []CapabilityModel{{ID: "gemini-4-neon"}},
+			},
+			{
+				ProviderInstanceID: "claude-gmail",
+				DriverKind:         "claudeAgent",
+				CanRunChildTask:    true,
+				Models:             []CapabilityModel{{ID: "claude-opus-5-5"}, {ID: "claude-sonnet-5-5"}},
+			},
+			{
+				ProviderInstanceID: "codex",
+				DriverKind:         "codex",
+				CanRunChildTask:    true,
+				Models:             []CapabilityModel{{ID: "gpt-6.2-sol"}},
+			},
+		},
+	}
+
+	// Auto-select prefers enabled claudeAgent first and skips disabled providers.
+	auto := pickModelSelection(caps, "", "")
+	if auto == nil || auto.Provider != "claudeAgent" || auto.InstanceID != "claude-gmail" || auto.Model != "claude-opus-5-5" {
+		t.Fatalf("auto pick = %+v", auto)
+	}
+
+	// Explicit provider instance without model selects that provider's first model.
+	byProv := pickModelSelection(caps, "antigravity", "")
+	if byProv == nil || byProv.Provider != "antigravity" || byProv.InstanceID != "antigravity" || byProv.Model != "gemini-4-neon" {
+		t.Fatalf("provider pick = %+v", byProv)
+	}
+
+	// Explicit model without provider resolves its owning enabled provider.
+	byModel := pickModelSelection(caps, "", "gpt-6.2-sol")
+	if byModel == nil || byModel.Provider != "codex" || byModel.InstanceID != "codex" || byModel.Model != "gpt-6.2-sol" {
+		t.Fatalf("model pick = %+v", byModel)
+	}
+
+	// Exact providerInstanceId match wins over an earlier instance sharing the same driverKind.
+	capsWithTwoClaude := CapabilitiesResult{
+		Providers: []CapabilityProvider{
+			{
+				ProviderInstanceID: "claude-gmail",
+				DriverKind:         "claudeAgent",
+				CanRunChildTask:    true,
+				Models:             []CapabilityModel{{ID: "claude-opus-5-5"}},
+			},
+			{
+				ProviderInstanceID: "claudeAgent",
+				DriverKind:         "claudeAgent",
+				CanRunChildTask:    true,
+				Models:             []CapabilityModel{{ID: "claude-sonnet-5-5"}},
+			},
+		},
+	}
+	exactInst := pickModelSelection(capsWithTwoClaude, "claudeAgent", "")
+	if exactInst == nil || exactInst.InstanceID != "claudeAgent" || exactInst.Model != "claude-sonnet-5-5" {
+		t.Fatalf("exact instance pick = %+v, want instanceId=claudeAgent model=claude-sonnet-5-5", exactInst)
+	}
+}
+
+func TestBridgeLaunchModelSelectionWiring(t *testing.T) {
+	mesh := testrelay.New(t, relay.Config{})
+	t3Relay := mesh.JoinOnMachineOf(t, "muse", "t3")
+	grok := mesh.Client(t, "grokbot")
+
+	fake := newFakeT3Server(t)
+	fake.mu.Lock()
+	fake.projects = []T3Project{
+		{ID: "proj-no-default", Title: "NoDefault", WorkspaceRoot: "/Users/test/no-default"},
+		{
+			ID:                    "proj-with-default",
+			Title:                 "WithDefault",
+			WorkspaceRoot:         "/Users/test/with-default",
+			DefaultModelSelection: &ModelSelection{Provider: "codex", InstanceID: "codex", Model: "gpt-6.2-sol"},
+		},
+	}
+	fake.mu.Unlock()
+
+	mcpCli, _ := NewMCPClient(fake.srv.URL, "tok", "0.34.0")
+	dir := t.TempDir()
+	br, err := NewBridge(Config{
+		Relay:    t3Relay,
+		T3:       mcpCli,
+		State:    NewStateStore(filepath.Join(dir, "t3-state.json")),
+		Routes:   NewRouteStore(filepath.Join(dir, "t3-routes.json")),
+		PollHold: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Scratch launch -> auto-fills modelSelection from orchestrator_capabilities.
+	askScratch, err := grok.Send(context.Background(), "t3", "scratch task", envelope.KindAsk, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := t3Relay.Claim(context.Background(), askScratch.ID); err != nil {
+		t.Fatal(err)
+	}
+	br.handleLaunchDirective(context.Background(), askScratch, Directive{Kind: DirectiveLaunch, Message: "scratch task"})
+
+	// 2. Project without defaultModelSelection -> auto-fills modelSelection.
+	askNoDef, err := grok.Send(context.Background(), "t3", "project: NoDefault\nrun check", envelope.KindAsk, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := t3Relay.Claim(context.Background(), askNoDef.ID); err != nil {
+		t.Fatal(err)
+	}
+	br.handleLaunchDirective(context.Background(), askNoDef, Directive{Kind: DirectiveLaunch, Project: "NoDefault", Message: "run check"})
+
+	// 3. Project WITH defaultModelSelection -> omits modelSelection so T3 uses project default.
+	askWithDef, err := grok.Send(context.Background(), "t3", "project: WithDefault\nrun check", envelope.KindAsk, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := t3Relay.Claim(context.Background(), askWithDef.ID); err != nil {
+		t.Fatal(err)
+	}
+	br.handleLaunchDirective(context.Background(), askWithDef, Directive{Kind: DirectiveLaunch, Project: "WithDefault", Message: "run check"})
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.launchCalls) != 3 {
+		t.Fatalf("expected 3 launch calls, got %d", len(fake.launchCalls))
+	}
+	ms0, _ := fake.launchCalls[0]["modelSelection"].(map[string]any)
+	if ms0 == nil || ms0["model"] != "claude-opus-5-5" || ms0["provider"] != "claudeAgent" {
+		t.Fatalf("scratch launch missing auto modelSelection: %+v", fake.launchCalls[0])
+	}
+	ms1, _ := fake.launchCalls[1]["modelSelection"].(map[string]any)
+	if fake.launchCalls[1]["projectId"] != "proj-no-default" || ms1 == nil || ms1["model"] != "claude-opus-5-5" {
+		t.Fatalf("no-default project launch missing auto modelSelection: %+v", fake.launchCalls[1])
+	}
+	if _, hasMS := fake.launchCalls[2]["modelSelection"]; hasMS || fake.launchCalls[2]["projectId"] != "proj-with-default" {
+		t.Fatalf("project with defaultModelSelection should omit modelSelection: %+v", fake.launchCalls[2])
 	}
 }

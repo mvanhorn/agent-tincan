@@ -540,11 +540,19 @@ func (c *MCPClient) setHeaders(req *http.Request, method, mcpName string) {
 
 // --- Typed T3 Code tool wrappers ---
 
+// ModelSelection identifies the T3 provider instance and model for t3_thread_launch.
+type ModelSelection struct {
+	Provider   string `json:"provider,omitempty"`
+	InstanceID string `json:"instanceId,omitempty"`
+	Model      string `json:"model"`
+}
+
 // T3Project is one entry returned by t3_project_list.
 type T3Project struct {
-	ID            string `json:"id"`
-	Title         string `json:"title"`
-	WorkspaceRoot string `json:"workspaceRoot"`
+	ID                    string          `json:"id"`
+	Title                 string          `json:"title"`
+	WorkspaceRoot         string          `json:"workspaceRoot"`
+	DefaultModelSelection *ModelSelection `json:"defaultModelSelection,omitempty"`
 }
 
 // ProjectListResult is the decoded response from t3_project_list.
@@ -561,12 +569,42 @@ func (c *MCPClient) ListProjects(ctx context.Context) ([]T3Project, error) {
 	return out.Projects, nil
 }
 
+// CapabilityModel is one model listed by orchestrator_capabilities.
+type CapabilityModel struct {
+	ID    string `json:"id"`
+	Label string `json:"label,omitempty"`
+}
+
+// CapabilityProvider is one provider instance listed by orchestrator_capabilities.
+type CapabilityProvider struct {
+	ProviderInstanceID string            `json:"providerInstanceId"`
+	DriverKind         string            `json:"driverKind"`
+	DisplayName        string            `json:"displayName,omitempty"`
+	Models             []CapabilityModel `json:"models"`
+	CanRunChildTask    bool              `json:"canRunChildTask"`
+}
+
+// CapabilitiesResult is the decoded response from orchestrator_capabilities.
+type CapabilitiesResult struct {
+	Providers []CapabilityProvider `json:"providers"`
+}
+
+// Capabilities returns T3 Code's enabled providers and models.
+func (c *MCPClient) Capabilities(ctx context.Context) (CapabilitiesResult, error) {
+	var out CapabilitiesResult
+	if err := c.CallTool(ctx, "orchestrator_capabilities", map[string]any{}, &out); err != nil {
+		return CapabilitiesResult{}, err
+	}
+	return out, nil
+}
+
 // LaunchThreadInput configures a t3_thread_launch call.
 type LaunchThreadInput struct {
 	Title           string
 	Message         string
 	ProjectID       string
 	Scratch         bool
+	ModelSelection  *ModelSelection
 	ClientRequestID string
 	Attachments     []T3AttachmentRef
 }
@@ -628,6 +666,9 @@ func (c *MCPClient) LaunchThread(ctx context.Context, in LaunchThreadInput) (Lau
 		args["projectId"] = in.ProjectID
 	} else if in.Scratch {
 		args["scratch"] = true
+	}
+	if in.ModelSelection != nil && in.ModelSelection.Model != "" {
+		args["modelSelection"] = in.ModelSelection
 	}
 	if len(in.Attachments) > 0 {
 		args["attachments"] = in.Attachments
