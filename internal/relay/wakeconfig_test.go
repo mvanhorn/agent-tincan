@@ -2,13 +2,18 @@ package relay
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mvanhorn/agent-tincan/internal/wake"
+	"github.com/mvanhorn/agent-tincan/internal/webhooksign"
 )
 
 func TestWakeSettingsAdminOnlyAndLive(t *testing.T) {
@@ -40,16 +45,33 @@ func TestWakeSettingsAdminOnlyAndLive(t *testing.T) {
 
 func TestWakeSettingsConfiguresOpenBotWithoutRestart(t *testing.T) {
 	h := newHarness(t, Config{})
+	const secret = "whsec_M2FzY29tbWVudG9yeS1wYXNzd29yZA=="
+	type delivery struct {
+		header http.Header
+		body   []byte
+		err    error
+	}
+	deliveries := make(chan delivery, 1)
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		select {
+		case deliveries <- delivery{r.Header.Clone(), body, err}:
+		default:
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer hook.Close()
 	p := filepath.Join(t.TempDir(), "wake.json")
 	if err := os.WriteFile(p, []byte(`{"other":{"method":"wait"},"grokbot":{"method":"webhook","url":"https://old.example/hook","hmac_secret":"keep-me","max_per_hour":3}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	w := wake.New(wake.Config{}, nil, wake.Options{})
+	w := wake.New(wake.Config{}, nil, wake.Options{Debounce: time.Millisecond, Queued: h.srv.QueuedCount})
 	defer w.Stop()
 	w.SetConfigPath(p)
 	h.srv.SetWakeSettings(w)
 	h.srv.SetWakeNamer(w)
-	body := `{"webhook":"https://signal.openbot.run/v1/webhooks/test","format":"standard-webhooks","signing_secret":"whsec_M2FzY29tbWVudG9yeS1wYXNzd29yZA==","replace_auth":true}`
+	h.srv.SetEvents(w)
+	body := `{"webhook":"` + hook.URL + `","format":"standard-webhooks","signing_secret":"` + secret + `","replace_auth":true}`
 	h.do(macAddr, "PUT", "/v1/admin/wake-config/grokbot", body, http.StatusOK, nil)
 	raw, err := os.ReadFile(p)
 	if err != nil {
@@ -68,6 +90,23 @@ func TestWakeSettingsConfiguresOpenBotWithoutRestart(t *testing.T) {
 	}
 	if config["other"].Method != "wait" || config["grokbot"].MaxPerHour != 3 || config["grokbot"].HMACSecret != "" {
 		t.Fatalf("lost existing settings: %#v", config)
+	}
+	h.do(instinctAddr, "POST", "/v1/send", `{"to":"grokbot","body":"hello"}`, http.StatusCreated, nil)
+	select {
+	case got := <-deliveries:
+		id := got.header.Get("webhook-id")
+		ts, err := strconv.ParseInt(got.header.Get("webhook-timestamp"), 10, 64)
+		if got.err != nil || err != nil || id == "" || !webhooksign.Verify(secret, id, ts, got.body, got.header.Get("webhook-signature")) {
+			t.Fatal("running relay did not send a valid Standard Webhooks signature")
+		}
+		var event struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(got.body, &event); err != nil || event.Type != "tincan.request" {
+			t.Fatalf("unexpected wake payload: %s (%v)", got.body, err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no webhook delivered after live configuration")
 	}
 }
 

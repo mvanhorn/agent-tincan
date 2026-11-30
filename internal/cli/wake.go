@@ -66,7 +66,7 @@ func wakeCmd() *cobra.Command {
 			}
 			secret := strings.TrimSuffix(strings.TrimSuffix(string(b), "\n"), "\r")
 			if secret == "" {
-				return errors.New("Standard Webhooks signing secret is required on stdin")
+				return errors.New("signing secret is required on stdin")
 			}
 			in.SigningSecret = &secret
 		}
