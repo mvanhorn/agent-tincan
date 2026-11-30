@@ -211,6 +211,12 @@ must be signed in to Tailscale as your owner and must not carry an agent tag.
 
 ## PART B: join the team
 
+OpenBot skips the local install, invite and stdio steps below. On an admin
+device, run `tincan connect openbot`. In OpenBot Marketplace, Apps, add the
+printed URL as a custom Streamable HTTP app named Agent Tincan, sign in with
+the code, and check `list_agents` from a fresh chat. For the signed wake and
+for connecting more than one bot, see docs/adapters/openbot.md.
+
 B1. Install tincan (above).
 
 B2. Manus Cue:

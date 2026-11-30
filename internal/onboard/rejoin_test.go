@@ -54,6 +54,12 @@ func TestEveryAgentGetsTheSelfHealLine(t *testing.T) {
 			}
 			continue
 		}
+		if kind == KindOpenBot {
+			if !strings.Contains(txt, "tincan connect a-openbot") || strings.Contains(txt, "tincan rejoin") {
+				t.Errorf("OpenBot block should reconnect through OAuth:\n%s", txt)
+			}
+			continue
+		}
 		want := "tincan rejoin --relay " + relayURL
 		if kind == KindProxySandbox {
 			want += " --proxy "
@@ -75,6 +81,19 @@ func TestSandboxRecipesKeepMachineName(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(block(t, k, "instinct").Setup, "\n"), "same machine name") {
 		t.Error("e2b-email setup should say to keep the same machine name")
+	}
+}
+
+func TestOpenBotRecipeUsesOAuthAndSignedWake(t *testing.T) {
+	k := build(t, Options{RelayURL: relayURL, Offline: true})
+	steps := strings.Join(recipe(t, k, KindOpenBot).Steps, "\n")
+	for _, want := range []string{"tincan connect <name>", "0.81.0+", "Agent Tincan", "--format standard-webhooks --signing-secret-stdin"} {
+		if !strings.Contains(steps, want) {
+			t.Errorf("OpenBot recipe missing %q:\n%s", want, steps)
+		}
+	}
+	if strings.Contains(steps, "stdio") || strings.Contains(steps, "tincan invite") {
+		t.Errorf("OpenBot recipe should use OAuth only:\n%s", steps)
 	}
 }
 

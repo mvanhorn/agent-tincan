@@ -13,7 +13,7 @@ import (
 // names cross back to an admin; ordinary agents cannot read or change it.
 type WakeSettings interface {
 	WakeMethods() map[string]string
-	ConfigureWebhook(agent, endpoint, token string, setToken bool) error
+	ConfigureWebhook(agent, endpoint, token string, setToken bool, format, signingSecret string, setSigningSecret, replaceAuth bool) error
 }
 
 func (s *Server) SetWakeSettings(settings WakeSettings) { s.wakeSettings = settings }
@@ -41,13 +41,16 @@ func (s *Server) handleWakeSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Webhook     string  `json:"webhook"`
-		BearerToken *string `json:"bearer_token,omitempty"`
+		Webhook       string  `json:"webhook"`
+		BearerToken   *string `json:"bearer_token,omitempty"`
+		Format        string  `json:"format,omitempty"`
+		SigningSecret *string `json:"signing_secret,omitempty"`
+		ReplaceAuth   bool    `json:"replace_auth,omitempty"`
 	}
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&in); err != nil {
-		writeErr(w, http.StatusBadRequest, errors.New("body must contain webhook and optional bearer_token"))
+		writeErr(w, http.StatusBadRequest, errors.New("body must contain webhook and optional bearer_token, format and signing_secret"))
 		return
 	}
 	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
@@ -58,7 +61,11 @@ func (s *Server) handleWakeSettings(w http.ResponseWriter, r *http.Request) {
 	if in.BearerToken != nil {
 		token = *in.BearerToken
 	}
-	if err := s.wakeSettings.ConfigureWebhook(name, in.Webhook, token, in.BearerToken != nil); err != nil {
+	signingSecret := ""
+	if in.SigningSecret != nil {
+		signingSecret = *in.SigningSecret
+	}
+	if err := s.wakeSettings.ConfigureWebhook(name, in.Webhook, token, in.BearerToken != nil, in.Format, signingSecret, in.SigningSecret != nil, in.ReplaceAuth); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}

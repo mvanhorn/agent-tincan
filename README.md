@@ -877,7 +877,7 @@ See the [trust model](docs/trust-model.md#per-request-workers) for what this mod
 | Cursor CLI | `cursor-cli` | command | [cursor-cli.md](docs/adapters/cursor-cli.md) |
 | Hermes Agent | `hermes` | webhook (or command) | [hermes.md](docs/adapters/hermes.md) |
 | OpenClaw | `openclaw` | webhook | [openclaw.md](docs/adapters/openclaw.md) |
-| OpenBot | `generic` | webhook (`standard-webhooks`) | [openbot.md](docs/adapters/openbot.md) |
+| OpenBot | `openbot` | webhook (`standard-webhooks`) | [openbot.md](docs/adapters/openbot.md) |
 | ChatGPT | `chatgpt` | none (or `mcp-events` while subscribed) | [chatgpt.md](docs/adapters/chatgpt.md) |
 | Fo-style agent started by a platform cron | `scheduled` | schedule | [scheduled.md](docs/adapters/scheduled.md) |
 | Hark, a hosted assistant that keeps only `/workspace` | `scheduled` | schedule | [hark.md](docs/adapters/hark.md) |
@@ -1339,29 +1339,11 @@ Restart the Gateway after changing `mcp.servers` or `hooks`. If the machine is n
 
 [docs/adapters/openclaw.md](docs/adapters/openclaw.md)
 
-### OpenBot (MCP gateway and a Standard Webhooks routine)
+### OpenBot (OAuth MCP and a signed routine)
 
-#### What it is
+[OpenBot](https://openbot.run) runs AI teammates on your computer. Add the relay’s MCP gateway as a custom app, sign in with `tincan connect openbot`, and use a signed webhook to wake the bot’s routine.
 
-[OpenBot](https://openbot.run) is a desktop app that runs a team of AI teammates on your computer. Its agents reach Agent Tincan through the relay's public MCP gateway, added in OpenBot under Marketplace, Apps, Add custom and signed in with OAuth (`tincan connect openbot` prints the URL and a one-time code). The URL must be https, or http on loopback; OpenBot refuses OAuth over a plain `http://100.x` tailnet address.
-
-#### One-time setup
-
-Create a routine with "When to run: Webhook" and "Use the sender's secret", paste a `whsec_` secret, and point `wake.json` at the routine's URL:
-
-```json
-{ "openbot": { "method": "webhook", "format": "standard-webhooks", "url": "https://signal.openbot.run/v1/webhooks/<uuid>", "signing_secret": "whsec_<same secret as the routine>" } }
-```
-
-#### Limits and gotchas
-
-- The body is metadata only (type, counts, request ids), because it passes through OpenBot's cloud relay.
-- OpenBot's relay does not queue: an offline OpenBot answers 503 and drops the wake. The request stays queued, and the relay sends the wake again every `--wake-grace` until openbot checks in.
-- Personal use is free; work use needs OpenBot's commercial license from 2026-12-01.
-
-#### Adapter doc
-
-[docs/adapters/openbot.md](docs/adapters/openbot.md)
+See [the OpenBot setup guide](docs/adapters/openbot.md) for sign-in and `tincan wake set`.
 
 ### ChatGPT through the OAuth MCP gateway
 

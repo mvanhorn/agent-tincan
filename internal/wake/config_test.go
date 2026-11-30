@@ -2,14 +2,37 @@ package wake
 
 import (
 	"encoding/json"
-	"github.com/mvanhorn/agent-tincan/internal/envelope"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/mvanhorn/agent-tincan/internal/envelope"
 )
+
+func TestConfigureWebhookRejectsEmptySigningSecret(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "wake.json")
+	original := `{"openbot":{"method":"webhook","url":"https://old.example/hook"}}`
+	if err := os.WriteFile(p, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(cfg, nil, Options{})
+	defer w.Stop()
+	w.SetConfigPath(p)
+	if err := w.ConfigureWebhook("openbot", "https://new.example/hook", "", false, "", "", true, false); err == nil {
+		t.Fatal("accepted an explicitly empty signing secret")
+	}
+	got, err := os.ReadFile(p)
+	if err != nil || string(got) != original || w.cfg["openbot"].URL != "https://old.example/hook" {
+		t.Fatalf("rejected update changed disk or live settings: %q, %v", got, err)
+	}
+}
 
 func TestConfigureWebhookPersistsAndApplies(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "wake.json")
@@ -23,7 +46,7 @@ func TestConfigureWebhookPersistsAndApplies(t *testing.T) {
 	w := New(cfg, nil, Options{})
 	defer w.Stop()
 	w.SetConfigPath(p)
-	if err := w.ConfigureWebhook("grokbot", "https://new.example/hook", "private-token", true); err != nil {
+	if err := w.ConfigureWebhook("grokbot", "https://new.example/hook", "private-token", true, "", "", false, false); err != nil {
 		t.Fatal(err)
 	}
 	saved, err := LoadConfig(p)
@@ -48,7 +71,7 @@ func TestConfigureWebhookPersistsAndApplies(t *testing.T) {
 		})
 	}
 	for range 5 {
-		if err := w.ConfigureWebhook("grokbot", "http://localhost:8080/hook", "", false); err != nil {
+		if err := w.ConfigureWebhook("grokbot", "http://localhost:8080/hook", "", false, "", "", false, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -57,12 +80,12 @@ func TestConfigureWebhookPersistsAndApplies(t *testing.T) {
 		t.Fatal("not applied or token lost")
 	}
 	for _, bad := range []string{"file:///tmp/key", "https://user:secret@example.com", "https://", "https://example.com/#secret"} {
-		if err := w.ConfigureWebhook("grokbot", bad, "", false); err == nil || strings.Contains(err.Error(), "secret") {
+		if err := w.ConfigureWebhook("grokbot", bad, "", false, "", "", false, false); err == nil || strings.Contains(err.Error(), "secret") {
 			t.Fatalf("unsafe URL or error: %v", err)
 		}
 	}
 	before, _ := os.ReadFile(p)
-	if err := w.ConfigureWebhook("bad/name", "https://example.com", "", false); err == nil {
+	if err := w.ConfigureWebhook("bad/name", "https://example.com", "", false, "", "", false, false); err == nil {
 		t.Fatal("bad name accepted")
 	}
 	after, _ := os.ReadFile(p)
@@ -76,7 +99,7 @@ func TestConfigureWebhookFailureKeepsLiveConfig(t *testing.T) {
 	w := New(Config{"agent": {Method: None}}, nil, Options{})
 	defer w.Stop()
 	w.SetConfigPath(path)
-	if err := w.ConfigureWebhook("agent", "https://example.com/hook", "secret-value", true); err == nil {
+	if err := w.ConfigureWebhook("agent", "https://example.com/hook", "secret-value", true, "", "", false, false); err == nil {
 		t.Fatal("missing directory accepted")
 	}
 	if w.WakeMethod("agent") != None {
@@ -85,13 +108,13 @@ func TestConfigureWebhookFailureKeepsLiveConfig(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.ConfigureWebhook("agent", "https://example.com/hook", "secret-value", true); err != nil {
+	if err := w.ConfigureWebhook("agent", "https://example.com/hook", "secret-value", true, "", "", false, false); err != nil {
 		t.Fatal(err)
 	}
 	if w.WakeMethod("agent") != Webhook {
 		t.Fatal("none to webhook not applied")
 	}
-	if err := w.ConfigureWebhook("agent", "https://example.com/hook", "", true); err != nil {
+	if err := w.ConfigureWebhook("agent", "https://example.com/hook", "", true, "", "", false, false); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := LoadConfig(path)
@@ -101,7 +124,7 @@ func TestConfigureWebhookFailureKeepsLiveConfig(t *testing.T) {
 	if err := os.WriteFile(path, []byte("broken secret-value"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	err = w.ConfigureWebhook("agent", "https://example.com/hook", "", false)
+	err = w.ConfigureWebhook("agent", "https://example.com/hook", "", false, "", "", false, false)
 	if err == nil || strings.Contains(err.Error(), "secret-value") {
 		t.Fatalf("bad error: %v", err)
 	}
@@ -125,7 +148,7 @@ func TestConfigureWebhookChangesActualWakeDestination(t *testing.T) {
 	w := New(cfg, nil, Options{Debounce: time.Millisecond})
 	defer w.Stop()
 	w.SetConfigPath(path)
-	if err := w.ConfigureWebhook("agent", newServer.URL+"/updated", "new-token", true); err != nil {
+	if err := w.ConfigureWebhook("agent", newServer.URL+"/updated", "new-token", true, "", "", false, false); err != nil {
 		t.Fatal(err)
 	}
 	w.Queued(t.Context(), envelope.Request{ID: "request", To: "agent", Kind: envelope.KindAsk})
@@ -138,6 +161,20 @@ func TestConfigureWebhookChangesActualWakeDestination(t *testing.T) {
 	}
 	if newDest.path(0) != "/updated" || newDest.auth[0] != "Bearer new-token" {
 		t.Fatal("new settings not used by webhook")
+	}
+}
+
+func TestConfigureWebhookRequiresReplaceAuthForLiveAuth(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wake.json")
+	w := New(Config{"agent": {Method: Webhook, URL: "https://old.example/hook", BearerToken: "live-secret"}}, nil, Options{})
+	defer w.Stop()
+	w.SetConfigPath(path)
+	err := w.ConfigureWebhook("agent", "https://signal.openbot.run/v1/webhooks/test", "", true, FormatStandardWebhooks, "whsec_M2FzY29tbWVudG9yeS1wYXNzd29yZA==", true, false)
+	if err == nil || !strings.Contains(err.Error(), "--replace-auth") {
+		t.Fatalf("implicit live auth replacement: %v", err)
+	}
+	if got := w.target("agent").BearerToken; got != "live-secret" {
+		t.Fatalf("live bearer changed: %q", got)
 	}
 }
 
@@ -177,7 +214,7 @@ func TestConfigureWebhookDoesNotActivateUnrelatedDiskEdits(t *testing.T) {
 	if err := os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.ConfigureWebhook("hook", "https://updated.example/hook", "", false); err != nil {
+	if err := w.ConfigureWebhook("hook", "https://updated.example/hook", "", false, "", "", false, false); err != nil {
 		t.Fatal(err)
 	}
 	saved, err := LoadConfig(path)
@@ -194,7 +231,7 @@ func TestConfigureWebhookDoesNotActivateUnrelatedDiskEdits(t *testing.T) {
 	if live.URL != "https://updated.example/hook" || live.BearerToken != "live-token" || live.MaxPerHour != 3 {
 		t.Fatalf("unexpected live webhook: %#v", live)
 	}
-	if err := w.ConfigureWebhook("hook", "https://updated.example/hook", "explicit-token", true); err != nil {
+	if err := w.ConfigureWebhook("hook", "https://updated.example/hook", "explicit-token", true, "", "", false, false); err != nil {
 		t.Fatal(err)
 	}
 	saved, err = LoadConfig(path)

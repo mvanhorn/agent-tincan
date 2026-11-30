@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -35,4 +36,59 @@ func TestWakeSettingsAdminOnlyAndLive(t *testing.T) {
 	h.do(macAddr, "PUT", "/v1/admin/wake-config/grokbot", `{"webhook":"file:///private-token"}`, http.StatusBadRequest, nil)
 	h.do(macAddr, "PUT", "/v1/admin/wake-config/grokbot", `{"webhook":`, http.StatusBadRequest, nil)
 	h.do(macAddr, "PUT", "/v1/admin/wake-config/grokbot", `{"webhook":"https://example.com","unknown":"private-token"}`, http.StatusBadRequest, nil)
+}
+
+func TestWakeSettingsConfiguresOpenBotWithoutRestart(t *testing.T) {
+	h := newHarness(t, Config{})
+	p := filepath.Join(t.TempDir(), "wake.json")
+	if err := os.WriteFile(p, []byte(`{"other":{"method":"wait"},"grokbot":{"method":"webhook","url":"https://old.example/hook","hmac_secret":"keep-me","max_per_hour":3}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := wake.New(wake.Config{}, nil, wake.Options{})
+	defer w.Stop()
+	w.SetConfigPath(p)
+	h.srv.SetWakeSettings(w)
+	h.srv.SetWakeNamer(w)
+	body := `{"webhook":"https://signal.openbot.run/v1/webhooks/test","format":"standard-webhooks","signing_secret":"whsec_M2FzY29tbWVudG9yeS1wYXNzd29yZA==","replace_auth":true}`
+	h.do(macAddr, "PUT", "/v1/admin/wake-config/grokbot", body, http.StatusOK, nil)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config map[string]wake.Target
+	if err := json.Unmarshal(raw, &config); err != nil {
+		t.Fatal(err)
+	}
+	target := config["grokbot"]
+	if w.WakeMethod("grokbot") != "webhook" {
+		t.Fatal("new signed wake not applied")
+	}
+	if target.Format != wake.FormatStandardWebhooks || target.SigningSecret == "" || target.MaxPerHour != 3 || target.HMACSecret != "" {
+		t.Fatal(target)
+	}
+	if config["other"].Method != "wait" || config["grokbot"].MaxPerHour != 3 || config["grokbot"].HMACSecret != "" {
+		t.Fatalf("lost existing settings: %#v", config)
+	}
+}
+
+func TestWakeSettingsRejectsImplicitAuthReplacement(t *testing.T) {
+	h := newHarness(t, Config{})
+	p := filepath.Join(t.TempDir(), "wake.json")
+	before := `{"grokbot":{"method":"webhook","url":"https://old.example/hook","hmac_secret":"keep-me"}}`
+	if err := os.WriteFile(p, []byte(before), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := wake.New(wake.Config{}, nil, wake.Options{})
+	defer w.Stop()
+	w.SetConfigPath(p)
+	h.srv.SetWakeSettings(w)
+	body := `{"webhook":"https://signal.openbot.run/v1/webhooks/test","format":"standard-webhooks","signing_secret":"whsec_M2FzY29tbWVudG9yeS1wYXNzd29yZA=="}`
+	h.do(macAddr, "PUT", "/v1/admin/wake-config/grokbot", body, http.StatusBadRequest, nil)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != before {
+		t.Fatalf("implicit replacement changed config: %s", raw)
+	}
 }

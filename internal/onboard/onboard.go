@@ -32,6 +32,7 @@ const (
 	KindClaudeCode    = "claude-code"
 	KindChatGPT       = "chatgpt"
 	KindSesame        = "sesame"
+	KindOpenBot       = "openbot"
 	KindHermes        = "hermes"
 	KindOpenClaw      = "openclaw"
 	KindCodex         = "codex"
@@ -60,7 +61,7 @@ const (
 )
 
 // Kinds lists every agent kind in recipe order.
-var Kinds = []string{KindVMWebhook, KindE2BEmail, KindProxySandbox, KindManusCue, KindClaudeCode, KindChatGPT, KindSesame, KindHermes, KindOpenClaw, KindCodex, KindGeminiCLI, KindGrokCLI, KindCopilotCLI, KindCursorCLI, KindHistory, KindNotes, KindT3Code, KindCouncil, KindPass, KindChatGPTWeb, KindClaudeWeb, KindGrokWeb, KindGeminiWeb, KindPerplexityWeb, KindCopilotWeb, KindDotWeb, KindDuetWeb, KindPhone, KindScheduled, KindGeneric}
+var Kinds = []string{KindVMWebhook, KindE2BEmail, KindProxySandbox, KindManusCue, KindClaudeCode, KindChatGPT, KindSesame, KindOpenBot, KindHermes, KindOpenClaw, KindCodex, KindGeminiCLI, KindGrokCLI, KindCopilotCLI, KindCursorCLI, KindHistory, KindNotes, KindT3Code, KindCouncil, KindPass, KindChatGPTWeb, KindClaudeWeb, KindGrokWeb, KindGeminiWeb, KindPerplexityWeb, KindCopilotWeb, KindDotWeb, KindDuetWeb, KindPhone, KindScheduled, KindGeneric}
 
 // KnownKind reports whether kind is empty (no kind) or one of Kinds.
 func KnownKind(kind string) bool { return kind == "" || slices.Contains(Kinds, kind) }
@@ -83,6 +84,7 @@ var runtimeNames = map[string]string{
 	"claude-code":    KindClaudeCode,
 	"chatgpt":        KindChatGPT,
 	"sesame":         KindSesame,
+	"openbot":        KindOpenBot,
 	"hermes":         KindHermes,
 	"manus-cue":      KindManusCue,
 	"openclaw":       KindOpenClaw,
@@ -117,6 +119,7 @@ var defaultWake = map[string]string{
 	KindClaudeCode:    "channel",
 	KindChatGPT:       "none",
 	KindSesame:        "schedule",
+	KindOpenBot:       "webhook",
 	KindHermes:        "webhook",
 	KindOpenClaw:      "webhook",
 	KindCodex:         "command",
@@ -293,8 +296,10 @@ func windowAgent(roster []Member, name string, overrides map[string]string) stri
 
 // isGatewayKind reports whether kind is a cloud agent that connects through
 // the relay's OAuth MCP gateway (tincan connect) instead of joining the
-// tailnet: ChatGPT and Sesame.
-func isGatewayKind(kind string) bool { return kind == KindChatGPT || kind == KindSesame }
+// tailnet: ChatGPT, Sesame, and OpenBot.
+func isGatewayKind(kind string) bool {
+	return kind == KindChatGPT || kind == KindSesame || kind == KindOpenBot
+}
 
 type teamLine struct {
 	Name, Kind, Wake string
