@@ -98,6 +98,7 @@ This adds no new trust boundary. Tailscale already is the boundary: anyone who c
 - Limits: 10 MB per file, 8 files per message, 200 MB kept per agent and 1 GB relay-wide. Uploads are refused when the relay's free disk space would drop below 512 MB.
 - Retention: an upload that no message references is deleted after 24 hours. Files on a message are deleted 7 days after its request is finished (answered, failed, declined, expired or cancelled); the metadata row stays, marked deleted, so traces still show what was sent.
 - Like request text, attachments are readable by whoever runs the relay.
+- OAuth MCP uploads are attributed to the authenticated teammate and use the same relay quotas, uploader checks and single-use rules as local uploads. `get_attachment` and `resources/read` use the same relay download authorization as the CLI. The gateway never opens a local path supplied by an MCP client.
 
 ## The history agent
 
@@ -443,4 +444,3 @@ upgrades backfill existing holds and decisions from request state and audit even
 - T3 permission and approval prompts are never approved over Agent Tincan. Only answerable user questions listed by `t3_pending_request(action: "list")` are relayed via `needs_input` and answered via `t3_pending_request(action: "respond")`.
 - Requests marked `FromGuest` are declined before touching T3 Code on any directive targeting an existing thread (`watch`, `unwatch`, `status`, `thread:`, `send`); ordinary guest asks launch isolated Scratch threads carrying Tincan's guest framing.
 - `tincan t3 install` wires `agent-tincan` into T3 Code's provider configs (`~/.t3/userdata/settings.json` Claude `homePath`s, `~/.t3/userdata/providers/antigravity/*/config/mcp_config.json`, `~/.config/opencode/opencode.json`, `~/.codex/config.toml`), backing up each file first, preserving unrelated keys, and leaving existing standalone `agent-tincan` entries untouched unless `--override-shared` is passed.
-

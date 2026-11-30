@@ -1,6 +1,7 @@
 package gateway_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -152,6 +154,145 @@ func TestChatGPTConnectsAndAsks(t *testing.T) {
 	reqs := in.Requests
 	if err != nil || len(reqs) != 1 || reqs[0].From != "chatgpt" {
 		t.Fatalf("instinct got %+v, %v", reqs, err)
+	}
+}
+
+func TestRemoteAttachmentUploadAboveNormalRequestLimit(t *testing.T) {
+	e, _ := setupWithEvents(t)
+	e.m.Server.SetAttachmentDir(t.TempDir())
+	code, _, err := e.conn.Connect(t.Context(), "sender", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _ := e.login(t, code)
+	cs := e.mcpSession(t, tok)
+	payload := strings.Repeat("x", int(client.MaxAttachmentBytes))
+	id := uploadRemoteFixture(t, cs, "large.txt", "text/plain", []byte(payload))
+	read, err := cs.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "attachment://" + id})
+	if err != nil || len(read.Contents) != 1 || read.Contents[0].Text != payload {
+		t.Fatalf("resource content did not round-trip: %v", err)
+	}
+	over, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "upload_attachment", Arguments: map[string]any{
+		"name": "too-large.txt", "content": base64.StdEncoding.EncodeToString([]byte(payload + "x")),
+	}})
+	if err != nil || !over.IsError || !strings.Contains(toolText(over), "exceeds the relay limit") {
+		t.Fatalf("one byte over did not return the upload limit error: %v %s", err, toolText(over))
+	}
+	response, _ := postMCP(t, e.gw.URL+"/mcp", tok, nil, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "events/list",
+		"params": map[string]any{"padding": strings.Repeat("x", int(client.Defaults(client.RelayAPI).MaxBodyBytes))},
+	})
+	if response.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized MCP Events request returned HTTP %d", response.StatusCode)
+	}
+}
+
+func toolText(res *mcp.CallToolResult) string {
+	if res == nil {
+		return "<nil>"
+	}
+	var out strings.Builder
+	for _, content := range res.Content {
+		if text, ok := content.(*mcp.TextContent); ok {
+			out.WriteString(text.Text)
+		}
+	}
+	return out.String()
+}
+
+func uploadRemoteFixture(t *testing.T, cs *mcp.ClientSession, name, mime string, content []byte) string {
+	t.Helper()
+	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "upload_attachment", Arguments: map[string]any{
+		"name": name, "mime": mime, "content": base64.StdEncoding.EncodeToString(content),
+	}})
+	if err != nil || res.IsError {
+		t.Fatalf("upload_attachment: %v %s", err, toolText(res))
+	}
+	match := regexp.MustCompile(`(?m)^Attachment ([0-9a-f]{20}) uploaded`).FindStringSubmatch(toolText(res))
+	if len(match) != 2 {
+		t.Fatalf("upload did not return an attachment id: %s", toolText(res))
+	}
+	return match[1]
+}
+
+func TestRemoteAttachmentAskReplyAndRecipientRead(t *testing.T) {
+	e := setup(t)
+	e.m.Server.SetAttachmentDir(t.TempDir())
+	connect := func(name string) *mcp.ClientSession {
+		t.Helper()
+		code, _, err := e.conn.Connect(t.Context(), name, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, _ := e.login(t, code)
+		return e.mcpSession(t, token)
+	}
+	sender, recipient, outsider := connect("sender"), connect("recipient"), connect("outsider")
+	const first = "remote ask fixture\n"
+	firstID := uploadRemoteFixture(t, sender, "ask.txt", "text/plain", []byte(first))
+	ask, err := sender.CallTool(t.Context(), &mcp.CallToolParams{Name: "ask", Arguments: map[string]any{
+		"to": "recipient", "message": "read the attachment", "attach": []string{firstID}, "wait_seconds": 1,
+	}})
+	if err != nil || ask.IsError {
+		t.Fatalf("ask with uploaded id: %v %s", err, toolText(ask))
+	}
+	requestID := regexp.MustCompile(`[a-f0-9]{20}`).FindString(toolText(ask))
+	if requestID == "" {
+		t.Fatalf("ask has no request id: %s", toolText(ask))
+	}
+	inbox, err := recipient.CallTool(t.Context(), &mcp.CallToolParams{Name: "check_inbox", Arguments: map[string]any{}})
+	if err != nil || inbox.IsError || !strings.Contains(toolText(inbox), firstID) {
+		t.Fatalf("recipient inbox: %v %s", err, toolText(inbox))
+	}
+	if strings.Contains(toolText(inbox), first) {
+		t.Fatal("inbox expanded non-image content automatically")
+	}
+	read, err := recipient.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_attachment", Arguments: map[string]any{"id": firstID}})
+	if err != nil || read.IsError || !strings.Contains(toolText(read), first) {
+		t.Fatalf("recipient read: %v %s", err, toolText(read))
+	}
+	second := []byte{0, 0xff, 'b', 0, '\n'}
+	secondID := uploadRemoteFixture(t, recipient, "reply.bin", "application/octet-stream", second)
+	reply, err := recipient.CallTool(t.Context(), &mcp.CallToolParams{Name: "reply", Arguments: map[string]any{
+		"request_id": requestID, "message": "fixture returned", "attach": []string{secondID},
+	}})
+	if err != nil || reply.IsError {
+		t.Fatalf("reply with uploaded id: %v %s", err, toolText(reply))
+	}
+	got, err := sender.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_reply", Arguments: map[string]any{"request_id": requestID}})
+	if err != nil || got.IsError || !strings.Contains(toolText(got), secondID) || len(got.Content) != 1 {
+		t.Fatalf("reply should list the attachment without expanding it: %v %s", err, toolText(got))
+	}
+	returned, err := sender.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_attachment", Arguments: map[string]any{"id": secondID}})
+	if err != nil || returned.IsError || len(returned.Content) != 2 {
+		t.Fatalf("sender read of reply attachment: %v %s", err, toolText(returned))
+	}
+	uri := "attachment://" + secondID
+	embedded, ok := returned.Content[1].(*mcp.EmbeddedResource)
+	if !ok || embedded.Resource.URI != uri || !bytes.Equal(embedded.Resource.Blob, second) {
+		t.Fatalf("reply attachment is not the expected embedded resource: %#v", returned.Content[1])
+	}
+	resource, err := sender.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: uri})
+	if err != nil || len(resource.Contents) != 1 || !bytes.Equal(resource.Contents[0].Blob, second) {
+		t.Fatalf("resources/read did not return the exact reply bytes: %#v, %v", resource, err)
+	}
+	denied, err := outsider.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_attachment", Arguments: map[string]any{"id": firstID}})
+	if err != nil || !denied.IsError {
+		t.Fatalf("unrelated reader should receive a tool error: %v %s", err, toolText(denied))
+	}
+	if _, err := outsider.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: uri}); err == nil {
+		t.Fatal("unrelated reader could read the reply resource")
+	}
+	for _, tc := range []struct {
+		client *mcp.ClientSession
+		want   string
+	}{{outsider, "403"}, {sender, "409"}} {
+		res, err := tc.client.CallTool(t.Context(), &mcp.CallToolParams{Name: "ask", Arguments: map[string]any{
+			"to": "recipient", "message": "must refuse attachment", "attach": []string{firstID}, "wait_seconds": 1,
+		}})
+		if err != nil || !res.IsError || !strings.Contains(toolText(res), tc.want) {
+			t.Fatalf("attachment send should fail with relay status %s: %v %s", tc.want, err, toolText(res))
+		}
 	}
 }
 

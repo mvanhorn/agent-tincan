@@ -40,4 +40,5 @@ While an agent has an active, unexpired subscription (and no non-`none` override
 
 - Without MCP Events subscriptions, ChatGPT only acts while you are talking to it, so its wake method is `none`.
 - Five wrong login codes in ten minutes lock the login page for everyone until the window passes.
+- The gateway supports [attachment upload and retrieval](agent-instructions.md#attaching-and-receiving-files). What an app displays or passes to its model depends on its MCP client.
 - `tincan remove chatgpt` revokes its tokens and terminates any active MCP Events subscriptions immediately.

@@ -3,14 +3,21 @@ package mcpserver_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"image"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -784,19 +791,19 @@ func emptyDirs(t *testing.T) func() {
 	}
 }
 
-// A server without local files (the gateway's shape) shows images it
-// receives, says other files are not saved here, writes nothing to disk,
-// and its instructions do not promise local attach or saving.
+// A server without local files (the gateway's shape) shows images and
+// returns other files as embedded resources, writes nothing to disk,
+// and accepts uploaded content rather than relay-host paths.
 func TestGatewayShapeReceivesAttachments(t *testing.T) {
 	m := attachMesh(t, relay.Config{MaxWait: 3 * time.Second})
 	checkEmpty := emptyDirs(t)
-	grok := session(t, m, "grokbot")
+	grok := remoteSession(t, m, "grokbot")
 
 	instr := grok.InitializeResult().Instructions
 	if strings.Contains(instr, "ask and reply take attach") || strings.Contains(instr, "saved on this machine") {
 		t.Fatalf("gateway instructions claim local attach or saving:\n%s", instr)
 	}
-	for _, want := range []string{"get_attachment", "not saved on this server", "Attaching local files is not available"} {
+	for _, want := range []string{"get_attachment", "embedded MCP resources", "upload_attachment"} {
 		if !strings.Contains(instr, want) {
 			t.Fatalf("gateway instructions missing %q:\n%s", want, instr)
 		}
@@ -808,7 +815,7 @@ func TestGatewayShapeReceivesAttachments(t *testing.T) {
 	if len(imgs) != 1 || !bytes.Equal(imgs[0].Data, testPNG) || imgs[0].MIMEType != "image/png" {
 		t.Fatalf("check_inbox images = %+v", imgs)
 	}
-	if !strings.Contains(out, png) || !strings.Contains(out, txt+` "notes.txt" (text/plain, 11 bytes): not saved here`) {
+	if !strings.Contains(out, png) || !strings.Contains(out, txt+` "notes.txt" (text/plain): use get_attachment with id "`+txt+`" to read its content.`) {
 		t.Fatalf("check_inbox = %q", out)
 	}
 
@@ -833,10 +840,215 @@ func TestGatewayShapeReceivesAttachments(t *testing.T) {
 	if len(imgs) != 1 || !bytes.Equal(imgs[0].Data, testPNG) {
 		t.Fatalf("get_reply images = %d", len(imgs))
 	}
-	if !strings.Contains(out, "both attached") || !strings.Contains(out, ups[1].ID+` "r.txt" (text/plain, 11 bytes): not saved here`) {
+	if !strings.Contains(out, "both attached") || !strings.Contains(out, ups[1].ID+` "r.txt" (text/plain): use get_attachment with id "`+ups[1].ID+`" to read its content.`) {
 		t.Fatalf("get_reply = %q", out)
 	}
 	checkEmpty()
+}
+
+func remoteSession(t *testing.T, m *testrelay.Mesh, agent string) *mcp.ClientSession {
+	t.Helper()
+	srvT, cliT := mcp.NewInMemoryTransports()
+	srv := mcpserver.New(m.Client(t, agent), "test", mcpserver.RemoteFiles())
+	ss, err := srv.Connect(t.Context(), srvT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ss.Close() })
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test-client"}, nil).Connect(t.Context(), cliT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cs.Close() })
+	return cs
+}
+
+func TestRemoteAttachmentContentUploadAndResources(t *testing.T) {
+	m := attachMesh(t, relay.Config{})
+	checkEmpty := emptyDirs(t)
+	grok := remoteSession(t, m, "grokbot")
+	fixture := "remote content upload 2026-11-26\n"
+	out := call(t, grok, "upload_attachment", map[string]any{
+		"name": "fixture.txt", "mime": "text/plain",
+		"content": base64.StdEncoding.EncodeToString([]byte(fixture)),
+	})
+	if strings.HasPrefix(out, "ERROR:") {
+		t.Fatalf("upload: %s", out)
+	}
+	id := remoteUploadID(t, out)
+	if out := call(t, grok, "get_attachment", map[string]any{"id": id}); !strings.Contains(out, fixture) {
+		t.Fatalf("download metadata = %q", out)
+	}
+	got, err := grok.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "attachment://" + id})
+	if err != nil || len(got.Contents) != 1 || got.Contents[0].Text != fixture {
+		t.Fatalf("resource = %#v, %v", got, err)
+	}
+	muse := remoteSession(t, m, "muse")
+	if _, err := muse.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "attachment://" + id}); err == nil {
+		t.Fatal("other agent could read attachment")
+	}
+	if out := call(t, grok, "upload_attachment", map[string]any{"name": "bad.txt", "content": "not base64"}); !strings.HasPrefix(out, "ERROR:") {
+		t.Fatalf("invalid content = %q", out)
+	}
+	checkEmpty()
+}
+
+func TestRemoteGroupAttachmentIsRefusedWithoutHostReads(t *testing.T) {
+	m := attachMesh(t, relay.Config{})
+	grok := remoteSession(t, m, "grokbot")
+	out := call(t, grok, "upload_attachment", map[string]any{"name": "group.txt", "content": "eA=="})
+	id := remoteUploadID(t, out)
+	out = call(t, grok, "ask", map[string]any{"to": "muse", "also": []string{"instinct"}, "message": "group file", "attach": []string{id}})
+	if !strings.Contains(out, "grouped asks cannot attach files") {
+		t.Fatalf("group attach = %q", out)
+	}
+}
+
+func remoteUploadID(t *testing.T, out string) string {
+	t.Helper()
+	match := regexp.MustCompile(`(?m)^Attachment ([0-9a-f]{20}) uploaded`).FindStringSubmatch(out)
+	if len(match) != 2 {
+		t.Fatalf("upload did not return an attachment id: %s", out)
+	}
+	return match[1]
+}
+
+type countingRelay struct {
+	*client.Relay
+	mu      sync.Mutex
+	fetched []string
+}
+
+func (r *countingRelay) FetchAttachment(ctx context.Context, id string) ([]byte, client.DownloadedAttachment, error) {
+	r.mu.Lock()
+	r.fetched = append(r.fetched, id)
+	r.mu.Unlock()
+	return r.Relay.FetchAttachment(ctx, id)
+}
+
+func TestRemoteInboxDoesNotEmbedFakeImageOrExceedImageBudget(t *testing.T) {
+	m := attachMesh(t, relay.Config{})
+	backend := &countingRelay{Relay: m.Client(t, "grokbot")}
+	server := mcpserver.New(backend, "test", mcpserver.RemoteFiles())
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true})
+	httpServer := httptest.NewServer(handler)
+	t.Cleanup(httpServer.Close)
+	ctx := t.Context()
+	grok, err := mcp.NewClient(&mcp.Implementation{Name: "test-client"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: httpServer.URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { grok.Close() })
+	sender := m.Client(t, "muse")
+	fake, err := sender.UploadAttachment(ctx, "fake.png", "image/png", strings.NewReader("not an image"), 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sender.SendAttached(ctx, "grokbot", "fake image", envelope.KindAsk, "", []string{fake.ID}, false); err != nil {
+		t.Fatal(err)
+	}
+	out, images := callFull(t, grok, "check_inbox", nil)
+	if len(images) != 0 || !strings.Contains(out, "use get_attachment") || strings.Contains(out, "embedded below") {
+		t.Fatalf("fake image = %q, %d images", out, len(images))
+	}
+
+	// This valid, uncompressed PNG fits the 10 MiB per-file limit. Two
+	// fit the response budget, but the third should not even be fetched.
+	var largeImage bytes.Buffer
+	encoder := png.Encoder{CompressionLevel: png.NoCompression}
+	if err := encoder.Encode(&largeImage, image.NewNRGBA(image.Rect(0, 0, 1600, 1200))); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for i := range 3 {
+		up, err := sender.UploadAttachment(ctx, fmt.Sprintf("large-%d.png", i), "image/png", bytes.NewReader(largeImage.Bytes()), int64(largeImage.Len()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, up.ID)
+	}
+	if _, err := sender.SendAttached(ctx, "grokbot", "large images", envelope.KindAsk, "", ids, false); err != nil {
+		t.Fatal(err)
+	}
+	out, images = callFull(t, grok, "check_inbox", nil)
+	if len(images) != 2 || !strings.Contains(out, ids[2]) || !strings.Contains(out, "use get_attachment") {
+		t.Fatalf("image budget = %d images, output %q", len(images), out)
+	}
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	if want := []string{fake.ID, ids[0], ids[1]}; !slices.Equal(backend.fetched, want) {
+		t.Fatalf("fetched = %v, want %v; a known over-budget image must not be downloaded", backend.fetched, want)
+	}
+}
+
+func TestRemoteExistingEmptyFileHasExplicitEmptyResource(t *testing.T) {
+	m := attachMesh(t, relay.Config{})
+	grok := remoteSession(t, m, "grokbot")
+	ctx := t.Context()
+	sender := m.Client(t, "muse")
+	up, err := sender.UploadAttachment(ctx, "empty.txt", "text/plain", strings.NewReader(""), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary, err := sender.UploadAttachment(ctx, "empty.pdf", "application/pdf", strings.NewReader(""), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sender.SendAttached(ctx, "grokbot", "empty", envelope.KindAsk, "", []string{up.ID, binary.ID}, false); err != nil {
+		t.Fatal(err)
+	}
+	out := call(t, grok, "get_attachment", map[string]any{"id": up.ID})
+	if !strings.Contains(out, "0 bytes") {
+		t.Fatalf("empty attachment = %q", out)
+	}
+	got, err := grok.ReadResource(ctx, &mcp.ReadResourceParams{URI: "attachment://" + up.ID})
+	if err != nil || len(got.Contents) != 1 {
+		t.Fatalf("empty resource = %#v, %v", got, err)
+	}
+	requireEmptyWireBlob(t, got.Contents[0])
+
+	res, err := grok.CallTool(ctx, &mcp.CallToolParams{Name: "get_attachment", Arguments: map[string]any{"id": binary.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resource *mcp.ResourceContents
+	for _, content := range res.Content {
+		if embedded, ok := content.(*mcp.EmbeddedResource); ok {
+			resource = embedded.Resource
+		}
+	}
+	if resource == nil {
+		t.Fatalf("empty binary get_attachment has no resource: %#v", res.Content)
+	}
+	requireEmptyWireBlob(t, resource)
+}
+
+func requireEmptyWireBlob(t *testing.T, resource *mcp.ResourceContents) {
+	t.Helper()
+	wire, err := json.Marshal(resource)
+	if resource.Meta["tincan_empty"] != true || resource.Blob == nil || len(resource.Blob) != 0 || err != nil || !bytes.Contains(wire, []byte(`"blob":""`)) {
+		t.Fatalf("empty resource must contain an explicit empty blob: %#v, wire %s, %v", resource, wire, err)
+	}
+}
+
+func TestRemoteAttachmentRejectsEmptyUpload(t *testing.T) {
+	m := attachMesh(t, relay.Config{})
+	grok := remoteSession(t, m, "grokbot")
+	if out := call(t, grok, "upload_attachment", map[string]any{"name": "empty.txt", "content": ""}); !strings.Contains(out, "must not be empty") {
+		t.Fatalf("empty upload = %q", out)
+	}
+}
+
+func TestRemoteAttachmentRejectsOversizeAndInvalidMIME(t *testing.T) {
+	m := attachMesh(t, relay.Config{})
+	grok := remoteSession(t, m, "grokbot")
+	tooLarge := strings.Repeat("A", int(((client.MaxAttachmentBytes+2)/3)*4+1))
+	if out := call(t, grok, "upload_attachment", map[string]any{"name": "large.bin", "content": tooLarge}); !strings.Contains(out, "exceeds the relay limit") {
+		t.Fatalf("oversize = %q", out)
+	}
+	if out := call(t, grok, "upload_attachment", map[string]any{"name": "bad.txt", "mime": "text/plain\r\nX-Test: injected", "content": "eA=="}); !strings.Contains(out, "invalid attachment MIME") {
+		t.Fatalf("invalid MIME = %q", out)
+	}
 }
 
 // A server with local files keeps the attach and save wording and names
@@ -858,18 +1070,18 @@ func TestLocalFilesInstructions(t *testing.T) {
 }
 
 // get_attachment fetches one attachment again: an image as image content,
-// another file saved with local files on or "not saved here" without.
+// another file saved with local files on or embedded as a resource without.
 func TestGetAttachment(t *testing.T) {
 	m := attachMesh(t, relay.Config{})
 	png, txt := uploadTo(t, m, "muse", "grokbot")
-	gw := session(t, m, "grokbot")
+	gw := remoteSession(t, m, "grokbot")
 
 	out, imgs := callFull(t, gw, "get_attachment", map[string]any{"id": png})
 	if strings.HasPrefix(out, "ERROR:") || len(imgs) != 1 || !bytes.Equal(imgs[0].Data, testPNG) || !strings.Contains(out, png) {
 		t.Fatalf("image: %q, %d images", out, len(imgs))
 	}
 	out, imgs = callFull(t, gw, "get_attachment", map[string]any{"id": txt})
-	if len(imgs) != 0 || !strings.Contains(out, txt+" (text/plain, 11 bytes): not saved here") {
+	if len(imgs) != 0 || !strings.Contains(out, "hello notes") {
 		t.Fatalf("gateway text file: %q, %d images", out, len(imgs))
 	}
 

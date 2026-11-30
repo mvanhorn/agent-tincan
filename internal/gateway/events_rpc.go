@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mvanhorn/agent-tincan/internal/client"
 	"github.com/mvanhorn/agent-tincan/internal/webhooksign"
 )
 
@@ -68,19 +69,27 @@ func (g *Gateway) eventsMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// Inspect the method without copying params, which can carry a
+		// base64 attachment on ordinary tool calls.
+		var header struct{ Method string }
+		if err := json.Unmarshal(trimmed, &header); err != nil || (header.Method != "initialize" && !strings.HasPrefix(header.Method, "events/")) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if limit := client.Defaults(client.RelayAPI).MaxBodyBytes; int64(len(body)) > limit {
+			http.Error(w, fmt.Sprintf("request body exceeds %d bytes", limit), http.StatusRequestEntityTooLarge)
+			return
+		}
 		var req jsonRPCRequest
-		if err := json.Unmarshal(trimmed, &req); err != nil || req.Method == "" {
+		if err := json.Unmarshal(trimmed, &req); err != nil {
 			next.ServeHTTP(w, r)
 			return
 		}
 
-		switch {
-		case req.Method == "initialize":
+		if req.Method == "initialize" {
 			g.handleEventsInitialize(w, r, body, req.Params, next)
-		case strings.HasPrefix(req.Method, "events/"):
+		} else {
 			g.handleEventsRPC(w, r, req)
-		default:
-			next.ServeHTTP(w, r)
 		}
 	})
 }

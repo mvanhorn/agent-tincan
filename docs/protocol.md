@@ -200,6 +200,12 @@ Retention runs when the relay starts and hourly. An upload no message carries is
 
 Files live in an `attachments` directory (0700, files 0600) beside the relay database. Uploads and fetches are audited as `attachment_uploaded` and `attachment_fetched`.
 
+### OAuth MCP gateway
+
+Authenticated teammates can call `upload_attachment` with `{"name":"note.txt","mime":"text/plain","content":"aGVsbG8="}`. MIME is optional. Content is standard base64 and must decode to at least one byte and at most 10 MiB. Pass the returned ID in `attach` on `ask` or `reply`; grouped asks and grouped notifications cannot carry remote attachment IDs. The relay's ownership, single-use and visibility checks apply as on `/v1`.
+
+Automatic tool results inline supported images whose detected and declared types agree, up to 20 MiB of decoded image bytes per result. Other attachments are listed by ID. `get_attachment` returns images, UTF-8 `text/*` as text, or binary as an embedded resource. `resources/read` accepts `attachment://<id>` and returns the exact contents as text or a base64 `blob`. A zero-byte attachment read as a resource uses `"blob":""`. The resource template does not enumerate stored IDs.
+
 ### Owner approval
 
 With an owner-configured `approval.json`, sends can enter non-terminal `held`.

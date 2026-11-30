@@ -45,6 +45,12 @@ func New(base string, oauth *OAuth, relay http.Handler, version string) *Gateway
 // SetEvents attaches an EventHub to serve MCP Events on /mcp.
 func (g *Gateway) SetEvents(h *EventHub) { g.events = h }
 
+// mcpMaxBodyBytes admits the largest base64-encoded attachment plus a
+// bounded JSON envelope. The MCP SDK and outer HTTP handler share it.
+func mcpMaxBodyBytes() int64 {
+	return ((client.MaxAttachmentBytes+2)/3)*4 + (64 << 10)
+}
+
 // Handler is the public handler. Anything not listed here is 404.
 func (g *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -55,13 +61,19 @@ func (g *Gateway) Handler() http.Handler {
 	mux.HandleFunc("GET /authorize", g.authorizePage)
 	mux.HandleFunc("POST /authorize", g.authorizeSubmit)
 	mux.HandleFunc("POST /token", g.token)
-	mcpHandler := mcp.NewStreamableHTTPHandler(g.serverFor, &mcp.StreamableHTTPOptions{Stateless: true})
+	mcpHandler := mcp.NewStreamableHTTPHandler(g.serverFor, &mcp.StreamableHTTPOptions{Stateless: true, MaxRequestBodyBytes: mcpMaxBodyBytes()})
 	mux.Handle("/mcp", g.requireToken(g.refuseGuests(g.eventsMiddleware(mcpHandler))))
 	mux.HandleFunc("GET /.well-known/agent-card.json", g.rootCard)
 	mux.HandleFunc("GET /a2a/{teammate}/.well-known/agent-card.json", g.teammateCard)
 	mux.Handle("POST /a2a/{teammate}", g.whenPublished(g.requireToken(http.HandlerFunc(g.a2a))))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		client.LimitBody(w, r, client.Defaults(client.RelayAPI).MaxBodyBytes)
+		maxBody := client.Defaults(client.RelayAPI).MaxBodyBytes
+		if r.URL.Path == "/mcp" {
+			// A 10 MiB file grows by a third when base64 encoded. Keep
+			// every other public endpoint on the ordinary request cap.
+			maxBody = mcpMaxBodyBytes()
+		}
+		client.LimitBody(w, r, maxBody)
 		mux.ServeHTTP(w, r)
 	})
 }
@@ -99,7 +111,7 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 	if s, ok := g.servers.Load(agent); ok {
 		return s.(*mcp.Server)
 	}
-	s, _ := g.servers.LoadOrStore(agent, mcpserver.New(g.relayFor(agent), g.version))
+	s, _ := g.servers.LoadOrStore(agent, mcpserver.New(g.relayFor(agent), g.version, mcpserver.RemoteFiles()))
 	return s.(*mcp.Server)
 }
 

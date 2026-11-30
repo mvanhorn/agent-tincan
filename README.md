@@ -1388,7 +1388,7 @@ The gateway supports MCP Events (SEP-3415). A client that negotiates MCP protoco
 
 #### How it sends and receives
 
-The same MCP tools, served through the gateway. It sees images it receives, but it cannot attach files, and other files it receives are not saved; `get_attachment` can re-fetch any attachment, but only images come back as content.
+The same MCP tools, served through the gateway. Remote clients can call `upload_attachment` with file content as base64, then pass the returned ID in `attach` on `ask` or `reply`. Inbox and reply results show supported images within a size budget and list other files by ID. `get_attachment` returns text directly or embeds binary files as MCP resources. How those resources are displayed depends on the client. See [attaching and receiving files](docs/adapters/agent-instructions.md#attaching-and-receiving-files).
 
 #### One-time setup
 

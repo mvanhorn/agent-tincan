@@ -4,15 +4,19 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -56,12 +60,13 @@ const Instructions = `You are one agent in the owner's Agent Tincan team. Other 
 ` + attachLocal + `
 - onboard returns the setup kit as JSON: the Agent Tincan operator prompt, a join and wake block for every agent on the roster, and recipes for adding agents. It only reads the roster; inviting an agent is an admin command (tincan invite).`
 
-// attachLocal is the attach sentence in Instructions for a server with
-// local files; attachRemote replaces it on a server without them (the
-// gateway), where attach is refused and received files are not saved.
+// Replace attachLocal in the server instructions when local paths are off.
+// The OAuth gateway opts into attachRemoteFiles; other servers without a
+// local files directory keep the original attachment behavior.
 const (
-	attachLocal  = `- ask and reply take attach, a list of local file paths to send with the message (images and small files). Images you receive show as images; other files are saved on this machine and their paths are listed. If an attachment could not be fetched, get_attachment with its attachment id fetches it again.`
-	attachRemote = `- Images you receive show as images. Other files can be fetched with get_attachment (by attachment id) but are not saved on this server. Attaching local files is not available here.`
+	attachLocal       = `- ask and reply take attach, a list of local file paths to send with the message (images and small files). Images you receive show as images; other files are saved on this machine and their paths are listed. If an attachment could not be fetched, get_attachment with its attachment id fetches it again.`
+	attachRemote      = `- Images you receive show as images. Other files can be fetched with get_attachment (by attachment id) but are not saved on this server. Attaching local files is not available here.`
+	attachRemoteFiles = `- Small supported images you receive can show inline. Use get_attachment with an attachment id to fetch a file: text comes back directly and binary files come back as embedded MCP resources. To send a file, call upload_attachment with its name, optional MIME type and base64 content, then pass the returned id in attach on ask or reply. Local paths are unavailable on this connection.`
 )
 
 // attachmentID is the rule an attachment id must match, the same rule the
@@ -97,8 +102,13 @@ type Attacher interface {
 // Option configures the server.
 type Option func(*options)
 
+type attachmentUploader interface {
+	UploadAttachment(ctx context.Context, name, mime string, body io.Reader, size int64) (client.UploadedAttachment, error)
+}
+
 type options struct {
 	filesDir string      // where received non-image files are saved; "" means local files are off
+	remote   bool        // allow remote content upload and attachment resources
 	watch    *BuildWatch // the binary this server runs from; nil off its own machine
 	// workerRequest is the one request a per-request window works on, ""
 	// for an ordinary server. Such a server takes no other requests.
@@ -146,7 +156,14 @@ func LocalFiles(dir string) Option {
 	return func(o *options) { o.filesDir = dir }
 }
 
-// ToolNames lists the tools the server exposes, in order.
+// RemoteFiles enables content upload and attachment resources on a remote
+// MCP server. Only a remote connection should enable it: local clients
+// already have files and their existing tool allowlists stay unchanged.
+func RemoteFiles() Option {
+	return func(o *options) { o.remote = true }
+}
+
+// ToolNames lists the stdio tools in order for local allowlists.
 var ToolNames = []string{"ask", "get_reply", "check_inbox", "claim", "progress", "reply", "answer", "cancel", "list_agents", "trace", "search", "onboard", "get_attachment", "watch", "room_post", "room_read", "list_rooms", "lease", "list_leases", "list_schedules", "cancel_schedule", "add_task", "list_tasks", "get_task", "update_task", "decide_task", "tell_task_notices"}
 
 type leaseIn struct {
@@ -208,7 +225,7 @@ type askIn struct {
 	WaitSeconds int      `json:"wait_seconds,omitempty" jsonschema:"seconds to wait for the reply, 0 to 20 (default 20)"`
 	Notify      bool     `json:"notify,omitempty" jsonschema:"true to send without expecting a reply"`
 	ParentID    string   `json:"parent_id,omitempty" jsonschema:"the request id you are handling, when this ask continues it"`
-	Attach      []string `json:"attach,omitempty" jsonschema:"local file paths to attach (images or small files, at most 8, 10 MB each)"`
+	Attach      []string `json:"attach,omitempty" jsonschema:"local file paths on stdio, or attachment IDs from upload_attachment on remote MCP (at most 8, 10 MB each)"`
 	Project     string   `json:"project,omitempty" jsonschema:"the project of the session this is for, usually its repo directory name, e.g. agent-tincan; that session gets it first, and any session of the teammate after about 10 minutes"`
 	At          string   `json:"at,omitempty" jsonschema:"send this ask later instead of now: an RFC 3339 time, or a delay such as 2h. One teammate only, with no also, notify, parent_id, attach, project or then"`
 	Every       string   `json:"every,omitempty" jsonschema:"send this ask on a repeat, such as 1h (at least 15m), first at at or else one interval from now. Same limits as at"`
@@ -362,7 +379,7 @@ type replyIn struct {
 	RequestID string   `json:"request_id" jsonschema:"the request you are answering"`
 	Message   string   `json:"message" jsonschema:"your answer or result"`
 	Status    string   `json:"status,omitempty" jsonschema:"answered (default), failed, declined, or needs_input (a clarification question, up to 16 KB, no attachments)"`
-	Attach    []string `json:"attach,omitempty" jsonschema:"local file paths to attach (images or small files, at most 8, 10 MB each)"`
+	Attach    []string `json:"attach,omitempty" jsonschema:"local file paths on stdio, or attachment IDs from upload_attachment on remote MCP (at most 8, 10 MB each)"`
 	Final     bool     `json:"final,omitempty" jsonschema:"true when a short reply that reads like an acknowledgment is really the whole answer; otherwise the relay keeps the request open as a progress note"`
 }
 
@@ -496,12 +513,19 @@ func NewWithOptions(b Backend, version string, opts *mcp.ServerOptions, more ...
 	for _, o := range more {
 		o(&f.options)
 	}
+	if uploader, ok := b.(attachmentUploader); f.remote && f.filesDir == "" && f.att != nil && ok {
+		f.uploader = uploader
+	}
 	if opts != nil {
 		needCopy := (f.filesDir == "" && strings.Contains(opts.Instructions, attachLocal)) || f.extraInstructions != ""
 		if needCopy {
 			o := *opts
 			if f.filesDir == "" && strings.Contains(o.Instructions, attachLocal) {
-				o.Instructions = strings.Replace(o.Instructions, attachLocal, attachRemote, 1)
+				attachmentInstructions := attachRemote
+				if f.uploader != nil {
+					attachmentInstructions = attachRemoteFiles
+				}
+				o.Instructions = strings.Replace(o.Instructions, attachLocal, attachmentInstructions, 1)
 			}
 			if f.extraInstructions != "" {
 				if o.Instructions != "" {
@@ -513,6 +537,23 @@ func NewWithOptions(b Backend, version string, opts *mcp.ServerOptions, more ...
 		}
 	}
 	s := mcp.NewServer(&mcp.Implementation{Name: "agent-tincan", Version: version}, opts)
+	if f.uploader != nil {
+		s.AddResourceTemplate(&mcp.ResourceTemplate{
+			Name: "Agent Tincan attachment", URITemplate: "attachment://{id}",
+			Description: "An attachment visible to the caller through the Agent Tincan request it belongs to.",
+		}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			id, ok := strings.CutPrefix(req.Params.URI, "attachment://")
+			if !ok || !attachmentID.MatchString(id) {
+				return nil, mcp.ResourceNotFoundError(req.Params.URI)
+			}
+			data, meta, err := f.att.FetchAttachment(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			content := attachmentResource(req.Params.URI, client.MediaType(meta.MIME), data)
+			return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{content}}, nil
+		})
+	}
 	if f.watch != nil {
 		s.AddReceivingMiddleware(watchMiddleware(f.watch))
 	}
@@ -549,6 +590,9 @@ func NewWithOptions(b Backend, version string, opts *mcp.ServerOptions, more ...
 					return fail(errors.New("this backend does not support groups"))
 				}
 				if len(in.Attach) > 0 && f.filesDir == "" {
+					if f.uploader != nil {
+						return fail(errors.New("grouped asks cannot attach files through a remote MCP connection; upload a separate copy for each individual ask"))
+					}
 					return fail(errors.New("local attachments are unavailable on this server"))
 				}
 				kind := envelope.KindAsk
@@ -703,7 +747,7 @@ func NewWithOptions(b Backend, version string, opts *mcp.ServerOptions, more ...
 			var err error
 			if len(in.Attach) > 0 {
 				var ids []string
-				if ids, err = f.upload(ctx, in.Attach); err == nil {
+				if ids, err = f.attachmentIDs(ctx, in.Attach); err == nil {
 					rep, err = f.att.ReplyAttached(ctx, in.RequestID, in.Message, envelope.Status(in.Status), ids)
 				}
 			} else if fr, ok := b.(FinalReplier); ok && in.Final {
@@ -976,7 +1020,30 @@ func NewWithOptions(b Backend, version string, opts *mcp.ServerOptions, more ...
 			}
 			return text(string(raw))
 		})
-	mcp.AddTool(s, &mcp.Tool{Name: "get_attachment", Description: "Fetch one attachment again by its id, for example after a fetch failed in check_inbox or get_reply. Images show as images; other files are saved locally when this server saves files, otherwise reported as not saved here."},
+	if f.uploader != nil {
+		mcp.AddTool(s, &mcp.Tool{Name: "upload_attachment", Description: "Upload one file supplied as base64 content for a later ask or reply. This is the remote MCP equivalent of attaching a local file. It never reads a path on the relay host. Return the attachment id to use in attach. Encode the entire file as base64, including text files."},
+			func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
+				Name    string `json:"name" jsonschema:"plain file name, including extension"`
+				MIME    string `json:"mime,omitempty" jsonschema:"optional MIME type, e.g. text/plain; the relay can detect it"`
+				Content string `json:"content" jsonschema:"base64-encoded file bytes, at most 10 MiB after decoding"`
+			}) (*mcp.CallToolResult, any, error) {
+				maxEncoded := ((client.MaxAttachmentBytes + 2) / 3) * 4
+				if int64(len(in.Content)) > maxEncoded {
+					return fail(fmt.Errorf("attachment content exceeds the relay limit of %d decoded bytes", client.MaxAttachmentBytes))
+				}
+				data, err := base64.StdEncoding.DecodeString(in.Content)
+				if err != nil {
+					return fail(errors.New("content must be base64-encoded file bytes"))
+				}
+				up, err := f.uploadContent(ctx, in.Name, in.MIME, data)
+				if err != nil {
+					return fail(err)
+				}
+				return text(fmt.Sprintf("Attachment %s uploaded. Use this id in attach when sending it.", up.ID))
+			})
+	}
+
+	mcp.AddTool(s, &mcp.Tool{Name: "get_attachment", Description: "Fetch one attachment by its id from check_inbox or get_reply. Images show as images. On stdio other files are saved locally; on remote MCP text is returned directly and binary files are embedded resources."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in attachmentIn) (*mcp.CallToolResult, any, error) {
 			return f.one(ctx, in.ID)
 		})
@@ -1031,22 +1098,53 @@ func NewWithOptions(b Backend, version string, opts *mcp.ServerOptions, more ...
 	return s
 }
 
+// maxAutomaticImageBytes caps actual inline image bytes per tool result.
+// Other attachments are fetched explicitly, one file at a time.
+const maxAutomaticImageBytes int64 = 20 << 20
+
 // files sends and shows attachments for the tools.
 type files struct {
 	options
-	att Attacher // nil when the backend cannot move attachments
+	att      Attacher           // nil when the backend cannot move attachments
+	uploader attachmentUploader // set only on a remote server with file transfer
 }
 
-// upload checks that local files may be attached here, then uploads them
-// all (the client checks every file and the relay's support first).
-func (f files) upload(ctx context.Context, paths []string) ([]string, error) {
+func (f files) uploadContent(ctx context.Context, name, mime string, data []byte) (client.UploadedAttachment, error) {
+	if name == "" || strings.ContainsAny(name, "/\\\x00\r\n") {
+		return client.UploadedAttachment{}, errors.New("attachment name must be a plain file name")
+	}
+	if strings.ContainsAny(mime, "\r\n\x00") {
+		return client.UploadedAttachment{}, errors.New("invalid attachment MIME type")
+	}
+	if len(data) == 0 {
+		return client.UploadedAttachment{}, errors.New("attachment content must not be empty")
+	}
+	if int64(len(data)) > client.MaxAttachmentBytes {
+		return client.UploadedAttachment{}, fmt.Errorf("attachment exceeds the relay limit of %d bytes", client.MaxAttachmentBytes)
+	}
+	return f.uploader.UploadAttachment(ctx, name, mime, bytes.NewReader(data), int64(len(data)))
+}
+
+// attachmentIDs resolves attach arguments to relay IDs. Stdio uploads
+// local files; remote MCP accepts only IDs from an existing upload.
+func (f files) attachmentIDs(ctx context.Context, attach []string) ([]string, error) {
 	if f.filesDir == "" {
+		if f.uploader != nil {
+			for _, id := range attach {
+				if !attachmentID.MatchString(id) {
+					return nil, errors.New("remote attach takes attachment IDs from upload_attachment, not local paths")
+				}
+			}
+			// The relay checks ownership and single-use on these ids, just as
+			// it does for locally uploaded paths.
+			return attach, nil
+		}
 		return nil, errors.New("this server cannot attach local files (attach works only in the MCP server on the agent's own machine)")
 	}
 	if f.att == nil {
 		return nil, errors.New("this server cannot send attachments")
 	}
-	ups, err := f.att.UploadFiles(ctx, paths)
+	ups, err := f.att.UploadFiles(ctx, attach)
 	if err != nil {
 		return nil, err
 	}
@@ -1073,7 +1171,7 @@ func (f files) askThen(ctx context.Context, b Backend, in askIn) (*mcp.CallToolR
 }
 
 func (f files) askAttached(ctx context.Context, in askIn) (*mcp.CallToolResult, any, error) {
-	ids, err := f.upload(ctx, in.Attach)
+	ids, err := f.attachmentIDs(ctx, in.Attach)
 	if err != nil {
 		return fail(err)
 	}
@@ -1117,9 +1215,9 @@ func (f files) askResult(ctx context.Context, res client.Result, suffix string) 
 }
 
 // result is the tool result for msg plus atts: images are fetched and shown
-// as image content, other files are saved under filesDir (when local files
-// are on) and their paths listed. A failed fetch is reported in the text,
-// naming get_attachment so the agent can retry, and does not fail the call.
+// as image content, and other files are saved under filesDir on stdio or
+// listed for explicit retrieval on remote MCP. A failed fetch is reported
+// in the text with an ID for get_attachment, and does not fail the call.
 func (f files) result(ctx context.Context, msg string, atts []envelope.Attachment) (*mcp.CallToolResult, any, error) {
 	if len(atts) == 0 || f.att == nil {
 		return text(msg)
@@ -1127,7 +1225,38 @@ func (f files) result(ctx context.Context, msg string, atts []envelope.Attachmen
 	var b strings.Builder
 	b.WriteString(msg)
 	var images []mcp.Content
+	var automaticImageBytes int64
 	for _, a := range atts {
+		if f.uploader != nil {
+			switch client.MediaType(a.MIME) {
+			case "image/png", "image/jpeg", "image/gif", "image/webp":
+			default:
+				// Non-image content is fetched explicitly with get_attachment
+				// or resources/read, so a full inbox cannot expand into an
+				// unbounded embedded response.
+				fmt.Fprintf(&b, "Attachment %s %q (%s): use get_attachment with id %q to read its content.\n", a.ID, a.Name, client.MediaType(a.MIME), a.ID)
+				continue
+			}
+			if a.Size > 0 && a.Size > maxAutomaticImageBytes-automaticImageBytes {
+				// The relay supplies trusted stored sizes. Avoid downloading a
+				// candidate that cannot fit; still check the actual bytes below.
+				fmt.Fprintf(&b, "Attachment %s %q: use get_attachment with id %q to read its content.\n", a.ID, a.Name, a.ID)
+				continue
+			}
+			data, mt, err := f.inlineImage(ctx, a)
+			if err != nil {
+				fmt.Fprintf(&b, "Attachment %s %q: could not fetch it: %v (retry with get_attachment with id %q)\n", a.ID, a.Name, err, a.ID)
+				continue
+			}
+			if data == nil || automaticImageBytes+int64(len(data)) > maxAutomaticImageBytes {
+				fmt.Fprintf(&b, "Attachment %s %q: use get_attachment with id %q to read its content.\n", a.ID, a.Name, a.ID)
+				continue
+			}
+			automaticImageBytes += int64(len(data))
+			fmt.Fprintf(&b, "Attachment %s (%s, %d bytes): shown as an image below.\n", a.ID, mt, len(data))
+			images = append(images, &mcp.ImageContent{Data: data, MIMEType: mt})
+			continue
+		}
 		img, err := f.show(ctx, &b, a)
 		if err != nil {
 			fmt.Fprintf(&b, "Attachment %s %q: could not fetch it: %v (retry with get_attachment with id %q)\n", a.ID, a.Name, err, a.ID)
@@ -1138,6 +1267,24 @@ func (f files) result(ctx context.Context, msg string, atts []envelope.Attachmen
 		}
 	}
 	return &mcp.CallToolResult{Content: append([]mcp.Content{&mcp.TextContent{Text: b.String()}}, images...)}, nil, nil
+}
+
+// inlineImage fetches only a genuine supported image for automatic display.
+// A declared image type is not enough to make arbitrary bytes an image.
+func (f files) inlineImage(ctx context.Context, a envelope.Attachment) ([]byte, string, error) {
+	data, d, err := f.att.FetchAttachment(ctx, a.ID)
+	if err != nil {
+		return nil, "", err
+	}
+	declared := d.MIME
+	if declared == "" {
+		declared = a.MIME
+	}
+	mt, ok := client.InlineImage(declared, data)
+	if !ok {
+		return nil, "", nil
+	}
+	return data, mt, nil
 }
 
 // one is get_attachment: the result path for the single attachment id,
@@ -1161,10 +1308,10 @@ func (f files) one(ctx context.Context, id string) (*mcp.CallToolResult, any, er
 	return res, nil, nil
 }
 
-// show fetches a and writes one line about it to b: an image is returned
-// as image content, another file is saved under filesDir when local files
-// are on and reported as not saved here otherwise. Only a failed fetch is
-// returned as an error; a failed save is reported in b.
+// show fetches a and writes one line about it to b. Images are returned
+// as image content. Local files are saved under filesDir; remote files
+// are embedded when enabled, or reported as not saved here. Only a failed
+// fetch is returned as an error; a failed save is reported in b.
 func (f files) show(ctx context.Context, b *strings.Builder, a envelope.Attachment) (mcp.Content, error) {
 	data, d, err := f.att.FetchAttachment(ctx, a.ID)
 	if err != nil {
@@ -1184,8 +1331,18 @@ func (f files) show(ctx context.Context, b *strings.Builder, a envelope.Attachme
 	}
 	mt := client.MediaType(declared)
 	if f.filesDir == "" {
-		fmt.Fprintf(b, "Attachment %s (%s, %d bytes): not saved here.\n", label, mt, len(data))
-		return nil, nil
+		if f.uploader == nil {
+			fmt.Fprintf(b, "Attachment %s (%s, %d bytes): not saved here.\n", label, mt, len(data))
+			return nil, nil
+		}
+		if utf8.Valid(data) && strings.HasPrefix(mt, "text/") {
+			fmt.Fprintf(b, "Attachment %s (%s, %d bytes):\n%s\n", label, mt, len(data), data)
+			// Text content stays directly readable by clients that do not
+			// expose embedded resources to their model.
+			return nil, nil
+		}
+		fmt.Fprintf(b, "Attachment %s (%s, %d bytes): embedded below.\n", label, mt, len(data))
+		return &mcp.EmbeddedResource{Resource: attachmentResource("attachment://"+a.ID, mt, data)}, nil
 	}
 	p, err := client.SaveAttachmentFile(f.filesDir, a.ID, mt, data)
 	if err != nil {
@@ -1194,6 +1351,25 @@ func (f files) show(ctx context.Context, b *strings.Builder, a envelope.Attachme
 	}
 	fmt.Fprintf(b, "Attachment %s (%s, %d bytes): saved to %s\n", label, mt, len(data), p)
 	return nil, nil
+}
+
+func attachmentResource(uri, mime string, data []byte) *mcp.ResourceContents {
+	if mime == "" {
+		mime = "application/octet-stream"
+	}
+	content := &mcp.ResourceContents{URI: uri, MIMEType: mime}
+	switch {
+	case len(data) == 0:
+		// Resource contents require text or blob on the wire. The SDK
+		// omits empty text but retains a non-nil empty blob.
+		content.Blob = []byte{}
+		content.Meta = mcp.Meta{"tincan_empty": true}
+	case utf8.Valid(data) && strings.HasPrefix(mime, "text/"):
+		content.Text = string(data)
+	default:
+		content.Blob = data
+	}
+	return content
 }
 
 func replyAttachments(r client.Result) []envelope.Attachment {
