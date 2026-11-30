@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"html/template"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -62,7 +63,7 @@ func (g *Gateway) Handler() http.Handler {
 	mux.HandleFunc("POST /authorize", g.authorizeSubmit)
 	mux.HandleFunc("POST /token", g.token)
 	mcpHandler := mcp.NewStreamableHTTPHandler(g.serverFor, &mcp.StreamableHTTPOptions{Stateless: true, MaxRequestBodyBytes: mcpMaxBodyBytes()})
-	mux.Handle("/mcp", g.requireToken(g.refuseGuests(g.eventsMiddleware(mcpHandler))))
+	mux.Handle("/mcp", g.requireToken(g.refuseGuests(mcpTransferDeadline(g.eventsMiddleware(mcpHandler)))))
 	mux.HandleFunc("GET /.well-known/agent-card.json", g.rootCard)
 	mux.HandleFunc("GET /a2a/{teammate}/.well-known/agent-card.json", g.teammateCard)
 	mux.Handle("POST /a2a/{teammate}", g.whenPublished(g.requireToken(http.HandlerFunc(g.a2a))))
@@ -76,6 +77,51 @@ func (g *Gateway) Handler() http.Handler {
 		client.LimitBody(w, r, maxBody)
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// The normal server deadlines still apply to requests within the old MCP
+// body limit. Larger POST bodies can carry files. The JSON-RPC tool name is
+// not known until the body is read, so qualify by size after authentication.
+func mcpTransferDeadline(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			limit := client.Defaults(client.RelayAPI).MaxBodyBytes
+			extend := func() {
+				rc := http.NewResponseController(w)
+				deadline := time.Now().Add(client.AttachmentTimeout)
+				_ = rc.SetReadDeadline(deadline)
+				_ = rc.SetWriteDeadline(deadline)
+			}
+			switch {
+			case r.ContentLength > limit && r.ContentLength <= mcpMaxBodyBytes():
+				extend()
+			case r.ContentLength < 0:
+				r.Body = &mcpTransferBody{ReadCloser: r.Body, remaining: limit, extend: extend}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+type mcpTransferBody struct {
+	io.ReadCloser
+	remaining int64
+	extend    func()
+}
+
+func (b *mcpTransferBody) Read(p []byte) (int, error) {
+	if b.extend != nil && int64(len(p)) > b.remaining+1 {
+		p = p[:b.remaining+1]
+	}
+	n, err := b.ReadCloser.Read(p)
+	if b.extend != nil {
+		b.remaining -= int64(n)
+		if b.remaining < 0 {
+			b.extend()
+			b.extend = nil
+		}
+	}
+	return n, err
 }
 
 type (

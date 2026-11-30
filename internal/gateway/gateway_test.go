@@ -187,6 +187,77 @@ func TestRemoteAttachmentUploadAboveNormalRequestLimit(t *testing.T) {
 	}
 }
 
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	read, write time.Time
+}
+
+func (w *deadlineRecorder) SetReadDeadline(d time.Time) error {
+	w.read = d
+	return nil
+}
+
+func (w *deadlineRecorder) SetWriteDeadline(d time.Time) error {
+	w.write = d
+	return nil
+}
+
+func TestRemoteAttachmentTransferDeadline(t *testing.T) {
+	e, _ := setupWithEvents(t)
+	e.m.Server.SetAttachmentDir(t.TempDir())
+	code, _, err := e.conn.Connect(t.Context(), "sender", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, _ := e.login(t, code)
+	handler := e.g.Handler()
+	for _, tc := range []struct {
+		name                            string
+		large, chunked, unauthenticated bool
+	}{
+		{name: "small"},
+		{name: "small chunked", chunked: true},
+		{name: "large", large: true},
+		{name: "large chunked", large: true, chunked: true},
+		{name: "unauthenticated", large: true, unauthenticated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			size := 10
+			if tc.large {
+				size = int(client.Defaults(client.RelayAPI).MaxBodyBytes)
+			}
+			body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"upload_attachment","arguments":{"name":"test.txt","content":"` +
+				base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{'x'}, size)) + `"}}}`
+			r := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("Accept", "application/json, text/event-stream")
+			if !tc.unauthenticated {
+				r.Header.Set("Authorization", "Bearer "+token)
+			}
+			if tc.chunked {
+				r.ContentLength = -1
+			}
+			w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+			start := time.Now()
+			handler.ServeHTTP(w, r)
+			if tc.unauthenticated {
+				if w.Code != http.StatusUnauthorized {
+					t.Fatalf("unauthenticated upload returned HTTP %d", w.Code)
+				}
+			} else if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "uploaded") {
+				t.Fatalf("upload returned HTTP %d: %s", w.Code, w.Body)
+			}
+			if tc.large && !tc.unauthenticated {
+				if w.read.Before(start.Add(client.AttachmentTimeout)) || !w.write.Equal(w.read) {
+					t.Fatalf("upload deadlines: read %v, write %v", w.read, w.write)
+				}
+			} else if !w.read.IsZero() || !w.write.IsZero() {
+				t.Fatalf("request changed deadlines: read %v, write %v", w.read, w.write)
+			}
+		})
+	}
+}
+
 func toolText(res *mcp.CallToolResult) string {
 	if res == nil {
 		return "<nil>"
