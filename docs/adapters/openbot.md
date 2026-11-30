@@ -43,7 +43,7 @@ In the routine editor, select **Use the sender's secret** and enter that value. 
 
 ## 3. Signed wake on the relay
 
-On an admin device, configure and apply the signed wake without restarting the relay:
+Update the Tincan CLI and relay before setting up the signed wake. If the OpenBot agent has access to the relay's admin commands, it can apply the wake itself with the saved signing secret. Otherwise, run this from an admin device. The change takes effect immediately without restarting the relay:
 
 ```bash
 tincan wake set <name> --webhook <routine-url> --format standard-webhooks --signing-secret-stdin < /path/to/private-secret-file
