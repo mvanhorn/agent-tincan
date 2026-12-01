@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1574,5 +1575,73 @@ func TestBridgeReviewRegressions(t *testing.T) {
 	rem, err := routes.PendingExternalRoutes("t3")
 	if err != nil || len(rem) != 0 {
 		t.Fatalf("expected 0 pending external routes after terminal reply, got %+v (err=%v)", rem, err)
+	}
+}
+
+func TestExternalRelayAllowedDirsAndSymlinkConfinement(t *testing.T) {
+	base := t.TempDir()
+	routesDir := filepath.Join(base, "dot-config", "tincan")
+	osCfgDir := filepath.Join(base, "app-support", "tincan")
+	outsideDir := filepath.Join(base, "outside")
+	for _, d := range []string{routesDir, osCfgDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	osCfgFile := filepath.Join(osCfgDir, "client.json")
+	outsideFile := filepath.Join(outsideDir, "evil.json")
+	if err := os.WriteFile(osCfgFile, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outsideFile, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlinkEscape := filepath.Join(osCfgDir, "escape.json")
+	if err := os.Symlink(outsideFile, symlinkEscape); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+
+	mesh := testrelay.New(t, relay.Config{})
+	t3Relay := mesh.JoinOnMachineOf(t, "muse", "t3")
+	fake := newFakeT3Server(t)
+	mcpCli, err := NewMCPClient(fake.srv.URL, "tok", "0.35.1-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var seenPath string
+	br, err := NewBridge(Config{
+		Relay:                     t3Relay,
+		T3:                        mcpCli,
+		State:                     NewStateStore(filepath.Join(routesDir, "t3-state.json")),
+		Routes:                    NewRouteStore(filepath.Join(routesDir, "t3-routes.json")),
+		OwnAgent:                  "t3",
+		AllowedExternalConfigDirs: []string{osCfgDir},
+		ExternalRelayFactory: func(cfgPath string) (ExternalReplyClient, error) {
+			seenPath = cfgPath
+			return t3Relay, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Config inside AllowedExternalConfigDirs (e.g. macOS ~/Library/Application Support/tincan) is allowed.
+	if _, err := br.externalRelayFor(osCfgFile); err != nil {
+		t.Fatalf("expected allowed OS config dir to succeed, got %v", err)
+	}
+	if cleanAbs(seenPath) != cleanAbs(osCfgFile) {
+		t.Fatalf("factory received %q, want %q", seenPath, osCfgFile)
+	}
+
+	// Direct path outside allowed dirs is rejected.
+	if _, err := br.externalRelayFor(outsideFile); err == nil {
+		t.Fatal("expected config outside allowed dirs to be rejected")
+	}
+
+	// Symlink inside an allowed dir pointing outside is rejected.
+	if _, err := br.externalRelayFor(symlinkEscape); err == nil {
+		t.Fatal("expected symlink escaping allowed dir to be rejected")
 	}
 }

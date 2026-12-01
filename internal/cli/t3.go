@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/url"
@@ -265,21 +266,22 @@ func t3ServeCmd() *cobra.Command {
 
 			state := t3bridge.NewStateStore(t3bridge.StatePathForConfig(cfgPath))
 			routes := t3bridge.NewRouteStore(t3bridge.RoutesPathForConfig(cfgPath))
-			logger := log.New(cmd.ErrOrStderr(), serviceStamp(), 0)
+			logger := newT3BridgeLogger(cmd.ErrOrStderr(), time.Now)
 			br, err := t3bridge.NewBridge(t3bridge.Config{
-				Relay:              r,
-				T3:                 mcpCli,
-				State:              state,
-				Routes:             routes,
-				OwnAgent:           cfg.Agent,
-				AuthPath:           authPath,
-				NotifyExpiryAgent:  strings.TrimSpace(notifyExpiry),
-				DefaultProject:     defaultProject,
-				DefaultProvider:    defaultProvider,
-				DefaultModel:       defaultModel,
-				DefaultRuntimeMode: runtimeMode,
-				Logger:             logger,
-				LateReplyGrace:     5 * time.Second,
+				Relay:                     r,
+				T3:                        mcpCli,
+				State:                     state,
+				Routes:                    routes,
+				OwnAgent:                  cfg.Agent,
+				AuthPath:                  authPath,
+				NotifyExpiryAgent:         strings.TrimSpace(notifyExpiry),
+				AllowedExternalConfigDirs: allowedT3ExternalConfigDirs(),
+				DefaultProject:            defaultProject,
+				DefaultProvider:           defaultProvider,
+				DefaultModel:              defaultModel,
+				DefaultRuntimeMode:        runtimeMode,
+				Logger:                    logger,
+				LateReplyGrace:            5 * time.Second,
 			})
 			if err != nil {
 				return err
@@ -730,11 +732,29 @@ func cleanAbsPath(p string) string {
 	return filepath.Clean(abs)
 }
 
+// Test hooks for default OS and T3 config directories so unit tests stay hermetic.
+var (
+	defaultT3ConfigDirFunc = func() string { return filepath.Dir(expandHome(defaultT3ConfigPath)) }
+	defaultOSConfigDirFunc = func() string { return filepath.Dir(client.DefaultConfigPath()) }
+)
+
+func newT3BridgeLogger(w io.Writer, now func() time.Time) *log.Logger {
+	return log.New(client.NewLogWriter(w, now), "", 0)
+}
+
+func allowedT3ExternalConfigDirs() []string {
+	if dir := cleanAbsPath(defaultOSConfigDirFunc()); dir != "" {
+		return []string{dir}
+	}
+	return nil
+}
+
 // t3BridgeRoutesPath reports the shared t3-routes.json path when a T3 bridge is
-// configured alongside cfgPath (or cfg is itself the T3 bridge agent). This lets
-// ANY local teammate (t3, claude-code, codex, etc.) running inside a T3 thread
-// record outbound ask routes so tincan t3 serve can deliver late replies back to
-// that thread, without altering standalone teammates' relay sessions.
+// configured alongside cfgPath (or cfg is itself the T3 bridge agent). When
+// cfgPath is the default OS config (e.g. ~/Library/Application Support/tincan/client.json
+// on macOS), it also checks the default T3 config directory (~/.config/tincan/)
+// so standalone claude-code threads inside T3 record routes for late-reply
+// wakeups without altering their relay sessions.
 func t3BridgeRoutesPath(cfgPath string, cfg client.Config) (string, bool) {
 	if cfgPath == "" {
 		return "", false
@@ -743,13 +763,25 @@ func t3BridgeRoutesPath(cfgPath string, cfg client.Config) (string, bool) {
 		return t3bridge.RoutesPathForConfig(cfgPath), true
 	}
 	dir := filepath.Dir(cfgPath)
-	if _, err := os.Stat(filepath.Join(dir, t3bridge.DefaultAuthFileName)); err == nil {
+	if hasT3BridgeFiles(dir) {
 		return t3bridge.RoutesPathForConfig(cfgPath), true
 	}
-	if _, err := os.Stat(filepath.Join(dir, t3bridge.DefaultStateFileName)); err == nil {
-		return t3bridge.RoutesPathForConfig(cfgPath), true
+	osDir := cleanAbsPath(defaultOSConfigDirFunc())
+	t3Dir := cleanAbsPath(defaultT3ConfigDirFunc())
+	if osDir != "" && t3Dir != "" && cleanAbsPath(dir) == osDir && t3Dir != osDir && hasT3BridgeFiles(t3Dir) {
+		return filepath.Join(t3Dir, t3bridge.DefaultRoutesFileName), true
 	}
 	return "", false
+}
+
+func hasT3BridgeFiles(dir string) bool {
+	if _, err := os.Stat(filepath.Join(dir, t3bridge.DefaultAuthFileName)); err == nil {
+		return true
+	}
+	if _, err := os.Stat(filepath.Join(dir, t3bridge.DefaultStateFileName)); err == nil {
+		return true
+	}
+	return false
 }
 
 // recordT3OutboundResult records pending asks in t3-routes.json and clears or

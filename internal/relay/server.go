@@ -1230,36 +1230,56 @@ func (s *Server) submit(ctx context.Context, req envelope.Request) (envelope.Req
 // relay's start.
 func (s *Server) recipientTarget(ctx context.Context, agent string) *envelope.Target {
 	t := s.recipientActivity(ctx, agent)
-	if via, listening := s.wakeVia(agent); via != "" {
+	a, hasAgent, _ := s.dir.Agent(ctx, agent)
+	kind := ""
+	if hasAgent {
+		kind = a.Kind
+	}
+	if via, listening := s.wakeVia(agent, kind); via != "" {
 		if t == nil {
 			t = &envelope.Target{}
 		}
 		t.WakeVia, t.Listening = via, listening
 	}
 	facts, err := s.store.WebStatuses(ctx)
-	if err == nil {
-		if a, ok, err := s.dir.Agent(ctx, agent); err == nil && ok {
-			if v, exists := facts[agent]; exists {
-				if t == nil {
-					t = &envelope.Target{}
-				}
-				v.Apply(a, t, s.cfg.Now())
+	if err == nil && hasAgent {
+		if v, exists := facts[agent]; exists {
+			if t == nil {
+				t = &envelope.Target{}
 			}
+			v.Apply(a, t, s.cfg.Now())
 		}
 	}
 	return t
 }
 
+// effectiveWakeMethod returns the wake method for agent with stored kind.
+// Always-on long-polling service kinds (such as t3-code, notes, history)
+// default to "wait" when no explicit wake entry is configured in wake.json so
+// callers are not told the service only checks when its owner prompts it.
+func (s *Server) effectiveWakeMethod(agent, kind string) string {
+	if s.wake == nil {
+		return ""
+	}
+	via := s.wake.WakeMethod(agent)
+	if (via == "" || via == "none") && kind != "" {
+		p := onboard.ProfileOf(onboard.Member{Name: agent, Kind: kind})
+		if p.Service && p.Wake == "wait" {
+			return "wait"
+		}
+	}
+	return via
+}
+
 // wakeVia is how the relay reaches agent: "socket" while one of its
 // sessions is still peeking with the socket wake advert, else its
-// configured wake method, and "" with no wake config. listening is the
-// roster's online test. A session whose socket kept failing stops peeking
-// and keeps itself live with whoami, which carries no advert, so the
-// socket record counts only as long as a poll would, not for SessionGrace.
-func (s *Server) wakeVia(agent string) (via string, listening bool) {
-	if s.wake != nil {
-		via = s.wake.WakeMethod(agent)
-	}
+// configured wake method (or "wait" for unconfigured service kinds), and ""
+// with no wake config. listening is the roster's online test. A session whose
+// socket kept failing stops peeking and keeps itself live with whoami, which
+// carries no advert, so the socket record counts only as long as a poll would,
+// not for SessionGrace.
+func (s *Server) wakeVia(agent, kind string) (via string, listening bool) {
+	via = s.effectiveWakeMethod(agent, kind)
 	now := s.cfg.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2292,7 +2312,7 @@ func (s *Server) rosterWith(ctx context.Context, admin, needQueue bool) ([]clien
 		stat := stats[a.Name]
 		info.Queued, info.OldestQueued, info.Claimed = stat.Queued, stat.OldestQueued, stat.Claimed
 		if s.wake != nil {
-			info.Wake = s.wake.WakeMethod(a.Name)
+			info.Wake = s.effectiveWakeMethod(a.Name, a.Kind)
 			if t := s.scheduleTarget(s.checkEvery(a.Name), last, a.JoinedAt, now); t != nil {
 				info.Target = *t
 			}

@@ -105,3 +105,48 @@ func TestSendTargetNoWakeConfig(t *testing.T) {
 		t.Fatalf("no wake config: target %+v", got)
 	}
 }
+
+// An always-on service kind (such as t3-code) without an explicit wake.json
+// entry defaults to wake=wait rather than wake=none so askers are not told it
+// checks only when its owner prompts it.
+func TestSendTargetServiceKindDefaultsToWait(t *testing.T) {
+	h, clk, fw := wakeHarness(t)
+	fw.methods["muse"] = "none"
+	h.do(macAddr, "PUT", "/v1/agents/muse/kind", `{"kind":"t3-code"}`, 200, nil)
+
+	// Online (just polled): listening wait target.
+	h.do(museAddr, "GET", "/v1/poll?hold=0", "", 204, nil)
+	got := sendTarget(h, "muse")
+	if got == nil || got.WakeVia != "wait" || !got.Listening {
+		t.Fatalf("online t3-code target = %+v, want WakeVia=wait Listening=true", got)
+	}
+	res := client.Result{Request: envelope.Request{ID: "r1", To: "muse"}, Status: envelope.StatusQueued, Target: got}
+	if out := client.FormatResult(res); !strings.Contains(out, "muse is listening now and will start a turn when it picks this up.") {
+		t.Fatalf("online rendered = %q", out)
+	}
+
+	// Roster (/v1/agents) also reports wake=wait.
+	var agentsResp struct {
+		Agents []client.AgentInfo `json:"agents"`
+	}
+	h.do(grokAddr, "GET", "/v1/agents", "", 200, &agentsResp)
+	var found bool
+	for _, a := range agentsResp.Agents {
+		if a.Name == "muse" {
+			found = true
+			if a.Wake != "wait" {
+				t.Fatalf("roster wake for t3-code = %q, want wait", a.Wake)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("muse missing from /v1/agents")
+	}
+
+	// Offline after poll ages out: wait target with Listening=false.
+	clk.advance(h.srv.cfg.PollHold + 5*time.Minute)
+	gotOff := sendTarget(h, "muse")
+	if gotOff == nil || gotOff.WakeVia != "wait" || gotOff.Listening {
+		t.Fatalf("offline t3-code target = %+v, want WakeVia=wait Listening=false", gotOff)
+	}
+}

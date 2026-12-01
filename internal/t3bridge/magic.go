@@ -3,6 +3,7 @@ package t3bridge
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -656,10 +657,20 @@ func (b *Bridge) externalRelayFor(cfgPath string) (ExternalReplyClient, error) {
 	if cleaned == "" {
 		return nil, fmt.Errorf("empty external config path")
 	}
-	// Confine external config loading to the same config directory as t3-routes.json.
-	routesDir := cleanAbs(filepath.Dir(b.cfg.Routes.Path()))
-	if cleanAbs(filepath.Dir(cleaned)) != routesDir {
-		return nil, fmt.Errorf("external config %s is outside %s", cleaned, routesDir)
+	// Confine external config loading to the routes directory (e.g. ~/.config/tincan)
+	// and any explicitly allowed local config directories (such as macOS
+	// ~/Library/Application Support/tincan).
+	allowedDirs := make([]string, 0, 1+len(b.cfg.AllowedExternalConfigDirs))
+	if rd := cleanAbs(filepath.Dir(b.cfg.Routes.Path())); rd != "" {
+		allowedDirs = append(allowedDirs, rd)
+	}
+	for _, d := range b.cfg.AllowedExternalConfigDirs {
+		if cd := cleanAbs(d); cd != "" {
+			allowedDirs = append(allowedDirs, cd)
+		}
+	}
+	if !pathInAllowedDirs(cleaned, allowedDirs) {
+		return nil, fmt.Errorf("external config %s is outside allowed config directories", cleaned)
 	}
 
 	b.extMu.Lock()
@@ -685,6 +696,38 @@ func (b *Bridge) externalRelayFor(cfgPath string) (ExternalReplyClient, error) {
 	}
 	b.extRelays[cleaned] = r
 	return r, nil
+}
+
+func pathInAllowedDirs(filePath string, allowedDirs []string) bool {
+	if fi, err := os.Lstat(filePath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		target, err := filepath.EvalSymlinks(filePath)
+		if err != nil {
+			return false
+		}
+		filePath = target
+	}
+	fileDir := cleanAbs(filepath.Dir(filePath))
+	resolvedDir := ""
+	if rd, err := filepath.EvalSymlinks(filepath.Dir(filePath)); err == nil {
+		resolvedDir = cleanAbs(rd)
+	}
+	for _, dir := range allowedDirs {
+		if dir == "" {
+			continue
+		}
+		if resolvedDir != "" {
+			if ad, err := filepath.EvalSymlinks(dir); err == nil {
+				if resolvedDir == cleanAbs(ad) {
+					return true
+				}
+				continue
+			}
+		}
+		if fileDir == dir {
+			return true
+		}
+	}
+	return false
 }
 
 // checkAuthMaintenance handles automatic OAuth refresh_token rotation (when
