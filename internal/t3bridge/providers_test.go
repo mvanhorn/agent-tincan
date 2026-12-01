@@ -1,6 +1,8 @@
 package t3bridge
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -307,5 +309,63 @@ func TestDiscoverProvidersAlwaysFindsCodexBesideSettingsJSON(t *testing.T) {
 	}
 	if !foundCodex {
 		t.Fatalf("expected codex to be discovered alongside settings.json, got %+v", targets)
+	}
+}
+
+func TestDiscoverAntigravityMatchesSHA256InstanceIDs(t *testing.T) {
+	home := t.TempDir()
+	t3Home := filepath.Join(home, ".t3")
+	ud := filepath.Join(t3Home, "userdata")
+	if err := os.MkdirAll(ud, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settings := `{
+  "providerInstances": {
+    "antigravity": {"driver": "antigravity", "displayName": "Antigravity (auto)", "enabled": true},
+    "antigravity-lauren": {"driver": "antigravity", "displayName": "Antigravity (Lauren)", "enabled": true}
+  }
+}`
+	if err := os.WriteFile(filepath.Join(ud, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	hashOf := func(id string) string {
+		s := sha256.Sum256([]byte(id))
+		return hex.EncodeToString(s[:])
+	}
+	mainDir := filepath.Join(ud, "providers", "antigravity", hashOf("antigravity"), "config")
+	laurenDir := filepath.Join(ud, "providers", "antigravity", hashOf("antigravity-lauren"), "config")
+	extraDir := filepath.Join(ud, "providers", "antigravity", "legacy-extra", "config")
+	for _, d := range []string{mainDir, laurenDir, extraDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(mainDir, "mcp_config.json"), []byte(`{"mcpServers":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate 0-byte mcp_config.json for antigravity-lauren.
+	if err := os.WriteFile(filepath.Join(laurenDir, "mcp_config.json"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	targets, err := DiscoverProviders(home, t3Home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byPath := map[string]ProviderTarget{}
+	for _, tgt := range targets {
+		byPath[filepath.Clean(tgt.ConfigPath)] = tgt
+	}
+	gotMain, ok := byPath[filepath.Clean(filepath.Join(mainDir, "mcp_config.json"))]
+	if !ok || gotMain.InstanceID != "antigravity" || gotMain.DisplayName != "Antigravity (auto)" {
+		t.Fatalf("main antigravity target = %+v (ok=%v)", gotMain, ok)
+	}
+	gotLauren, ok := byPath[filepath.Clean(filepath.Join(laurenDir, "mcp_config.json"))]
+	if !ok || gotLauren.InstanceID != "antigravity-lauren" || gotLauren.DisplayName != "Antigravity (Lauren)" {
+		t.Fatalf("lauren antigravity target = %+v (ok=%v)", gotLauren, ok)
+	}
+	if _, ok := byPath[filepath.Clean(filepath.Join(extraDir, "mcp_config.json"))]; !ok {
+		t.Fatalf("expected fallback glob to still discover extra profile dir, got %+v", targets)
 	}
 }

@@ -54,25 +54,26 @@ type RelayClient interface {
 
 // Config configures a Bridge instance.
 type Config struct {
-	Relay                RelayClient
-	T3                   *MCPClient
-	State                *StateStore
-	Routes               *RouteStore
-	DefaultProject       string
-	DefaultProvider      string
-	DefaultModel         string
-	DefaultRuntimeMode   string
-	OwnAgent             string
-	AuthPath             string
-	NotifyExpiryAgent    string
-	ExternalRelayFactory func(configPath string) (ExternalReplyClient, error)
-	Logger               *log.Logger
-	PollHold             time.Duration
-	LateReplyGrace       time.Duration
-	RetryInterval        time.Duration
-	UnmatchedReplyTTL    time.Duration
-	HeartbeatMs          int
-	Now                  func() time.Time
+	Relay                     RelayClient
+	T3                        *MCPClient
+	State                     *StateStore
+	Routes                    *RouteStore
+	DefaultProject            string
+	DefaultProvider           string
+	DefaultModel              string
+	DefaultRuntimeMode        string
+	OwnAgent                  string
+	AuthPath                  string
+	NotifyExpiryAgent         string
+	AllowedExternalConfigDirs []string
+	ExternalRelayFactory      func(configPath string) (ExternalReplyClient, error)
+	Logger                    *log.Logger
+	PollHold                  time.Duration
+	LateReplyGrace            time.Duration
+	RetryInterval             time.Duration
+	UnmatchedReplyTTL         time.Duration
+	HeartbeatMs               int
+	Now                       func() time.Time
 }
 
 type pendingEvent struct {

@@ -73,11 +73,15 @@ func TestT3ServicePlistAndSystemd(t *testing.T) {
 		"<string>full-access</string>",
 		"<string>--notify-expiry</string>",
 		"<string>grokbot</string>",
+		"<key>ProcessType</key>\n  <string>Interactive</string>",
 		"tincan-t3.log",
 	} {
 		if !strings.Contains(plist, want) {
 			t.Errorf("plist missing %q:\n%s", want, plist)
 		}
+	}
+	if strings.Contains(plist, "<string>Background</string>") {
+		t.Errorf("plist should not use Background ProcessType:\n%s", plist)
 	}
 
 	unit := t3ServiceSystemd(t3ServiceOptions{
@@ -420,5 +424,67 @@ func TestT3DoctorFailsOnMissingEventsOrBrokenStream(t *testing.T) {
 	}
 	if evCheck.Status != "fail" || !strings.Contains(evCheck.Detail, "missing required MCP events") {
 		t.Fatalf("expected missing events failure, got %+v", evCheck)
+	}
+}
+
+func TestT3BridgeLoggerDynamicTimestamps(t *testing.T) {
+	t.Setenv("JOURNAL_STREAM", "")
+	t.Setenv("INVOCATION_ID", "")
+	var buf bytes.Buffer
+	now := time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC)
+	logger := newT3BridgeLogger(&buf, func() time.Time { return now })
+	logger.Printf("first line")
+	now = now.Add(2 * time.Minute)
+	logger.Printf("second line")
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 log lines, got %d: %q", len(lines), buf.String())
+	}
+	if !strings.Contains(lines[0], "08:00:00") || !strings.Contains(lines[1], "08:02:00") {
+		t.Fatalf("expected advancing per-line timestamps, got:\n%s\n%s", lines[0], lines[1])
+	}
+}
+
+func TestT3BridgeRoutesPathFallsBackToDefaultT3DirForOSConfig(t *testing.T) {
+	base := t.TempDir()
+	osCfgDir := filepath.Join(base, "Library", "Application Support", "tincan")
+	t3CfgDir := filepath.Join(base, ".config", "tincan")
+	otherDir := filepath.Join(base, "unrelated")
+	for _, d := range []string{osCfgDir, t3CfgDir, otherDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	origT3 := defaultT3ConfigDirFunc
+	origOS := defaultOSConfigDirFunc
+	defaultT3ConfigDirFunc = func() string { return t3CfgDir }
+	defaultOSConfigDirFunc = func() string { return osCfgDir }
+	t.Cleanup(func() {
+		defaultT3ConfigDirFunc = origT3
+		defaultOSConfigDirFunc = origOS
+	})
+
+	osCfgPath := filepath.Join(osCfgDir, "client.json")
+	cfg := client.Config{Agent: "claude-code"}
+
+	// Without t3-auth.json or t3-state.json in t3CfgDir, no routes path is returned.
+	if got, ok := t3BridgeRoutesPath(osCfgPath, cfg); ok {
+		t.Fatalf("expected no routes path before t3 auth exists, got %q", got)
+	}
+
+	// Once t3-auth.json exists in ~/.config/tincan, the default OS config resolves there.
+	if err := os.WriteFile(filepath.Join(t3CfgDir, t3bridge.DefaultAuthFileName), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := t3BridgeRoutesPath(osCfgPath, cfg)
+	want := filepath.Join(t3CfgDir, t3bridge.DefaultRoutesFileName)
+	if !ok || cleanAbsPath(got) != cleanAbsPath(want) {
+		t.Fatalf("t3BridgeRoutesPath(osCfgPath) = (%q, %v), want (%q, true)", got, ok, want)
+	}
+
+	// An unrelated custom config directory must NOT fall back to ~/.config/tincan.
+	if gotOther, okOther := t3BridgeRoutesPath(filepath.Join(otherDir, "custom.json"), cfg); okOther {
+		t.Fatalf("unrelated dir should not fall back to default t3 dir, got %q", gotOther)
 	}
 }

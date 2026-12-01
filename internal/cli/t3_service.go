@@ -78,7 +78,7 @@ func t3ServicePlist(o t3ServiceOptions) string {
   <key>ThrottleInterval</key>
   <integer>10</integer>
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Interactive</string>
   <key>StandardOutPath</key>
   <string>` + xmlText(logPath) + `</string>
   <key>StandardErrorPath</key>
