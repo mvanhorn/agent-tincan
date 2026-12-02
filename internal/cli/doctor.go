@@ -347,8 +347,7 @@ func unansweredCheck(ctx context.Context, r *client.Relay, now time.Time) check 
 // admin device: the console reads its agent kinds from GET /v1/admin/kinds,
 // and its Tailnet devices section from GET /v1/admin/peers. Both are
 // admin-only, so a non-admin device skips the check, as does a relay that
-// predates the console. Issue #227 (join requests) is still open, so the
-// console has no approve/deny work and the check expects none.
+// predates the console.
 func setupConsoleCheck(ctx context.Context, r *client.Relay) check {
 	const name = "setup console"
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)

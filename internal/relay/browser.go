@@ -41,8 +41,8 @@ var (
 //   - must name one of hosts in Host (any port), which defeats DNS
 //     rebinding, whose requests carry the attacker's name and no Origin;
 //   - when it carries Origin or Sec-Fetch-Site, must be same-origin, except
-//     Sec-Fetch-Site: none on GET /phone/ (and GET /phone, which redirects
-//     there);
+//     Sec-Fetch-Site: none on GET /phone/ (and GET /phone) and GET /admin/
+//     (and GET /admin), which redirect to the trailing-slash page;
 //   - when a browser marks it (Origin or any Sec-Fetch-* header) and its
 //     method changes state, must be Content-Type: application/json, which
 //     no form or no-preflight fetch can send.

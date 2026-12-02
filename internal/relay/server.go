@@ -2310,27 +2310,19 @@ func (s *Server) rosterWith(ctx context.Context, admin, needQueue bool) ([]clien
 		}
 	}
 	quietUntil := s.started.Add(s.cfg.ClaimLease)
-	// The live admin verdict per node, read before taking s.mu: each
-	// lookup can cost a tailnet Status call, which must not block sends,
-	// polls and claims waiting on the lock. Keyed by node id, so agents
-	// sharing a machine share one lookup.
-	type nodeVerdict struct {
-		admin *bool
-		tags  []string
-		name  string
-		user  string
-	}
-	verdicts := map[string]nodeVerdict{}
+	// Fetch the live Tailscale peer list ONCE before taking s.mu, build a
+	// map by node id, and look up each agent's machine inside the lock so
+	// slow Tailscale status queries never stall unrelated agent traffic.
+	var verdicts map[string]identity.MachineFacts
 	if admin {
+		nodeIDs := make([]string, 0, len(agents))
 		for _, a := range agents {
 			if strings.HasPrefix(a.NodeID, identity.VirtualPrefix) {
 				continue
 			}
-			if facts, ok := s.dir.MachineFacts(ctx, a.NodeID); ok {
-				admin := facts.Admin
-				verdicts[a.NodeID] = nodeVerdict{admin: &admin, tags: facts.Tags, name: facts.Name, user: facts.User}
-			}
+			nodeIDs = append(nodeIDs, a.NodeID)
 		}
+		verdicts = s.dir.MachineFactsByNode(ctx, nodeIDs)
 	}
 	out := make([]client.AgentInfo, 0, len(agents))
 	s.mu.Lock()
@@ -2353,15 +2345,18 @@ func (s *Server) rosterWith(ctx context.Context, admin, needQueue bool) ([]clien
 		if admin && !strings.HasPrefix(a.NodeID, identity.VirtualPrefix) {
 			info.NodeID, info.NodeName, info.NodeUser = a.NodeID, a.NodeName, a.NodeUser
 			if v, ok := verdicts[a.NodeID]; ok {
-				info.NodeAdmin, info.NodeTags = v.admin, v.tags
-				// Names are saved at join and go stale on a rename: carry
-				// the live ones when they differ, so the console tells the
-				// owner to tag the name Tailscale shows now.
-				if v.name != "" && v.name != a.NodeName {
-					info.NodeLiveName = v.name
+				isAdmin := v.Admin
+				info.NodeAdmin, info.NodeTags = &isAdmin, v.Tags
+				// Names and owners saved at join go stale after a rename or
+				// tagged-key re-auth: carry the live values whenever they
+				// differ, so the console shows live values and labels saved
+				// ones as last known.
+				if v.Name != "" && v.Name != a.NodeName {
+					info.NodeLiveName = v.Name
 				}
-				if v.user != "" && v.user != a.NodeUser {
-					info.NodeLiveUser = v.user
+				if v.User != a.NodeUser {
+					liveUser := v.User
+					info.NodeLiveUser = &liveUser
 				}
 			}
 		}
@@ -2429,6 +2424,9 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 		// NewOnly refuses a name bound to another machine instead of
 		// minting a code that would move that agent (the phone page).
 		NewOnly bool `json:"new_only"`
+		// StrictNew refuses every already-joined name, even one bound to
+		// the calling admin device (the setup console's new-only box).
+		StrictNew bool `json:"strict_new,omitempty"`
 		// Guest makes it a guest invite. An older relay ignores it, so a
 		// client sends it only after the guests capability.
 		Guest *client.GuestInvite `json:"guest"`
@@ -2446,7 +2444,10 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	invite := s.dir.InviteKind
-	if in.NewOnly {
+	switch {
+	case in.StrictNew:
+		invite = s.dir.InviteStrictNew
+	case in.NewOnly:
 		invite = s.dir.InviteNew
 	}
 	code, err := invite(r.Context(), s.remote(r), in.Name, in.Kind)

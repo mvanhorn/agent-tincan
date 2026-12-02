@@ -458,6 +458,27 @@ func TestSetupConsoleForUnjoinedAdmin(t *testing.T) {
 	}
 }
 
+// An unjoined admin laptop configured solely via TINCAN_RELAY (no saved
+// config file) still gets the setup console check after a "not joined"
+// whoami reply.
+func TestSetupConsoleForUnjoinedAdminViaEnv(t *testing.T) {
+	m := testrelay.New(t, relay.Config{})
+	t.Setenv("TINCAN_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
+	t.Setenv("TINCAN_RELAY", m.URL("admin"))
+	stubTailnet(t, tailnetSelf("1.104.4", false))
+	var found *check
+	for _, c := range runDoctor(t.Context(), "", nil).Checks {
+		if c.Name == "setup console" {
+			got := c
+			found = &got
+			break
+		}
+	}
+	if found == nil || found.Status != "ok" || !strings.Contains(found.Detail, "/admin/") {
+		t.Fatalf("setup console check via TINCAN_RELAY: %+v", found)
+	}
+}
+
 // doctor lists each running native host with its profile and build, and
 // warns when one waits because another host holds its socket.
 func TestNativeHostsCheck(t *testing.T) {

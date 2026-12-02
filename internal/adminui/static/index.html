@@ -46,12 +46,17 @@
       <p><code id="invite-install"></code> <button id="invite-install-copy" type="button">Copy</button></p>
       <p class="meta">Then join:</p>
       <p><code id="invite-command"></code> <button id="invite-copy" type="button">Copy</button></p>
+      <p id="invite-url-note" class="meta" hidden></p>
       <p id="invite-copied" class="meta" hidden>Copied.</p>
     </div>
   </section>
 
   <section aria-labelledby="agents-title">
-    <h2 id="agents-title">Agents</h2>
+    <div class="row">
+      <h2 id="agents-title">Agents</h2>
+      <button id="agents-refresh" type="button">Refresh agents</button>
+    </div>
+    <p id="agents-error" class="error" role="alert" hidden></p>
     <p id="agents-empty" class="empty" hidden>No agents have joined yet. Mint an invite above.</p>
     <ol id="agents-list" class="cards"></ol>
   </section>
@@ -59,7 +64,10 @@
   <section aria-labelledby="devices-title">
     <h2 id="devices-title">Tailnet devices</h2>
     <p class="meta">Every machine on the tailnet, for finding boxes to invite. Loaded on demand, and visible only here.</p>
-    <button id="devices-toggle" type="button" aria-expanded="false" aria-controls="devices-wrap">Show tailnet devices</button>
+    <div class="row">
+      <button id="devices-toggle" type="button" aria-expanded="false" aria-controls="devices-wrap">Show tailnet devices</button>
+      <button id="devices-refresh" type="button" hidden>Refresh devices</button>
+    </div>
     <div id="devices-wrap" hidden>
       <label for="devices-filter">Filter</label>
       <input id="devices-filter" class="field" type="text" maxlength="64" autocapitalize="none" autocomplete="off" spellcheck="false" placeholder="machine name">

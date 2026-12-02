@@ -89,30 +89,69 @@ func TestPageShowsAdminVerdict(t *testing.T) {
 }
 
 // A lookup the relay could not make renders as unknown, never "no"; a
-// saved bearer token can be cleared without retyping a new one; and the
-// roster refreshes on demand, so tag changes show up without a save.
+// saved bearer token requires explicit keep/replace/clear and never silently
+// follows a changed webhook URL; and both lists refresh without losing edits.
 func TestPageUnknownVerdictTokenClearAndRefresh(t *testing.T) {
 	w := get(t, Prefix+"app.js")
 	body := w.Body.String()
-	for _, key := range []string{"unknown — the relay could not check", "Clear the saved bearer token", "manualRefresh", "visibilitychange"} {
+	for _, key := range []string{
+		"unknown - the relay could not check",
+		"(last known)",
+		"Clear saved bearer token",
+		"Keep saved bearer token for this URL",
+		"Replace with a new bearer token",
+		"captureAgentDrafts",
+		"manualRefresh",
+		"visibilitychange",
+		"agents-refresh",
+		"devices-refresh",
+	} {
 		if !strings.Contains(body, key) {
 			t.Errorf("page does not show %q", key)
 		}
 	}
-	if h := get(t, Prefix); !strings.Contains(h.Body.String(), `id="refresh"`) {
-		t.Error("page has no refresh button")
+	html := get(t, Prefix).Body.String()
+	for _, id := range []string{`id="refresh"`, `id="agents-refresh"`, `id="devices-refresh"`, `id="invite-url-note"`} {
+		if !strings.Contains(html, id) {
+			t.Errorf("page lacks %s", id)
+		}
 	}
 }
 
 // A rename after joining shows the live machine name and labels the saved
-// one as last known, and the printed join command follows the relay
-// addresses once they load instead of guessing.
+// one as last known; the printed join command never guesses a relay URL;
+// new-only invites send strict_new; and tag advice explains guest and
+// --admin-login limits.
 func TestPageShowsLiveNameAndInviteAddress(t *testing.T) {
 	w := get(t, Prefix+"app.js")
 	body := w.Body.String()
-	for _, key := range []string{"node_live_name", "last known as", "relayURLForInvite", "lastInvite"} {
+	for _, key := range []string{
+		"node_live_name",
+		"node_live_user",
+		"last known as",
+		"relayURLForInvite",
+		"loadRelayURLs",
+		"lastInvite",
+		"strict_new",
+		"machineCarriesGuest",
+		"--admin-login",
+	} {
 		if !strings.Contains(body, key) {
 			t.Errorf("page does not show %q", key)
+		}
+	}
+	if strings.Contains(body, "http://tincan-relay") {
+		t.Error("app.js still guesses http://tincan-relay instead of waiting for or omitting unknown relay URLs")
+	}
+}
+
+// The console script never uses HTML or code-execution sinks, so relay data
+// reaches the DOM only through textContent or element attributes.
+func TestPageNoUnsafeHTMLSinks(t *testing.T) {
+	body := get(t, Prefix+"app.js").Body.String()
+	for _, sink := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"} {
+		if strings.Contains(body, sink) {
+			t.Errorf("app.js contains forbidden sink %q", sink)
 		}
 	}
 }

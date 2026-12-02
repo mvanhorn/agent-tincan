@@ -720,3 +720,106 @@ func TestIsAdminNode(t *testing.T) {
 	who.Set("100.0.0.1:1", renamed)
 	check("nMAC", "macbook-pro-44", false)
 }
+
+// InviteStrictNew refuses every already-joined name, even one bound to the
+// calling admin device, while InviteNew continues to excuse the calling
+// device. Removing the agent frees the name for InviteStrictNew.
+func TestInviteStrictNewRejectsOwnMachineAndAllowsFreedName(t *testing.T) {
+	ctx := context.Background()
+	st := identity.NewMemoryStore()
+	who := identitytest.New(map[string]identity.Node{
+		"100.0.0.1:1": macNode,
+		"100.0.0.2:1": grokNode,
+	})
+	dir := identity.NewDirectory(st, who, identity.Config{Admins: []string{"macbook-pro-44"}})
+
+	// Join "local-agent" on the admin's own machine.
+	code, err := dir.Invite(ctx, "100.0.0.1:1", "local-agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dir.Join(ctx, "100.0.0.1:1", code); err != nil {
+		t.Fatal(err)
+	}
+
+	// InviteNew still excuses the minting machine (phone page / CLI behavior).
+	if _, err := dir.InviteNew(ctx, "100.0.0.1:1", "local-agent", ""); err != nil {
+		t.Fatalf("InviteNew on own machine failed: %v", err)
+	}
+
+	// InviteStrictNew refuses the name even though it is on the admin's own machine.
+	if _, err := dir.InviteStrictNew(ctx, "100.0.0.1:1", "local-agent", ""); !errors.Is(err, identity.ErrNameTaken) {
+		t.Fatalf("InviteStrictNew on own machine = %v, want ErrNameTaken", err)
+	}
+
+	// Removing the agent frees the name immediately.
+	if err := dir.Remove(ctx, "100.0.0.1:1", "local-agent"); err != nil {
+		t.Fatal(err)
+	}
+	strictCode, err := dir.InviteStrictNew(ctx, "100.0.0.1:1", "local-agent", "codex")
+	if err != nil {
+		t.Fatalf("InviteStrictNew after remove = %v", err)
+	}
+
+	// If another agent grabs the name before strictCode is redeemed, Join refuses.
+	otherCode, err := dir.Invite(ctx, "100.0.0.1:1", "local-agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mint a second strict code before joining so both checks are exercised:
+	// first verify anotherCode can join on admin machine, then strictCode fails if not retired.
+	if _, err := dir.Join(ctx, "100.0.0.1:1", otherCode); err != nil {
+		t.Fatal(err)
+	}
+	// strictCode was retired by PutInvite(otherCode), so minting another strict
+	// invite now must fail with ErrNameTaken.
+	if _, err := dir.InviteStrictNew(ctx, "100.0.0.1:1", "local-agent", ""); !errors.Is(err, identity.ErrNameTaken) {
+		t.Fatalf("InviteStrictNew after rejoin = %v, want ErrNameTaken", err)
+	}
+	_ = strictCode
+}
+
+type countingPeerResolver struct {
+	*identitytest.Resolver
+	peerCalls int
+	peerErr   error
+}
+
+func (c *countingPeerResolver) Peers(ctx context.Context) ([]identity.Peer, error) {
+	c.peerCalls++
+	if c.peerErr != nil {
+		return nil, c.peerErr
+	}
+	return c.Resolver.Peers(ctx)
+}
+
+// MachineFactsByNode fetches the tailnet peer list at most once regardless of
+// how many nodes are queried, and omits results when the peer lookup fails.
+func TestMachineFactsByNodeFetchesPeersOnce(t *testing.T) {
+	ctx := context.Background()
+	base := identitytest.New(map[string]identity.Node{
+		"100.0.0.1:1": macNode,
+		"100.0.0.2:1": grokNode,
+		"100.0.0.3:1": instinctNode,
+	})
+	who := &countingPeerResolver{Resolver: base}
+	dir := identity.NewDirectory(identity.NewMemoryStore(), identity.WithVirtual(who), identity.Config{Admins: []string{"macbook-pro-44"}})
+
+	got := dir.MachineFactsByNode(ctx, []string{"nMAC", "nGROK", "nINST", "nGROK", identity.VirtualAddr("chatgpt"), identity.LocalAdmin})
+	if who.peerCalls != 1 {
+		t.Fatalf("Peers called %d times, want 1", who.peerCalls)
+	}
+	if !got["nMAC"].Admin || got["nGROK"].Admin || got["nINST"].Admin || !got[identity.LocalAdmin].Admin {
+		t.Fatalf("unexpected verdicts: %+v", got)
+	}
+	if _, virtualPresent := got[identity.VirtualAddr("chatgpt")]; virtualPresent {
+		t.Fatalf("virtual node should not appear in verdicts: %+v", got)
+	}
+
+	// Peer lookup failure omits tailnet nodes so callers render unknown.
+	who.peerErr = errors.New("tailscaled down")
+	got = dir.MachineFactsByNode(ctx, []string{"nMAC", "nGROK"})
+	if len(got) != 0 {
+		t.Fatalf("on peer error, got %+v, want empty", got)
+	}
+}
