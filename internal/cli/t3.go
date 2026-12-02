@@ -1159,13 +1159,23 @@ func recordT3RuntimeModeCeiling(ctx context.Context, mcpCli *t3bridge.MCPClient,
 	}
 }
 
-// t3ServiceRuntimeMode returns the --runtime-mode the installed LaunchAgent
-// passes to tincan t3 serve, or serve's default (full-access).
+// t3ServiceRuntimeMode returns the --runtime-mode the installed service (the
+// macOS LaunchAgent or the Linux systemd user unit) passes to tincan t3 serve,
+// or serve's default (full-access).
 func t3ServiceRuntimeMode(home string) string {
 	if home != "" {
-		raw, err := os.ReadFile(filepath.Join(home, "Library", "LaunchAgents", t3ServiceLabel+".plist"))
-		if err == nil {
-			if m := t3PlistRuntimeModeRE.FindSubmatch(raw); m != nil {
+		for _, f := range []struct {
+			path string
+			re   *regexp.Regexp
+		}{
+			{filepath.Join(home, "Library", "LaunchAgents", t3ServiceLabel+".plist"), t3PlistRuntimeModeRE},
+			{filepath.Join(home, ".config", "systemd", "user", "tincan-t3.service"), t3UnitRuntimeModeRE},
+		} {
+			raw, err := os.ReadFile(f.path)
+			if err != nil {
+				continue
+			}
+			if m := f.re.FindSubmatch(raw); m != nil {
 				return string(m[1])
 			}
 		}
@@ -1173,7 +1183,10 @@ func t3ServiceRuntimeMode(home string) string {
 	return "full-access"
 }
 
-var t3PlistRuntimeModeRE = regexp.MustCompile(`<string>--runtime-mode</string>\s*<string>([a-z-]+)</string>`)
+var (
+	t3PlistRuntimeModeRE = regexp.MustCompile(`<string>--runtime-mode</string>\s*<string>([a-z-]+)</string>`)
+	t3UnitRuntimeModeRE  = regexp.MustCompile(`(?m)^ExecStart=.*\s'?--runtime-mode'?\s+'?([a-z-]+)'?`)
+)
 
 // t3ModeCeilingCheck builds the doctor's "t3 mode ceiling" check from the
 // ceiling saved in t3-auth.json, the live one from orchestrator_capabilities,

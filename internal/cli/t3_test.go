@@ -544,6 +544,26 @@ func TestT3ServiceRuntimeModeReadsPlist(t *testing.T) {
 	}
 }
 
+func TestT3ServiceRuntimeModeReadsSystemdUnit(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, ".config", "systemd", "user")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	unit := t3ServiceSystemd(t3ServiceOptions{binary: "/usr/local/bin/tincan", config: "/c/t3.json", runtimeMode: "auto-accept-edits"})
+	if err := os.WriteFile(filepath.Join(dir, "tincan-t3.service"), []byte(unit), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := t3ServiceRuntimeMode(home); got != "auto-accept-edits" {
+		t.Fatalf("unit with --runtime-mode auto-accept-edits: got %q\n%s", got, unit)
+	}
+	// An auto ceiling under an auto unit is not a false Full access warning.
+	c, ok := t3ModeCeilingCheck("", "auto", nil, "auto", "/c/t3.json")
+	if !ok || c.Status != "ok" {
+		t.Fatalf("auto ceiling under auto threads = %+v", c)
+	}
+}
+
 func TestRecordT3RuntimeModeCeilingBackfillsAuth(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

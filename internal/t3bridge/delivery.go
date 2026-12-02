@@ -94,9 +94,10 @@ type deliveryRetry struct {
 }
 
 type deliveryRetryState struct {
-	failures int
-	next     time.Time
-	lastLog  time.Time
+	failures  int
+	next      time.Time
+	lastLog   time.Time
+	forwarded bool // fallback notify sent; only the route save is left
 }
 
 func newDeliveryRetry() *deliveryRetry {
@@ -130,6 +131,28 @@ func (d *deliveryRetry) failure(key string, now time.Time) (int, time.Duration, 
 		st.lastLog = now
 	}
 	return st.failures, delay, logIt
+}
+
+// markForwarded records that key's fallback notify went out, so a retry
+// after a failed route save does not send it again.
+func (d *deliveryRetry) markForwarded(key string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	st, ok := d.state[key]
+	if !ok {
+		st = &deliveryRetryState{}
+		d.state[key] = st
+	}
+	st.forwarded = true
+}
+
+// wasForwarded reports whether markForwarded was called for key since its
+// last clear.
+func (d *deliveryRetry) wasForwarded(key string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	st, ok := d.state[key]
+	return ok && st.forwarded
 }
 
 // clear forgets key after a success or a give-up.
@@ -198,4 +221,58 @@ func runtimeModeRank(mode string) int {
 func RuntimeModeBelow(ceiling, mode string) bool {
 	c, m := runtimeModeRank(ceiling), runtimeModeRank(mode)
 	return c >= 0 && m >= 0 && c < m
+}
+
+// giveUpExternalReply handles a reply T3 Code permanently refused for an
+// external route. Reading it with Get already marked it seen in the asker's
+// inbox, so it is forwarded there as a notify. Each step is persisted before
+// the next, so a failed save is retried without sending the notify again (a
+// crash between the send and the final save can repeat it once).
+func (b *Bridge) giveUpExternalReply(ctx context.Context, ext ExternalReplyClient, res client.Result, rt OutboundRoute, code string, cause error) {
+	id := rt.RequestID
+	retry := func(what string, err error) {
+		n, delay, logIt := b.delivery.failure(id, b.cfg.Now())
+		if logIt {
+			b.cfg.Logger.Printf("t3 bridge: %s for undeliverable reply %s failed (attempt %d, next retry in %s): %v", what, id, n, delay, err)
+		}
+	}
+	to := rt.FromAgent
+	if to == "" {
+		if err := b.cfg.Routes.MarkUndeliverable(id, code, false); err != nil {
+			retry("save route", err)
+			return
+		}
+		b.delivery.clear(id)
+		b.cfg.Logger.Printf("t3 bridge: giving up on external late reply %s to thread %s (%s: %s); no asking agent recorded, read it with `tincan get %s`: %v",
+			id, rt.ThreadID, code, permanentDeliveryHint(code), id, cause)
+		return
+	}
+	if !rt.Undeliverable {
+		if err := b.cfg.Routes.MarkUndeliverable(id, code, true); err != nil {
+			retry("save route", err)
+			return
+		}
+	}
+	if !b.delivery.wasForwarded(id) {
+		if err := b.forwardUndeliverableReply(ctx, to, res, rt, code); err != nil {
+			retry("forward to "+to, err)
+			return
+		}
+		b.delivery.markForwarded(id)
+		b.cfg.Logger.Printf("t3 bridge: giving up on external late reply %s to thread %s (%s: %s); forwarded it to %s's Tincan inbox: %v",
+			id, rt.ThreadID, code, permanentDeliveryHint(code), to, nonNilErr(cause))
+	}
+	if err := b.cfg.Routes.ClearForwardPending(id); err != nil {
+		retry("save route", err)
+		return
+	}
+	b.delivery.clear(id)
+	_ = ext.AckReplies(ctx, nil, envelope.ReplyAck{ID: id, Generation: res.Reply.Generation})
+}
+
+func nonNilErr(err error) any {
+	if err == nil {
+		return "refused earlier"
+	}
+	return err
 }

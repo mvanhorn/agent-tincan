@@ -400,3 +400,68 @@ func TestOwnLateReplyPermanentFailureGivesUpOnce(t *testing.T) {
 		t.Fatalf("give-up logged %d times:\n%s", c, logs.String())
 	}
 }
+
+func TestExternalForwardResumesAfterInterruptedGiveUp(t *testing.T) {
+	// Simulates a bridge that saved the give-up and then stopped (crash or
+	// failed save) before forwarding: the route stays pending and the next
+	// poll forwards once without another T3 send.
+	fx := newExternalRouteFixture(t, "thr-full")
+	if err := fx.routes.MarkUndeliverable(fx.reqID, "runtime_mode_escalation_denied", true); err != nil {
+		t.Fatal(err)
+	}
+	if pending, _ := fx.routes.PendingExternalRoutes("t3"); len(pending) != 1 {
+		t.Fatalf("forward-pending route not pending: %+v", pending)
+	}
+	ctx := context.Background()
+	fx.br.pollExternalRouteReplies(ctx)
+	fx.br.pollExternalRouteReplies(ctx)
+	if n := fx.fake.sendCount(); n != 0 {
+		t.Fatalf("T3 send attempted %d times for an undeliverable route", n)
+	}
+	rt, _, _ := fx.routes.Lookup(fx.reqID)
+	if !rt.Undeliverable || rt.ForwardPending {
+		t.Fatalf("route after resumed forward = %+v", rt)
+	}
+	in, err := fx.asker.Poll(ctx, 50*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := countForwards(in.Requests, "All metrics green."); n != 1 {
+		t.Fatalf("forwards in codex's inbox = %d, want 1", n)
+	}
+}
+
+func TestExternalForwardNotResentWhenOnlySaveIsLeft(t *testing.T) {
+	// The notify went out but clearing ForwardPending failed: later polls
+	// only retry the save.
+	fx := newExternalRouteFixture(t, "thr-full")
+	if err := fx.routes.MarkUndeliverable(fx.reqID, "runtime_mode_escalation_denied", true); err != nil {
+		t.Fatal(err)
+	}
+	fx.br.delivery.markForwarded(fx.reqID)
+	ctx := context.Background()
+	fx.br.pollExternalRouteReplies(ctx)
+	in, err := fx.asker.Poll(ctx, 50*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := countForwards(in.Requests, "All metrics green."); n != 0 {
+		t.Fatalf("notify re-sent %d times after it was already forwarded", n)
+	}
+	if rt, _, _ := fx.routes.Lookup(fx.reqID); rt.ForwardPending {
+		t.Fatalf("ForwardPending not cleared: %+v", rt)
+	}
+	if fx.br.delivery.wasForwarded(fx.reqID) {
+		t.Fatal("forwarded marker kept after the save succeeded")
+	}
+}
+
+func countForwards(reqs []envelope.Request, body string) int {
+	n := 0
+	for _, r := range reqs {
+		if r.From == "t3" && r.Kind == envelope.KindNotify && strings.Contains(r.Body, body) {
+			n++
+		}
+	}
+	return n
+}

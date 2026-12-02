@@ -185,10 +185,14 @@ type OutboundRoute struct {
 	Notice        bool   `json:"notice,omitempty"`
 	// Undeliverable is set when T3 Code permanently refused delivering a
 	// reply into ThreadID; the reply is left for the asker's Tincan inbox.
-	Undeliverable       bool      `json:"undeliverable,omitempty"`
-	UndeliverableReason string    `json:"undeliverable_reason,omitempty"`
-	CreatedAt           time.Time `json:"created_at"`
-	UpdatedAt           time.Time `json:"updated_at"`
+	Undeliverable       bool   `json:"undeliverable,omitempty"`
+	UndeliverableReason string `json:"undeliverable_reason,omitempty"`
+	// ForwardPending is set with Undeliverable until the reply has been
+	// forwarded to the asker's Tincan inbox; the route stays pending so a
+	// failed forward or save is retried, including across restarts.
+	ForwardPending bool      `json:"forward_pending,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 // RouteData is the persisted JSON body of t3-routes.json.
@@ -250,7 +254,7 @@ func (r *RouteStore) PendingExternalRoutes(ownAgent string) ([]OutboundRoute, er
 			return err
 		}
 		for _, rt := range d.Routes {
-			if rt.Notice || rt.InlineDone || rt.Undeliverable || rt.ThreadID == "" || rt.FromConfig == "" {
+			if rt.Notice || rt.InlineDone || (rt.Undeliverable && !rt.ForwardPending) || rt.ThreadID == "" || rt.FromConfig == "" {
 				continue
 			}
 			if ownAgent != "" && rt.FromAgent == ownAgent {
@@ -297,8 +301,10 @@ func (r *RouteStore) MarkInlineDone(requestID string) error {
 }
 
 // MarkUndeliverable records that T3 Code permanently refused delivering
-// replies for requestID into its thread, so retries stop.
-func (r *RouteStore) MarkUndeliverable(requestID, reason string) error {
+// replies for requestID into its thread, so retries stop. forwardPending keeps
+// the route pending until ClearForwardPending, after the reply has been
+// forwarded to the asker.
+func (r *RouteStore) MarkUndeliverable(requestID, reason string, forwardPending bool) error {
 	if requestID == "" {
 		return nil
 	}
@@ -306,6 +312,21 @@ func (r *RouteStore) MarkUndeliverable(requestID, reason string) error {
 		if rt, ok := d.Routes[requestID]; ok {
 			rt.Undeliverable = true
 			rt.UndeliverableReason = reason
+			rt.ForwardPending = forwardPending
+			rt.UpdatedAt = r.now().UTC()
+			d.Routes[requestID] = rt
+		}
+	})
+}
+
+// ClearForwardPending records that an undeliverable reply was forwarded.
+func (r *RouteStore) ClearForwardPending(requestID string) error {
+	if requestID == "" {
+		return nil
+	}
+	return r.Update(func(d *RouteData) {
+		if rt, ok := d.Routes[requestID]; ok {
+			rt.ForwardPending = false
 			rt.UpdatedAt = r.now().UTC()
 			d.Routes[requestID] = rt
 		}

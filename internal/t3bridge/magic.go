@@ -631,6 +631,12 @@ func (b *Bridge) pollExternalRouteReplies(ctx context.Context) {
 			continue
 		}
 
+		if latest.Undeliverable {
+			// A permanent refusal whose forward or save has not finished yet.
+			b.giveUpExternalReply(ctx, ext, res, latest, nonEmpty(latest.UndeliverableReason, "permanent"), nil)
+			continue
+		}
+
 		msg := formatLateReplyWithRoute(res, latest)
 		clientReqID := fmt.Sprintf("tincan-reply-%s-g%d", rt.RequestID, gen)
 		if err := b.cfg.T3.SendThreadMessage(ctx, latest.ThreadID, msg, clientReqID); err != nil {
@@ -641,30 +647,7 @@ func (b *Bridge) pollExternalRouteReplies(ctx context.Context) {
 				_ = b.cfg.Routes.MarkInlineDone(rt.RequestID)
 				_ = ext.AckReplies(ctx, nil, envelope.ReplyAck{ID: rt.RequestID, Generation: res.Reply.Generation})
 			case deliveryPermanent:
-				// Stop for good. Reading the reply with Get already marked it
-				// seen in the asker's inbox, so forward it there as a notify
-				// instead of losing it.
-				code := nonEmpty(t3FailureCode(err), "permanent")
-				to := latest.FromAgent
-				if to == "" {
-					b.delivery.clear(rt.RequestID)
-					_ = b.cfg.Routes.MarkUndeliverable(rt.RequestID, code)
-					b.cfg.Logger.Printf("t3 bridge: giving up on external late reply %s to thread %s (%s: %s); no asking agent recorded, read it with `tincan get %s`: %v",
-						rt.RequestID, latest.ThreadID, code, permanentDeliveryHint(code), rt.RequestID, err)
-					continue
-				}
-				if fErr := b.forwardUndeliverableReply(ctx, to, res, latest, code); fErr != nil {
-					n, delay, logIt := b.delivery.failure(rt.RequestID, b.cfg.Now())
-					if logIt {
-						b.cfg.Logger.Printf("t3 bridge: forward undeliverable reply %s to %s failed (attempt %d, next retry in %s): %v", rt.RequestID, to, n, delay, fErr)
-					}
-					continue
-				}
-				b.delivery.clear(rt.RequestID)
-				_ = b.cfg.Routes.MarkUndeliverable(rt.RequestID, code)
-				_ = ext.AckReplies(ctx, nil, envelope.ReplyAck{ID: rt.RequestID, Generation: res.Reply.Generation})
-				b.cfg.Logger.Printf("t3 bridge: giving up on external late reply %s to thread %s (%s: %s); forwarded it to %s's Tincan inbox: %v",
-					rt.RequestID, latest.ThreadID, code, permanentDeliveryHint(code), to, err)
+				b.giveUpExternalReply(ctx, ext, res, latest, nonEmpty(t3FailureCode(err), "permanent"), err)
 			default:
 				n, delay, logIt := b.delivery.failure(rt.RequestID, b.cfg.Now())
 				if logIt {

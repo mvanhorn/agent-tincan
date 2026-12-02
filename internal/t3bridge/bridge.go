@@ -1455,7 +1455,7 @@ func (b *Bridge) handleUnseenReplies(ctx context.Context, replies []client.Resul
 				// tincan get.
 				b.delivery.clear(res.Request.ID)
 				code := nonEmpty(t3FailureCode(err), "permanent")
-				_ = b.cfg.Routes.MarkUndeliverable(res.Request.ID, code)
+				_ = b.cfg.Routes.MarkUndeliverable(res.Request.ID, code, false)
 				b.cfg.Logger.Printf("t3 bridge: giving up on late reply %s to thread %s (%s: %s); acked, read it with `tincan get %s`: %v",
 					res.Request.ID, rt.ThreadID, code, permanentDeliveryHint(code), res.Request.ID, err)
 				_ = b.cfg.Relay.AckReplies(ctx, nil, envelope.ReplyAck{ID: res.Request.ID, Generation: res.Reply.Generation})
