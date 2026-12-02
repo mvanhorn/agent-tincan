@@ -2364,6 +2364,13 @@ func (s *Server) rosterWith(ctx context.Context, admin, needQueue bool) ([]clien
 		info.Queued, info.OldestQueued, info.Claimed = stat.Queued, stat.OldestQueued, stat.Claimed
 		if s.wake != nil {
 			info.Wake = s.effectiveWakeMethod(a.Name, a.Kind)
+			if admin {
+				if wf, ok := s.wakeSettings.(interface{ WakeFormat(string) string }); ok {
+					info.WakeFormat = wf.WakeFormat(a.Name)
+				} else if wf, ok := s.wake.(interface{ WakeFormat(string) string }); ok {
+					info.WakeFormat = wf.WakeFormat(a.Name)
+				}
+			}
 			if t := s.scheduleTarget(s.checkEvery(a.Name), last, a.JoinedAt, now); t != nil {
 				info.Target = *t
 			}

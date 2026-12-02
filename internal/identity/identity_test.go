@@ -761,22 +761,18 @@ func TestInviteStrictNewRejectsOwnMachineAndAllowsFreedName(t *testing.T) {
 		t.Fatalf("InviteStrictNew after remove = %v", err)
 	}
 
-	// If another agent grabs the name before strictCode is redeemed, Join refuses.
-	otherCode, err := dir.Invite(ctx, "100.0.0.1:1", "local-agent")
-	if err != nil {
-		t.Fatal(err)
+	// Keep strictCode live while another path binds the same name, then verify
+	// redeeming strictCode rejects with ErrNameTaken without replacing the binding.
+	if err := dir.BindVirtual(ctx, "local-agent", false); err != nil {
+		t.Fatalf("BindVirtual failed: %v", err)
 	}
-	// Mint a second strict code before joining so both checks are exercised:
-	// first verify anotherCode can join on admin machine, then strictCode fails if not retired.
-	if _, err := dir.Join(ctx, "100.0.0.1:1", otherCode); err != nil {
-		t.Fatal(err)
+	if _, err := dir.Join(ctx, "100.0.0.1:1", strictCode); !errors.Is(err, identity.ErrNameTaken) {
+		t.Fatalf("Join with strictCode after name taken = %v, want ErrNameTaken", err)
 	}
-	// strictCode was retired by PutInvite(otherCode), so minting another strict
-	// invite now must fail with ErrNameTaken.
-	if _, err := dir.InviteStrictNew(ctx, "100.0.0.1:1", "local-agent", ""); !errors.Is(err, identity.ErrNameTaken) {
-		t.Fatalf("InviteStrictNew after rejoin = %v, want ErrNameTaken", err)
+	bound, ok, err := dir.Agent(ctx, "local-agent")
+	if err != nil || !ok || !strings.HasPrefix(bound.NodeID, identity.VirtualPrefix) {
+		t.Fatalf("existing binding altered after rejected strict redemption: %+v, ok=%v, err=%v", bound, ok, err)
 	}
-	_ = strictCode
 }
 
 type countingPeerResolver struct {

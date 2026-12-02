@@ -34,6 +34,15 @@ func (w *Waker) WakeMethods() map[string]string {
 	return out
 }
 
+// WakeFormat returns the configured webhook format (such as
+// "standard-webhooks") for agent, or "" for the default bearer webhook or
+// non-webhook wakes. Safe to show to an admin: no addresses or credentials.
+func (w *Waker) WakeFormat(agent string) string {
+	w.cfgMu.RLock()
+	defer w.cfgMu.RUnlock()
+	return w.cfg[agent].Format
+}
+
 // ConfigureWebhook persists before publishing a fresh immutable config snapshot.
 // Other agents and the target's authentication, fallback and rate options survive.
 func (w *Waker) ConfigureWebhook(agent, endpoint, token string, setToken bool, format, signingSecret string, setSigningSecret, replaceAuth bool) error {

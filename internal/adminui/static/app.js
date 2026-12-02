@@ -450,17 +450,20 @@ function configDetails(a, draft) {
   saveBtn.addEventListener("click", async () => {
     saveErr.hidden = true;
     saveBtn.disabled = true;
+    const submittedKind = kindSel.value;
+    const submittedGood = goodIn.value;
+    const goodChanged = submittedGood !== goodIn.dataset.base;
     try {
-      const k = await api("PUT", "/v1/agents/" + encodeURIComponent(a.name) + "/kind", { kind: kindSel.value });
+      const k = await api("PUT", "/v1/agents/" + encodeURIComponent(a.name) + "/kind", { kind: submittedKind });
       if (k.status !== 200) throw new Error((k.data && k.data.error) || ("saving kind failed (" + k.status + ")"));
+      kindSel.dataset.base = submittedKind;
       // The roster returns the effective good-at, so an untouched field
       // still shows the old kind's stock text: only send it when edited.
-      if (goodIn.value !== baseGoodAt) {
-        const g = await api("PUT", "/v1/agents/" + encodeURIComponent(a.name) + "/good-at", { good_at: goodIn.value });
+      if (goodChanged) {
+        const g = await api("PUT", "/v1/agents/" + encodeURIComponent(a.name) + "/good-at", { good_at: submittedGood });
         if (g.status !== 200) throw new Error("kind saved, but " + ((g.data && g.data.error) || ("saving good-at failed (" + g.status + ")")));
+        goodIn.dataset.base = submittedGood;
       }
-      kindSel.dataset.base = kindSel.value;
-      goodIn.dataset.base = goodIn.value;
       announce(a.name + " updated.");
       await refreshAgents();
     } catch (e) {
@@ -472,133 +475,150 @@ function configDetails(a, draft) {
   });
 
   const hasWebhook = a.wake === "webhook";
-  const wakeLabel = el("label", "", "Webhook URL");
-  wakeLabel.htmlFor = "webhook-" + a.name;
-  const wakeIn = document.createElement("input");
-  wakeIn.id = "webhook-" + a.name;
-  wakeIn.className = "field";
-  wakeIn.type = "url";
-  wakeIn.autocapitalize = "none";
-  wakeIn.autocomplete = "off";
-  wakeIn.spellcheck = false;
-  wakeIn.placeholder = "https://agent-machine:8787/wake";
-  if (draft && draft.webhook) wakeIn.value = draft.webhook;
-  const wakeCurrent = el("p", "meta", "Current wake: " + (a.wake && a.wake !== "none" ? a.wake : "none") + ". The console never shows the current URL or the saved token.");
+  const signedWebhookFormat = hasWebhook && a.wake_format ? a.wake_format : "";
+  const wakeCurrent = el("p", "meta", "Current wake: " + (a.wake && a.wake !== "none" ? a.wake : "none") + (signedWebhookFormat ? " (" + signedWebhookFormat + ")" : "") + ". The console never shows the current URL or saved credentials.");
 
-  const tokenLabel = el("label", "", hasWebhook ? "New bearer token" : "Bearer token (optional)");
-  tokenLabel.htmlFor = "token-" + a.name;
-  const tokenIn = document.createElement("input");
-  tokenIn.id = "token-" + a.name;
-  tokenIn.className = "field";
-  tokenIn.type = "password";
-  tokenIn.autocomplete = "off";
-  if (draft && draft.token) tokenIn.value = draft.token;
-
+  let wakeLabel = null;
+  let wakeIn = null;
+  let tokenLabel = null;
+  let tokenIn = null;
   let tokenActionLabel = null;
   let tokenAction = null;
   let clearLabel = null;
   let clearBox = null;
+  let wakeMeta = null;
+  let wakeBtn = null;
+  let wakeErr = null;
 
-  if (hasWebhook) {
-    // Because the console never displays the saved URL, any webhook save
-    // may point at a different service. Require an explicit choice so a
-    // saved bearer token never silently follows a changed URL.
-    tokenActionLabel = el("label", "", "Saved bearer token");
-    tokenActionLabel.htmlFor = "token-action-" + a.name;
-    tokenAction = document.createElement("select");
-    tokenAction.id = "token-action-" + a.name;
-    tokenAction.className = "field";
-    const opts = [
-      ["", "Choose whether to keep, replace, or clear..."],
-      ["replace", "Replace with a new bearer token"],
-      ["clear", "Clear saved bearer token (send no token)"],
-      ["keep", "Keep saved bearer token for this URL"],
-    ];
-    for (const [val, label] of opts) {
-      const o = el("option", "", label);
-      o.value = val;
-      tokenAction.append(o);
-    }
-    if (draft && draft.tokenAction) tokenAction.value = draft.tokenAction;
-    const syncTokenInput = () => {
-      const disable = tokenAction.value === "clear" || tokenAction.value === "keep";
-      tokenIn.disabled = disable;
-      if (disable) tokenIn.value = "";
-    };
-    tokenAction.addEventListener("change", syncTokenInput);
-    tokenIn.addEventListener("input", () => {
-      if (tokenIn.value && tokenAction.value !== "replace") tokenAction.value = "replace";
-    });
-    syncTokenInput();
+  if (signedWebhookFormat) {
+    // ConfigureWebhook preserves signing secrets for signed formats like
+    // standard-webhooks and rejects bearer tokens on them. Disable editing in
+    // this bearer-token form so the console never fails or silently reuses a
+    // receiver's signing key against a different URL.
+    wakeMeta = el("p", "meta", "This agent uses signed webhooks (" + signedWebhookFormat + "), which this form cannot edit. Update its URL or signing secret from the CLI with `tincan wake set " + a.name + " --format " + signedWebhookFormat + " ...`.");
   } else {
-    clearLabel = el("label", "check", "");
-    clearBox = document.createElement("input");
-    clearBox.type = "checkbox";
-    clearBox.id = "token-clear-" + a.name;
-    if (draft && draft.clearChecked) clearBox.checked = true;
-    clearLabel.append(clearBox, " Clear any saved bearer token");
-    clearBox.addEventListener("change", () => {
-      tokenIn.disabled = clearBox.checked;
-      if (clearBox.checked) tokenIn.value = "";
-    });
-    if (clearBox.checked) {
-      tokenIn.disabled = true;
-      tokenIn.value = "";
-    }
-  }
+    wakeLabel = el("label", "", "Webhook URL");
+    wakeLabel.htmlFor = "webhook-" + a.name;
+    wakeIn = document.createElement("input");
+    wakeIn.id = "webhook-" + a.name;
+    wakeIn.className = "field";
+    wakeIn.type = "url";
+    wakeIn.autocapitalize = "none";
+    wakeIn.autocomplete = "off";
+    wakeIn.spellcheck = false;
+    wakeIn.placeholder = "https://agent-machine:8787/wake";
+    if (draft && draft.webhook) wakeIn.value = draft.webhook;
 
-  const wakeMeta = el("p", "meta", hasWebhook
-    ? "Re-enter the webhook URL to update it. Choose whether to replace, clear, or explicitly keep the saved bearer token so an old secret never follows a new URL."
-    : "Sets a webhook wake for this agent. Leave the token blank to send no bearer token.");
-  const wakeBtn = el("button", "", "Save webhook");
-  wakeBtn.type = "button";
-  const wakeErr = el("p", "error", "");
-  wakeErr.hidden = true;
-  wakeErr.setAttribute("role", "alert");
-  wakeBtn.addEventListener("click", async () => {
-    wakeErr.hidden = true;
-    wakeBtn.disabled = true;
-    try {
-      if (!wakeIn.value.trim()) throw new Error("a webhook URL is required");
-      const body = { webhook: wakeIn.value.trim() };
-      if (hasWebhook) {
-        const action = tokenAction.value;
-        if (!action) {
-          throw new Error("choose whether to keep, replace, or clear the saved bearer token before saving");
-        }
-        if (action === "clear") {
-          body.bearer_token = "";
-        } else if (action === "replace") {
-          if (!tokenIn.value) throw new Error("enter a new bearer token, or choose clear or keep");
-          body.bearer_token = tokenIn.value;
-        }
-        // Only action === "keep" omits bearer_token so the relay retains it.
-      } else {
-        // Always send bearer_token explicitly when setting up a webhook so
-        // no leftover secret from an earlier config can silently attach.
-        body.bearer_token = (clearBox && clearBox.checked) ? "" : tokenIn.value;
+    tokenLabel = el("label", "", hasWebhook ? "New bearer token" : "Bearer token (optional)");
+    tokenLabel.htmlFor = "token-" + a.name;
+    tokenIn = document.createElement("input");
+    tokenIn.id = "token-" + a.name;
+    tokenIn.className = "field";
+    tokenIn.type = "password";
+    tokenIn.autocomplete = "off";
+    if (draft && draft.token) tokenIn.value = draft.token;
+
+    if (hasWebhook) {
+      // Because the console never displays the saved URL, any webhook save
+      // may point at a different service. Require an explicit choice so a
+      // saved bearer token never silently follows a changed URL.
+      tokenActionLabel = el("label", "", "Saved bearer token");
+      tokenActionLabel.htmlFor = "token-action-" + a.name;
+      tokenAction = document.createElement("select");
+      tokenAction.id = "token-action-" + a.name;
+      tokenAction.className = "field";
+      const opts = [
+        ["", "Choose whether to keep, replace, or clear..."],
+        ["replace", "Replace with a new bearer token"],
+        ["clear", "Clear saved bearer token (send no token)"],
+        ["keep", "Keep saved bearer token for this URL"],
+      ];
+      for (const [val, label] of opts) {
+        const o = el("option", "", label);
+        o.value = val;
+        tokenAction.append(o);
       }
-      const res = await api("PUT", "/v1/admin/wake-config/" + encodeURIComponent(a.name), body);
-      if (res.status !== 200) throw new Error((res.data && res.data.error) || ("saving webhook failed (" + res.status + ")"));
-      wakeIn.value = "";
-      tokenIn.value = "";
-      if (tokenAction) {
-        tokenAction.value = "";
-        tokenIn.disabled = false;
+      if (draft && draft.tokenAction) tokenAction.value = draft.tokenAction;
+      const syncTokenInput = () => {
+        const disable = tokenAction.value === "clear" || tokenAction.value === "keep";
+        tokenIn.disabled = disable;
+        if (disable) tokenIn.value = "";
+      };
+      tokenAction.addEventListener("change", syncTokenInput);
+      tokenIn.addEventListener("input", () => {
+        if (tokenIn.value && tokenAction.value !== "replace") tokenAction.value = "replace";
+      });
+      syncTokenInput();
+    } else {
+      clearLabel = el("label", "check", "");
+      clearBox = document.createElement("input");
+      clearBox.type = "checkbox";
+      clearBox.id = "token-clear-" + a.name;
+      if (draft && draft.clearChecked) clearBox.checked = true;
+      clearLabel.append(clearBox, " Clear any saved bearer token");
+      clearBox.addEventListener("change", () => {
+        tokenIn.disabled = clearBox.checked;
+        if (clearBox.checked) tokenIn.value = "";
+      });
+      if (clearBox.checked) {
+        tokenIn.disabled = true;
+        tokenIn.value = "";
       }
-      if (clearBox) {
-        clearBox.checked = false;
-        tokenIn.disabled = false;
-      }
-      announce("Webhook saved for " + a.name + ".");
-      await refreshAgents();
-    } catch (e) {
-      wakeErr.textContent = fail("Could not save webhook", e);
-      wakeErr.hidden = false;
-    } finally {
-      wakeBtn.disabled = false;
     }
-  });
+
+    wakeMeta = el("p", "meta", hasWebhook
+      ? "Re-enter the webhook URL to update it. Choose whether to replace, clear, or explicitly keep the saved bearer token so an old secret never follows a new URL."
+      : "Sets a webhook wake for this agent. Leave the token blank to send no bearer token.");
+    wakeBtn = el("button", "", "Save webhook");
+    wakeBtn.type = "button";
+    wakeErr = el("p", "error", "");
+    wakeErr.hidden = true;
+    wakeErr.setAttribute("role", "alert");
+    wakeBtn.addEventListener("click", async () => {
+      wakeErr.hidden = true;
+      wakeBtn.disabled = true;
+      try {
+        if (!wakeIn.value.trim()) throw new Error("a webhook URL is required");
+        const body = { webhook: wakeIn.value.trim() };
+        if (hasWebhook) {
+          const action = tokenAction.value;
+          if (!action) {
+            throw new Error("choose whether to keep, replace, or clear the saved bearer token before saving");
+          }
+          if (action === "clear") {
+            body.bearer_token = "";
+          } else if (action === "replace") {
+            if (!tokenIn.value) throw new Error("enter a new bearer token, or choose clear or keep");
+            body.bearer_token = tokenIn.value;
+          }
+          // Only action === "keep" omits bearer_token so the relay retains it.
+        } else {
+          // Always send bearer_token explicitly when setting up a webhook so
+          // no leftover secret from an earlier config can silently attach.
+          body.bearer_token = (clearBox && clearBox.checked) ? "" : tokenIn.value;
+        }
+        const res = await api("PUT", "/v1/admin/wake-config/" + encodeURIComponent(a.name), body);
+        if (res.status !== 200) throw new Error((res.data && res.data.error) || ("saving webhook failed (" + res.status + ")"));
+        wakeIn.value = "";
+        tokenIn.value = "";
+        if (tokenAction) {
+          tokenAction.value = "";
+          tokenIn.disabled = false;
+        }
+        if (clearBox) {
+          clearBox.checked = false;
+          tokenIn.disabled = false;
+        }
+        announce("Webhook saved for " + a.name + ".");
+        await refreshAgents();
+      } catch (e) {
+        wakeErr.textContent = fail("Could not save webhook", e);
+        wakeErr.hidden = false;
+      } finally {
+        wakeBtn.disabled = false;
+      }
+    });
+  }
 
   wrap.append(el("h3", "", "Admin access"));
   wrap.append(adminSection(a));
@@ -627,11 +647,16 @@ function configDetails(a, draft) {
 
   wrap.append(kindLabel, kindSel, goodLabel, goodIn, saveMeta, saveBtn, saveErr);
   wrap.append(el("h3", "", "Wake"));
-  wrap.append(wakeCurrent, wakeLabel, wakeIn);
-  if (tokenActionLabel && tokenAction) wrap.append(tokenActionLabel, tokenAction);
-  wrap.append(tokenLabel, tokenIn);
-  if (clearLabel) wrap.append(clearLabel);
-  wrap.append(wakeMeta, wakeBtn, wakeErr);
+  wrap.append(wakeCurrent);
+  if (signedWebhookFormat) {
+    wrap.append(wakeMeta);
+  } else {
+    wrap.append(wakeLabel, wakeIn);
+    if (tokenActionLabel && tokenAction) wrap.append(tokenActionLabel, tokenAction);
+    wrap.append(tokenLabel, tokenIn);
+    if (clearLabel) wrap.append(clearLabel);
+    wrap.append(wakeMeta, wakeBtn, wakeErr);
+  }
   wrap.append(el("h3", "", "Danger"));
   wrap.append(removeBtn, removeErr);
   d.append(wrap);

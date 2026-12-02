@@ -163,6 +163,10 @@ type AgentInfo struct {
 	// as last known.
 	NodeLiveName string  `json:"node_live_name,omitempty"`
 	NodeLiveUser *string `json:"node_live_user,omitempty"`
+	// WakeFormat names the webhook signing format (e.g. "standard-webhooks")
+	// when the agent uses a non-default webhook format. Sent only for admin
+	// callers; carries no URL or secret.
+	WakeFormat string `json:"wake_format,omitempty"`
 	// Self marks the caller's own entry, so an agent can tell itself from a
 	// teammate when several of its windows share its name. The relay sets
 	// it only on the entry of the agent the caller resolves to. False from
