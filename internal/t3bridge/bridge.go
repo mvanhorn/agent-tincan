@@ -164,11 +164,6 @@ func NewBridge(cfg Config) (*Bridge, error) {
 		br.activeTokenHash = sha256.Sum256([]byte(tok))
 		br.hasActiveToken = true
 	}
-	if cfg.AuthPath != "" {
-		if fi, err := os.Stat(cfg.AuthPath); err == nil {
-			br.authFileInfo = fi
-		}
-	}
 	return br, nil
 }
 

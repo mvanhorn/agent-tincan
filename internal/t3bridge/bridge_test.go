@@ -1732,6 +1732,16 @@ func TestBridgeReloadAuthFromDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Startup race: file on disk already holds a newer token before NewBridge runs.
+	// First reloadAuthFromDisk must pick it up even without another file change.
+	if err := SaveAuth(authPath, AuthConfig{
+		Origin:             fake.srv.URL,
+		Token:              "pre-newbridge-renewed-tok",
+		RuntimeModeCeiling: "full-access",
+		IssuedAt:           time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
 	mcpCli, err := NewMCPClient(fake.srv.URL, "old-supervised-tok", "0.35.2-test")
 	if err != nil {
 		t.Fatal(err)
@@ -1746,6 +1756,10 @@ func TestBridgeReloadAuthFromDisk(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	br.reloadAuthFromDisk(context.Background())
+	if got := mcpCli.bearerToken(); got != "pre-newbridge-renewed-tok" {
+		t.Fatalf("bearerToken after initial startup reload = %q, want %q", got, "pre-newbridge-renewed-tok")
 	}
 
 	// Updating t3-auth.json on disk hot-swaps the active bearer token on MCPClient.

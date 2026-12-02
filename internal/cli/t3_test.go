@@ -669,3 +669,34 @@ func TestT3AuthRequireFullAccessAndAutoRestart(t *testing.T) {
 		t.Fatalf("expected --no-restart not to restart service, got %d calls", restartCalls)
 	}
 }
+
+func TestT3ServiceConfigPathExactMatch(t *testing.T) {
+	backupCfg := "/configs/a & b/t3.json.backup"
+	exactCfg := "/configs/a & b/t3.json"
+
+	plistBackup := t3ServicePlist(t3ServiceOptions{
+		binary: "/usr/local/bin/tincan",
+		config: backupCfg,
+		path:   "/usr/bin:/bin",
+		home:   "/Users/test",
+	})
+	if !t3ServiceMatchesConfig(plistBackup, backupCfg, "darwin") {
+		t.Fatalf("plist should match exact config %q", backupCfg)
+	}
+	if t3ServiceMatchesConfig(plistBackup, exactCfg, "darwin") {
+		t.Fatalf("plist for %q must not match prefix path %q", backupCfg, exactCfg)
+	}
+
+	unitBackup := t3ServiceSystemd(t3ServiceOptions{
+		binary: "/usr/local/bin/tincan",
+		config: backupCfg,
+		path:   "/usr/bin:/bin",
+		home:   "/home/test",
+	})
+	if !t3ServiceMatchesConfig(unitBackup, backupCfg, "linux") {
+		t.Fatalf("systemd unit should match exact config %q", backupCfg)
+	}
+	if t3ServiceMatchesConfig(unitBackup, exactCfg, "linux") {
+		t.Fatalf("systemd unit for %q must not match prefix path %q", backupCfg, exactCfg)
+	}
+}

@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -22,8 +24,49 @@ const t3ServiceLabel = "com.agenttincan.t3"
 // Test hook so unit tests never kickstart the host's launchd/systemd service.
 var t3ServiceRestarter = restartT3ServiceIfRunning
 
+var (
+	t3PlistConfigArgRE = regexp.MustCompile(`<string>--config</string>\s*<string>([^<]*)</string>`)
+	t3PlistEnvConfigRE = regexp.MustCompile(`<key>TINCAN_CONFIG</key>\s*<string>([^<]*)</string>`)
+)
+
+func t3PlistConfigPath(raw string) string {
+	if m := t3PlistConfigArgRE.FindStringSubmatch(raw); m != nil {
+		return strings.TrimSpace(html.UnescapeString(m[1]))
+	}
+	if m := t3PlistEnvConfigRE.FindStringSubmatch(raw); m != nil {
+		return strings.TrimSpace(html.UnescapeString(m[1]))
+	}
+	return ""
+}
+
+func t3SystemdConfigPath(raw string) string {
+	for line := range strings.SplitSeq(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if v, ok := strings.CutPrefix(line, `Environment="TINCAN_CONFIG=`); ok && strings.HasSuffix(v, `"`) {
+			return strings.TrimSpace(strings.TrimSuffix(v, `"`))
+		}
+	}
+	return ""
+}
+
+func t3ServiceMatchesConfig(raw, cfgPath, goos string) bool {
+	want := cleanAbsPath(cfgPath)
+	if want == "" {
+		return false
+	}
+	var got string
+	switch goos {
+	case "darwin":
+		got = t3PlistConfigPath(raw)
+	case "linux":
+		got = t3SystemdConfigPath(raw)
+	default:
+		return false
+	}
+	return got != "" && cleanAbsPath(got) == want
+}
+
 func restartT3ServiceIfRunning(ctx context.Context, cfgPath string) (bool, string, error) {
-	absCfg := cleanAbsPath(cfgPath)
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return false, "", nil
@@ -36,7 +79,7 @@ func restartT3ServiceIfRunning(ctx context.Context, cfgPath string) (bool, strin
 		}
 		plistPath := filepath.Join(home, "Library", "LaunchAgents", t3ServiceLabel+".plist")
 		raw, err := os.ReadFile(plistPath)
-		if err != nil || (absCfg != "" && !strings.Contains(string(raw), xmlText(absCfg))) {
+		if err != nil || !t3ServiceMatchesConfig(string(raw), cfgPath, "darwin") {
 			return false, "", nil
 		}
 		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -54,7 +97,7 @@ func restartT3ServiceIfRunning(ctx context.Context, cfgPath string) (bool, strin
 	case "linux":
 		unitPath := filepath.Join(home, ".config", "systemd", "user", "tincan-t3.service")
 		raw, err := os.ReadFile(unitPath)
-		if err != nil || (absCfg != "" && !strings.Contains(string(raw), absCfg)) {
+		if err != nil || !t3ServiceMatchesConfig(string(raw), cfgPath, "linux") {
 			return false, "", nil
 		}
 		checkCtx, cancelCheck := context.WithTimeout(ctx, 3*time.Second)
