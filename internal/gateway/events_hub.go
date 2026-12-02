@@ -19,10 +19,12 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/mvanhorn/agent-tincan/internal/envelope"
+	"github.com/mvanhorn/agent-tincan/internal/mcpserver"
 )
 
 const (
@@ -34,6 +36,8 @@ const (
 	defaultPollInterval           = time.Second
 	defaultSweepInterval          = time.Minute
 	maxVerifyResponseBytes        = 64 << 10
+	MaxStreamsPerAgent            = 16
+	streamChannelBuffer           = 64
 )
 
 var defaultRetryBackoff = []time.Duration{
@@ -55,11 +59,28 @@ type EventHubOptions struct {
 	SweepInterval          time.Duration
 	VerifyTimeout          time.Duration
 	DeliverTimeout         time.Duration
+	MaxEventLogPerAgent    int
+	StreamBufferSize       int
+	MinHeartbeat           time.Duration
+}
+
+type eventStream struct {
+	id        string
+	agent     string
+	clientID  string
+	eventName string
+	filters   map[string]any
+	createdAt time.Time
+	ch        chan mcpserver.EventRecord
+	termCh    chan string
+	dropped   atomic.Bool
 }
 
 // EventHub receives relay queue events (Queued, Requeued, Replied, NeedsInput),
 // persists metadata-only deliveries for matching active MCP Events subscriptions,
-// and delivers signed Standard Webhooks POSTs from a background worker.
+// records bounded per-agent event logs for events/poll and events/stream,
+// fans out live events to active SSE streams, and delivers signed Standard
+// Webhooks POSTs from a background worker.
 type EventHub struct {
 	store                  *EventStore
 	now                    func() time.Time
@@ -71,11 +92,20 @@ type EventHub struct {
 	maxConsecutiveFailures int
 	pollInterval           time.Duration
 	sweepInterval          time.Duration
+	minHeartbeat           time.Duration
+	streamBufSize          int
 
 	clientMu      sync.RWMutex
 	validateURL   func(string) (*url.URL, error)
 	verifyClient  *http.Client
 	deliverClient *http.Client
+
+	publishMu  sync.Mutex
+	agentLocks map[string]*sync.Mutex
+
+	streamMu sync.RWMutex
+	streams  map[string]map[*eventStream]struct{}
+	stopped  bool
 
 	rateMu    sync.Mutex
 	sentTimes map[string][]time.Time
@@ -105,6 +135,17 @@ func NewEventHub(db *sql.DB, opts EventHubOptions) (*EventHub, error) {
 	store, err := NewEventStore(db, now)
 	if err != nil {
 		return nil, err
+	}
+	if opts.MaxEventLogPerAgent > 0 {
+		store.maxLogPerAgent = opts.MaxEventLogPerAgent
+	}
+	minHeartbeat := opts.MinHeartbeat
+	if minHeartbeat <= 0 {
+		minHeartbeat = time.Duration(mcpserver.MinEventHeartbeatMs) * time.Millisecond
+	}
+	streamBufSize := opts.StreamBufferSize
+	if streamBufSize <= 0 {
+		streamBufSize = streamChannelBuffer
 	}
 	maxPerHour := opts.MaxPerHour
 	if maxPerHour <= 0 {
@@ -147,9 +188,13 @@ func NewEventHub(db *sql.DB, opts EventHubOptions) (*EventHub, error) {
 		maxConsecutiveFailures: maxFail,
 		pollInterval:           pollInterval,
 		sweepInterval:          sweepInterval,
+		minHeartbeat:           minHeartbeat,
+		streamBufSize:          streamBufSize,
 		validateURL:            ValidateCallbackURL,
 		verifyClient:           SafeWebhookClient(verifyTimeout),
 		deliverClient:          SafeWebhookClient(deliverTimeout),
+		agentLocks:             map[string]*sync.Mutex{},
+		streams:                map[string]map[*eventStream]struct{}{},
 		sentTimes:              map[string][]time.Time{},
 		inflightSubs:           map[string]struct{}{},
 		subPending:             map[string]bool{},
@@ -164,9 +209,10 @@ func NewEventHub(db *sql.DB, opts EventHubOptions) (*EventHub, error) {
 	return h, nil
 }
 
-// Stop stops the background worker and waits for in-flight deliveries to finish.
+// Stop stops the background worker, terminates active streams, and waits for in-flight deliveries to finish.
 func (h *EventHub) Stop() {
 	h.stopOnce.Do(func() {
+		h.terminateAllStreams("server_shutdown")
 		h.cancel()
 		h.wg.Wait()
 		h.deliveryWG.Wait()
@@ -174,10 +220,14 @@ func (h *EventHub) Stop() {
 }
 
 // HasActiveSubscription reports whether agent has at least one unexpired MCP
-// Events subscription. Used by the composite WakeNamer to report wake=mcp-events.
+// Events webhook subscription or live events/stream connection. Used by the
+// composite WakeNamer to report wake=mcp-events.
 func (h *EventHub) HasActiveSubscription(agent string) bool {
 	if h == nil || agent == "" {
 		return false
+	}
+	if h.hasActiveStream(agent) {
+		return true
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -185,12 +235,171 @@ func (h *EventHub) HasActiveSubscription(agent string) bool {
 	return err == nil && ok
 }
 
-// Summary returns sanitized metadata for all active subscriptions (never secrets or query strings).
+// Summary returns sanitized metadata for all active subscriptions and live
+// streams (never secrets or query strings).
 func (h *EventHub) Summary(ctx context.Context) ([]EventSubscriptionSummary, error) {
 	if h == nil {
 		return nil, nil
 	}
-	return h.store.Summary(ctx)
+	out, err := h.store.Summary(ctx)
+	if err != nil {
+		return nil, err
+	}
+	h.streamMu.RLock()
+	for _, set := range h.streams {
+		for s := range set {
+			name := s.eventName
+			if name == "" {
+				name = "*"
+			}
+			out = append(out, EventSubscriptionSummary{
+				ID:        s.id,
+				Agent:     s.agent,
+				EventName: name,
+				Callback:  "stream",
+				CreatedAt: s.createdAt,
+			})
+		}
+	}
+	h.streamMu.RUnlock()
+	return out, nil
+}
+
+func (h *EventHub) hasActiveStream(agent string) bool {
+	h.streamMu.RLock()
+	n := len(h.streams[agent])
+	h.streamMu.RUnlock()
+	return n > 0
+}
+
+func (h *EventHub) registerStream(agent, clientID, eventName string, filters map[string]any) (*eventStream, error) {
+	h.streamMu.Lock()
+	defer h.streamMu.Unlock()
+	if h.stopped {
+		return nil, errors.New("event hub shutting down")
+	}
+	set := h.streams[agent]
+	if len(set) >= MaxStreamsPerAgent {
+		return nil, ErrTooManySubscriptions
+	}
+	if set == nil {
+		set = map[*eventStream]struct{}{}
+		h.streams[agent] = set
+	}
+	s := &eventStream{
+		id:        newEventID("stm_"),
+		agent:     agent,
+		clientID:  clientID,
+		eventName: eventName,
+		filters:   filters,
+		createdAt: h.now().UTC(),
+		ch:        make(chan mcpserver.EventRecord, h.streamBufSize),
+		termCh:    make(chan string, 1),
+	}
+	set[s] = struct{}{}
+	return s, nil
+}
+
+func (h *EventHub) agentPublishMu(agent string) *sync.Mutex {
+	h.publishMu.Lock()
+	mu := h.agentLocks[agent]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		h.agentLocks[agent] = mu
+	}
+	h.publishMu.Unlock()
+	return mu
+}
+
+// appendAndBroadcast serializes sequence assignment (AppendEvent) and live
+// stream fanout (broadcastEvent) per agent so concurrent callbacks for the
+// same agent always deliver events in strict monotonic sequence order.
+// Lock order: agentPublishMu -> store.db / streamMu (never reversed).
+func (h *EventHub) appendAndBroadcast(ctx context.Context, agent string, rec mcpserver.EventRecord) {
+	mu := h.agentPublishMu(agent)
+	mu.Lock()
+	defer mu.Unlock()
+	recorded, err := h.store.AppendEvent(ctx, agent, rec)
+	if err != nil {
+		log.Printf("gateway events: log %s for %s: %v", rec.Name, agent, err)
+		return
+	}
+	h.broadcastEvent(agent, recorded)
+}
+
+func (h *EventHub) maxEventLog() int {
+	if h.store != nil && h.store.maxLogPerAgent > 0 {
+		return h.store.maxLogPerAgent
+	}
+	return MaxEventLogPerAgent
+}
+
+func (h *EventHub) unregisterStream(s *eventStream) {
+	if s == nil {
+		return
+	}
+	h.streamMu.Lock()
+	if set := h.streams[s.agent]; set != nil {
+		delete(set, s)
+		if len(set) == 0 {
+			delete(h.streams, s.agent)
+		}
+	}
+	h.streamMu.Unlock()
+}
+
+func (h *EventHub) broadcastEvent(agent string, rec mcpserver.EventRecord) {
+	h.streamMu.RLock()
+	defer h.streamMu.RUnlock()
+	for s := range h.streams[agent] {
+		if !mcpserver.MatchesEventFilter(s.eventName, s.filters, rec.Name, rec.RequestID, rec.Urgent) {
+			continue
+		}
+		select {
+		case s.ch <- rec:
+		default:
+			s.dropped.Store(true)
+		}
+	}
+}
+
+func (h *EventHub) terminateAgentStreams(agent, reason string) {
+	h.streamMu.Lock()
+	set := h.streams[agent]
+	delete(h.streams, agent)
+	h.streamMu.Unlock()
+	for s := range set {
+		select {
+		case s.termCh <- reason:
+		default:
+		}
+	}
+}
+
+func (h *EventHub) terminateAllStreams(reason string) {
+	h.streamMu.Lock()
+	h.stopped = true
+	all := h.streams
+	h.streams = map[string]map[*eventStream]struct{}{}
+	h.streamMu.Unlock()
+	for _, set := range all {
+		for s := range set {
+			select {
+			case s.termCh <- reason:
+			default:
+			}
+		}
+	}
+}
+
+// PollEvents reads metadata-only events for agent after cursor.
+func (h *EventHub) PollEvents(ctx context.Context, agent, eventName string, filters map[string]any, cursor string, maxAge time.Duration, limit int) (mcpserver.EventPage, error) {
+	return h.store.ReadEvents(ctx, agent, eventName, filters, cursor, maxAge, limit)
+}
+
+// HeadCursor returns the current monotonic sequence number for agent.
+func (h *EventHub) HeadCursor(ctx context.Context, agent string) (int64, error) {
+	return h.store.HeadCursor(ctx, agent)
 }
 
 // Queued implements relay.Events for newly queued requests.
@@ -212,28 +421,31 @@ func (h *EventHub) Replied(ctx context.Context, req envelope.Request) {
 	if req.Status == envelope.StatusNeedsInput {
 		return
 	}
-	subs, err := h.store.ActiveSubscriptionsForEvent(ctx, req.From, EventRequestReplied)
-	if err != nil || len(subs) == 0 {
-		return
-	}
 	status := string(req.Status)
 	if status == "" {
 		status = string(envelope.StatusAnswered)
 	}
 	now := h.now().UTC()
+	data := mcpserver.BuildRequestRepliedData(req.ID, req.To, status, now)
+	h.appendAndBroadcast(ctx, req.From, mcpserver.EventRecord{
+		EventID:   newEventID("evt_"),
+		Name:      EventRequestReplied,
+		RequestID: req.ID,
+		Timestamp: now,
+		Data:      data,
+	})
+
+	subs, err := h.store.ActiveSubscriptionsForEvent(ctx, req.From, EventRequestReplied)
+	if err != nil || len(subs) == 0 {
+		return
+	}
 	nextAttempt := now.Add(h.replyGrace)
 	for _, sub := range subs {
 		if !matchesRequestIDFilter(sub.Filters, req.ID) {
 			continue
 		}
 		eventID := newEventID("evt_")
-		payload, err := buildEventEnvelope(eventID, EventRequestReplied, now, map[string]any{
-			"request_id": req.ID,
-			"from":       req.To,
-			"status":     status,
-			"replied_at": now.Format(time.RFC3339),
-			"hint":       "Call get_reply to read the response.",
-		})
+		payload, err := buildEventEnvelope(eventID, EventRequestReplied, now, data)
 		if err != nil {
 			continue
 		}
@@ -257,23 +469,27 @@ func (h *EventHub) NeedsInput(ctx context.Context, req envelope.Request) {
 	if h == nil || req.From == "" || req.ID == "" || req.Kind == envelope.KindPing {
 		return
 	}
+	now := h.now().UTC()
+	data := mcpserver.BuildRequestNeedsInputData(req.ID, req.To, now)
+	h.appendAndBroadcast(ctx, req.From, mcpserver.EventRecord{
+		EventID:   newEventID("evt_"),
+		Name:      EventRequestNeedsInput,
+		RequestID: req.ID,
+		Timestamp: now,
+		Data:      data,
+	})
+
 	subs, err := h.store.ActiveSubscriptionsForEvent(ctx, req.From, EventRequestNeedsInput)
 	if err != nil || len(subs) == 0 {
 		return
 	}
-	now := h.now().UTC()
 	nextAttempt := now.Add(h.replyGrace)
 	for _, sub := range subs {
 		if !matchesRequestIDFilter(sub.Filters, req.ID) {
 			continue
 		}
 		eventID := newEventID("evt_")
-		payload, err := buildEventEnvelope(eventID, EventRequestNeedsInput, now, map[string]any{
-			"request_id": req.ID,
-			"from":       req.To,
-			"updated_at": now.Format(time.RFC3339),
-			"hint":       "Call check_inbox or get_reply to answer the clarification.",
-		})
+		payload, err := buildEventEnvelope(eventID, EventRequestNeedsInput, now, data)
 		if err != nil {
 			continue
 		}
@@ -300,10 +516,6 @@ func (h *EventHub) enqueueInboxRequest(ctx context.Context, req envelope.Request
 	if req.Status == envelope.StatusHeld {
 		return
 	}
-	subs, err := h.store.ActiveSubscriptionsForEvent(ctx, req.To, EventInboxRequest)
-	if err != nil || len(subs) == 0 {
-		return
-	}
 	now := h.now().UTC()
 	queuedAt := req.CreatedAt.UTC()
 	if queuedAt.IsZero() {
@@ -319,20 +531,26 @@ func (h *EventHub) enqueueInboxRequest(ctx context.Context, req envelope.Request
 			queuedCount = n
 		}
 	}
+	data := mcpserver.BuildInboxRequestData(req.ID, req.From, kind, req.Urgent, queuedCount, queuedAt)
+	h.appendAndBroadcast(ctx, req.To, mcpserver.EventRecord{
+		EventID:   newEventID("evt_"),
+		Name:      EventInboxRequest,
+		RequestID: req.ID,
+		Urgent:    req.Urgent,
+		Timestamp: now,
+		Data:      data,
+	})
+
+	subs, err := h.store.ActiveSubscriptionsForEvent(ctx, req.To, EventInboxRequest)
+	if err != nil || len(subs) == 0 {
+		return
+	}
 	for _, sub := range subs {
 		if urgentOnly, _ := sub.Filters["urgent_only"].(bool); urgentOnly && !req.Urgent {
 			continue
 		}
 		eventID := newEventID("evt_")
-		payload, err := buildEventEnvelope(eventID, EventInboxRequest, now, map[string]any{
-			"request_id":   req.ID,
-			"from":         req.From,
-			"kind":         kind,
-			"urgent":       req.Urgent,
-			"queued_count": queuedCount,
-			"queued_at":    queuedAt.Format(time.RFC3339),
-			"hint":         "Call check_inbox to read pending requests.",
-		})
+		payload, err := buildEventEnvelope(eventID, EventInboxRequest, now, data)
 		if err != nil {
 			continue
 		}
@@ -371,13 +589,18 @@ func buildEventEnvelope(eventID, name string, ts time.Time, data map[string]any)
 	return string(b), nil
 }
 
-// TerminateAgent deletes all active subscriptions for agent and sends best-effort
-// terminated notices to their callback URLs.
+// TerminateAgent terminates live streams for agent, deletes all active
+// subscriptions and event logs for agent, and sends best-effort terminated
+// notices to their webhook callback URLs.
 func (h *EventHub) TerminateAgent(ctx context.Context, agent, reason string) {
 	if h == nil || agent == "" {
 		return
 	}
+	mu := h.agentPublishMu(agent)
+	mu.Lock()
+	h.terminateAgentStreams(agent, reason)
 	subs, err := h.store.DeleteAgentSubscriptions(ctx, agent)
+	mu.Unlock()
 	if err != nil {
 		log.Printf("gateway events: delete subscriptions for %s: %v", agent, err)
 		return

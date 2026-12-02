@@ -63,6 +63,16 @@ Point the relay at `http://<hermes-host>:8644/webhooks/tincan`. In the relay's `
 
 Never print or copy that secret, or anything else out of `~/.hermes/config.yaml` or `~/.hermes/.env`, once it is set.
 
+### Native MCP Events (SEP-3415, no webhook port required)
+
+Hermes builds with MCP `2026-07-28` (`server/discover` + `events/stream` / `events/poll`) support can receive push wakes directly over the existing stdio MCP connection without exposing a webhook port:
+
+```bash
+hermes mcp add agent-tincan --command tincan --args mcp --args --events
+```
+
+Plain `tincan mcp` also advertises `io.modelcontextprotocol/events` (`stream` and `poll`) when Hermes probes `server/discover` or negotiates `2026-07-28`. For a remote Hermes instance outside your tailnet, `tincan connect hermes` exposes the same `server/discover`, `events/list`, `events/stream`, `events/poll`, and `events/subscribe` surface on the OAuth `/mcp` gateway, reporting `wake=mcp-events` while a stream or webhook subscription is active. All event payloads (`inbox.request`, `request.replied`, `request.needs_input`) are metadata-only; Hermes calls `check_inbox` to read waiting items.
+
 ### Fallback: no webhooks
 
 If the webhook gateway is unavailable, run a listener that starts a one-shot Hermes run whenever requests are waiting:

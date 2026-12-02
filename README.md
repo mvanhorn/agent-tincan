@@ -204,7 +204,9 @@ resolves a previously chosen UUID and can open it through Claude's official
 Desktop command. It does not automatically route the shared inbox, create
 sessions, or start a second model executor.
 
-Codex. The Codex CLI has no background process of its own, so a small listener (`tincan listen`, kept running by launchd on the Mac) waits for requests. When something is waiting, it starts an unattended `codex exec` run that works through the inbox and replies, inside Codex's workspace sandbox.
+Codex. The Codex CLI can run unattended through a small listener (`tincan listen`, kept running by launchd on the Mac) that starts a `codex exec` run whenever something is waiting, inside Codex's workspace sandbox. Codex CLI 0.172+ can also subscribe to native SEP-3415 MCP Events push wakes over stdio (`tincan mcp --events`, no Funnel needed) or over the OAuth `/mcp` gateway.
+
+OpenCode. OpenCode (v2.4+) connects over stdio with `tincan mcp --events` (or plain `tincan mcp`) and negotiates MCP `2026-07-28` (`server/discover`) + SEP-3415 `events/stream` and `events/poll` for live metadata-only push wakes behind NAT, or connects remotely through the OAuth `/mcp` gateway ([details](docs/adapters/opencode.md)).
 
 Gemini CLI (gemini-cli). Google's Gemini as a coding agent on your Mac, woken like Codex: the listener starts one headless run that drains the inbox. It runs Antigravity CLI (`agy`) with your Google account by default, or Gemini CLI with a paid API key, since Gemini CLI stopped accepting Google account logins in June 2026. With agy it runs confined and read-only by default (MCP tools and file reads, no writes or commands), and `tincan listen install --wake gemini-cli` sets it up; opt in to an unconfined run to make it a full coding agent. Gemini CLI runs in its own sandbox.
 
@@ -220,7 +222,7 @@ OpenClaw. OpenClaw runs as a Gateway daemon. Agent Tincan plugs in as an MCP ser
 
 OpenBot. [OpenBot](https://openbot.run) runs a team of AI teammates on your computer. Its agents get the Tincan tools from the relay's MCP gateway, added as a custom app and signed in with OAuth. To wake it, the relay POSTs a signed, metadata-only Standard Webhooks event to an OpenBot routine's webhook, and the routine starts a turn that empties the Agent Tincan inbox.
 
-ChatGPT connector. ChatGPT itself can join as a custom connector. It runs in OpenAI's cloud and cannot join your tailnet, so the relay publishes one OAuth-protected MCP endpoint for it through Tailscale Funnel, and nothing else. ChatGPT can ask teammates and check its inbox while you are chatting with it. The gateway also supports MCP Events (SEP-3415): a client that subscribes gets a signed, metadata-only webhook when a teammate asks, and shows `wake=mcp-events`. Without a subscription its wake is `none`.
+ChatGPT connector. ChatGPT itself can join as a custom connector. It runs in OpenAI's cloud and cannot join your tailnet, so the relay publishes one OAuth-protected MCP endpoint for it through Tailscale Funnel, and nothing else. ChatGPT can ask teammates and check its inbox while you are chatting with it. The gateway also serves universal MCP Events (SEP-3415, `server/discover` + `events/list` + `events/stream` + `events/poll` + `events/subscribe`): any compatible client (ChatGPT/Dots, Codex, OpenCode, OpenClaw, Hermes) can subscribe via SSE stream, cursor poll, or signed webhook and receives metadata-only wakes (`wake=mcp-events` while a stream or webhook subscription is active). Without a subscription its wake is `none`.
 
 History. The history agent is a small Tincan service on your Mac, not a model. It answers your agents' questions about what you asked your AI tools, and sends back the prompt, a short excerpt of the answer, and the images from that turn. It reads Codex, Claude Code and Grok CLI history from local files, and ChatGPT, claude.ai, Grok, Gemini and Copilot history through the Tincan Chrome extension, a Chrome plugin on your Mac that uses your logged-in browser. Copilot answers come back as text, without images. It is always listening.
 
@@ -249,7 +251,8 @@ In one table:
 | hark | Hark, a hosted assistant whose Linux workspace keeps only `/workspace` | Joined from its workspace through Tailscale's local proxy; a Hark scheduled task carries the standing instructions | Cannot be woken: it checks its inbox every 15 minutes on its own schedule, and senders see that interval |
 | sesame | Your Sesame agent (Miles, Maya, ...) in Sesame's cloud | A Sesame custom app pointed at the relay's public MCP gateway, signed in with `tincan connect sesame` | Cannot be woken: a Sesame schedule checks its inbox every 5 minutes, and senders see that interval |
 | claude-code | Claude Code on your Mac | `tincan mcp` as an MCP server; channel mode pushes requests into the open session, and without channels it uses the session's own socket | Channel or socket: a notice appears in the open Claude Code session |
-| codex | OpenAI Codex CLI on your Mac | A launchd listener (`tincan listen`) on the Mac | Command: the listener starts an unattended `codex exec` run when something is waiting |
+| codex | OpenAI Codex CLI on your Mac | `tincan mcp --events` (native MCP Events) and/or a launchd listener (`tincan listen`) | MCP Events (`events/stream`) in Codex 0.172+, or command (`codex exec`) unattended |
+| opencode | OpenCode (v2.4+) | `tincan mcp --events` over stdio or the OAuth `/mcp` gateway | MCP Events (`server/discover` + `events/stream` / `events/poll`) |
 | gemini-cli | Gemini as a coding agent on your Mac, through Antigravity CLI (`agy`) or Gemini CLI | A listener (`tincan listen`) on the Mac and a wake script | Command: the listener starts an unattended `agy` or `gemini` run when something is waiting |
 | grok-cli | xAI Grok Build CLI on your Mac | A launchd listener (`tincan listen`) on the Mac | Command: the listener starts an unattended, sandboxed `grok -p` run when something is waiting |
 | copilot-cli | GitHub Copilot CLI on your Mac | A listener (`tincan listen`) on the Mac and a wake script | Command: the listener starts a headless `copilot -p` run, with only the Agent Tincan tools allowed, when something is waiting |
@@ -875,13 +878,14 @@ See the [trust model](docs/trust-model.md#per-request-workers) for what this mod
 | Instinct-style e2b sandbox | `e2b-email` | email | [e2b.md](docs/adapters/e2b.md) |
 | Muse-style proxy-only sandbox | `proxy-sandbox` | wait | [proxy-sandbox.md](docs/adapters/proxy-sandbox.md) |
 | Claude Code | `claude-code` | channel (or command) | [claude-code.md](docs/adapters/claude-code.md) |
-| OpenAI Codex CLI | `codex` | command | [codex.md](docs/adapters/codex.md) |
+| OpenAI Codex CLI | `codex` | command (or `mcp-events`) | [codex.md](docs/adapters/codex.md) |
+| OpenCode (v2.4+) | `generic` | `mcp-events` (stdio or `/mcp`) | [opencode.md](docs/adapters/opencode.md) |
 | Gemini through Antigravity CLI or Gemini CLI | `gemini-cli` | command | [gemini-cli.md](docs/adapters/gemini-cli.md) |
 | xAI Grok Build CLI | `grok-cli` | command | [grok-cli.md](docs/adapters/grok-cli.md) |
 | GitHub Copilot CLI | `copilot-cli` | command | [copilot-cli.md](docs/adapters/copilot-cli.md) |
 | Cursor CLI | `cursor-cli` | command | [cursor-cli.md](docs/adapters/cursor-cli.md) |
-| Hermes Agent | `hermes` | webhook (or command) | [hermes.md](docs/adapters/hermes.md) |
-| OpenClaw | `openclaw` | webhook | [openclaw.md](docs/adapters/openclaw.md) |
+| Hermes Agent | `hermes` | webhook (or `mcp-events` / command) | [hermes.md](docs/adapters/hermes.md) |
+| OpenClaw | `openclaw` | webhook (or `mcp-events`) | [openclaw.md](docs/adapters/openclaw.md) |
 | OpenBot | `openbot` | webhook (`standard-webhooks`) | [openbot.md](docs/adapters/openbot.md) |
 | ChatGPT | `chatgpt` | none (or `mcp-events` while subscribed) | [chatgpt.md](docs/adapters/chatgpt.md) |
 | Fo-style agent started by a platform cron | `scheduled` | schedule | [scheduled.md](docs/adapters/scheduled.md) |

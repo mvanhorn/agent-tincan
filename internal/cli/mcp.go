@@ -23,7 +23,7 @@ import (
 )
 
 func mcpCmd() *cobra.Command {
-	var channel, wakeSocket, shareTitle, noProject bool
+	var channel, events, wakeSocket, shareTitle, noProject bool
 	var project string
 	cmd := &cobra.Command{
 		Use:   "mcp",
@@ -61,7 +61,14 @@ default.
 The session tells the relay which project it works in, so an ask naming that
 project (tincan ask --project) reaches this window before the agent's other
 windows. The label is the git repository's directory name; --project sets it
-and --no-project sends none.`,
+and --no-project sends none.
+
+With --events (or whenever a non-channel MCP client negotiates 2026-07-28 via
+server/discover or initialize), the stdio server also advertises and serves
+SEP-3415 MCP Events (events/list, events/poll, events/stream) backed by the
+relay's non-destructive peek loop, emitting metadata-only notifications so
+clients behind NAT can subscribe over stdio with no public Funnel. Mutually
+exclusive with --channel.`,
 		RunE: func(cmd *cobra.Command, _ []string) (err error) {
 			defer useServiceLog()()
 			// Record the launch before anything can fail, so tincan doctor
@@ -140,7 +147,7 @@ and --no-project sends none.`,
 				opts := append([]mcpserver.Option{files, watch, mcpserver.WorkerRequest(id)}, extraOpts...)
 				return mcpserver.New(r, Version, opts...).Run(ctx, mcpserver.StdioRecorded(rec))
 			}
-			route, p := pickWake(channel, wakeSocket, claudeSocketFromEnv)
+			route, p := pickWake(channel, wakeSocket && !events, claudeSocketFromEnv)
 			if route != wakeByChannel {
 				ctx, cancel := context.WithCancel(runCtx)
 				defer cancel()
@@ -157,7 +164,11 @@ and --no-project sends none.`,
 					go keepSession(ctx, r, sessionKeepalive)
 				}
 				opts := append([]mcpserver.Option{files, watch}, extraOpts...)
-				return mcpserver.New(r, Version, opts...).Run(ctx, mcpserver.StdioRecorded(rec))
+				transport := mcpserver.NewEventsTransport(mcpserver.StdioRecorded(rec), r, mcpserver.EventsTransportOptions{
+					Version:       Version,
+					PingResponder: r,
+				})
+				return mcpserver.New(r, Version, opts...).Run(ctx, transport)
 			}
 			t := mcpserver.NewChannelTransport(mcpserver.StdioRecorded(rec))
 			ctx, cancel := context.WithCancel(runCtx)
@@ -168,11 +179,13 @@ and --no-project sends none.`,
 		},
 	}
 	cmd.Flags().BoolVar(&channel, "channel", false, "announce waiting teammate requests and replies in a running Claude Code session (channels preview)")
+	cmd.Flags().BoolVar(&events, "events", false, "serve SEP-3415 MCP Events (events/list, events/poll, events/stream) over stdio using relay long-polling")
 	cmd.Flags().BoolVar(&shareTitle, "share-title", false, "show this Claude Code session's title as its working_on line on the roster, readable by every joined agent")
 	cmd.Flags().BoolVar(&wakeSocket, "wake-socket", true, "without --channel, wake an idle Claude Code session through its own messaging socket")
 	cmd.Flags().StringVar(&project, "project", "", "the project this session works in, instead of the git repository's directory name")
 	cmd.Flags().BoolVar(&noProject, "no-project", false, "tell the relay no project: this session takes asks naming one only after the fallback")
 	cmd.MarkFlagsMutuallyExclusive("project", "no-project")
+	cmd.MarkFlagsMutuallyExclusive("channel", "events")
 	return cmd
 }
 

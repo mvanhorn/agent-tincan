@@ -121,8 +121,14 @@ func TestInitializeDualCompatCapabilities(t *testing.T) {
 		t.Fatalf("missing capabilities.extensions[io.modelcontextprotocol/events]: %+v", caps)
 	}
 	modes, _ := ext["deliveryModes"].([]any)
-	if len(modes) != 1 || modes[0] != "webhook" {
-		t.Fatalf("deliveryModes = %+v, want [webhook]", modes)
+	wantModes := []string{"webhook", "stream", "poll"}
+	if len(modes) != len(wantModes) {
+		t.Fatalf("deliveryModes = %+v, want %v", modes, wantModes)
+	}
+	for i, w := range wantModes {
+		if modes[i] != w {
+			t.Fatalf("deliveryModes[%d] = %v, want %q (all=%+v)", i, modes[i], w, modes)
+		}
 	}
 
 	// Legacy 2025-06-18 advertises neither.

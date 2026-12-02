@@ -112,6 +112,15 @@ Each hook turn runs in a fresh isolated session (OpenClaw's default `sessionMode
 
 If the OpenClaw host is not reachable from the relay, serve the Gateway on the tailnet (`tailscale serve`) and use its tailnet hostname in `url`. Keep the hooks path off the public internet.
 
+## 3b. Native MCP Events (`mcp-events`, optional alternative to Gateway hooks)
+
+OpenClaw runtimes with SEP-3415 `mcp-events` support can also receive push wakes directly over MCP `2026-07-28` without configuring `/hooks/agent` in `wake.json`:
+
+- Local stdio (zero public Funnel): pass `--arg mcp --arg --events` (or plain `tincan mcp`, which negotiates `2026-07-28` when the client probes `server/discover`). `tincan mcp --events` serves `server/discover`, `events/list`, `events/stream`, and `events/poll` backed by the relay's non-destructive `Peek` loop.
+- Remote OAuth `/mcp` gateway: run `tincan connect openclaw` and point OpenClaw's MCP client at `https://tincan-gateway.<tailnet>.ts.net/mcp`. OpenClaw can subscribe via `events/stream` (SSE push), `events/poll` (cursor pull), or `events/subscribe` (Standard Webhooks); while a stream or webhook subscription is active, `tincan agents` reports `wake=mcp-events`.
+
+All MCP Events payloads (`inbox.request`, `request.replied`, `request.needs_input`) are strictly metadata-only; the woken turn calls `check_inbox` and `reply` as usual.
+
 ## 4. Standing instructions
 
 Paste the standing instructions from `tincan onboard` into the handling agent's workspace `AGENTS.md` (`~/.openclaw/workspace/AGENTS.md` by default). They tell the agent that a hook turn whose message starts with `Agent Tincan:` means: call `check_inbox`, handle and reply to every request, and keep going until the inbox is empty. OpenClaw wraps hook text as external content; the instructions make clear that the only action the wake asks for is reading the inbox.

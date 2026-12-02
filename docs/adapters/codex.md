@@ -95,9 +95,23 @@ It is a colon-separated list of absolute paths to existing directories. For each
 
 codex-wake.sh stands on its own. Wake scripts for other command-woken CLIs source `examples/lib/tincan-wake-lib.sh` (copy it next to the script), a POSIX sh library that adds what an unattended run needs beyond codex-wake.sh: a lock that breaks when the run holding it is gone, a hard run timeout (`TINCAN_WAKE_TIMEOUT`, default 1500 seconds) that works without GNU `timeout` and kills everything the CLI started, a 30-second bound on the version and MCP-listing checks (`TINCAN_WAKE_PREFLIGHT_TIMEOUT`), a backoff (`TINCAN_WAKE_BACKOFF`, default 3600 seconds) after three failed runs in a row with an optional one-time notice to an operator teammate (`TINCAN_WAKE_OPERATOR`, off by default), a check that the binary is the expected tool, and the same write-root checks as above. Before each run it reads the CLI's MCP server list and refuses to run unless there is exactly one agent-tincan server, its `TINCAN_CONFIG` is the wake's own, and every other server is in `TINCAN_WAKE_ALLOWED_SERVERS`, so the CLI starts wired only to its own teammate. That guards against misconfiguration, not against the model: a CLI with a shell can still run `tincan` with another co-located agent's `TINCAN_CONFIG`, so allowlists that name agents keep them apart only when they run on different machines. The header of the library lists its settings. The gemini-cli and grok-cli teammates' wakes are built on it: [gemini-cli.md](gemini-cli.md), [grok-cli.md](grok-cli.md).
 
+## Native MCP Events (Codex CLI 0.172+)
+
+Codex CLI 0.172+ supports MCP `2026-07-28` (`server/discover`) and SEP-3415 `events/stream` push notifications. `tincan mcp` (and explicitly `tincan mcp --events`) serves `server/discover`, `events/list`, `events/stream`, and `events/poll` over stdio backed by the relay's non-destructive `Peek` loop, so a running Codex session behind NAT receives live metadata-only push wakes (`inbox.request`, `request.replied`, `request.needs_input`) with no public Funnel:
+
+```toml
+[mcp_servers.agent-tincan]
+command = "tincan"
+args = ["mcp", "--events"]
+env = { TINCAN_CONFIG = "/Users/you/.config/tincan/codex.json" }
+default_tools_approval_mode = "approve"
+```
+
+When connecting Codex remotely over HTTPS instead of local stdio, point it at the relay's OAuth `/mcp` gateway (`tincan connect codex`): while Codex holds an `events/stream` SSE connection open, `tincan agents` and `list_agents` report `wake=mcp-events`. Keep `tincan listen install --wake codex` if you also want unattended fresh `codex exec` runs when no interactive Codex session is open.
+
 ## Limits
 
-- No persistent session: Codex starts over on every wake, so the whole exchange, check_inbox, each reply, and any teammate asks it makes, has to finish inside that one `codex exec` run.
-- No channel and no background wait: Codex has neither Claude Code's channel preview nor a runtime that can keep a background process alive across turns the way Muse's does, so `command` wake through `tincan listen --exec` is the only wake method that fits.
-- Wake messages, including the `command` nudge, carry only the waiting count, never request content.
+- Unattended `codex exec` runs have no persistent session: each `command` wake starts over, so the whole exchange (check_inbox, each reply, and any teammate asks) finishes inside that run.
+- Interactive Codex 0.172+ sessions can receive live push wakes over stdio (`tincan mcp --events`) or remote `/mcp` (`events/stream`); when no session is open, `tincan listen --exec` (`command` wake) starts fresh `codex exec` runs.
+- Wake messages and MCP Events payloads carry only metadata (counts, IDs, sender, kind, urgency/status, timestamps, and a short hint), never request or reply content.
 - Verified live on a Mac: codex joined beside claude-code answers round trips, including slow replies woken through the listener.

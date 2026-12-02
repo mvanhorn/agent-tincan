@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	"github.com/mvanhorn/agent-tincan/internal/mcpserver"
 )
 
 const eventsSchema = `
@@ -39,6 +41,26 @@ CREATE TABLE IF NOT EXISTS gw_event_deliveries (
 );
 CREATE INDEX IF NOT EXISTS gw_event_deliveries_due ON gw_event_deliveries(next_attempt_at, created_at);
 CREATE INDEX IF NOT EXISTS gw_event_deliveries_sub ON gw_event_deliveries(subscription_id);
+
+CREATE TABLE IF NOT EXISTS gw_event_cursors (
+  agent       TEXT PRIMARY KEY,
+  evicted_seq INTEGER NOT NULL DEFAULT 0,
+  max_seq     INTEGER NOT NULL DEFAULT 0,
+  updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gw_event_log (
+  agent      TEXT NOT NULL,
+  seq        INTEGER NOT NULL,
+  event_id   TEXT NOT NULL,
+  event_name TEXT NOT NULL,
+  request_id TEXT NOT NULL DEFAULT '',
+  urgent     INTEGER NOT NULL DEFAULT 0,
+  data_json  TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (agent, seq)
+);
+CREATE INDEX IF NOT EXISTS gw_event_log_created ON gw_event_log(created_at);
 `
 
 // Subscription and delivery limits.
@@ -49,6 +71,8 @@ const (
 	MaxSubsPerAgent            = 16
 	MaxPendingDeliveriesPerSub = 100
 	DeliveryRetention          = 24 * time.Hour
+	MaxEventLogPerAgent        = 256
+	EventLogRetention          = 24 * time.Hour
 )
 
 var (
@@ -105,6 +129,7 @@ type EventStore struct {
 	db              *sql.DB
 	now             func() time.Time
 	maxSubsPerAgent int
+	maxLogPerAgent  int
 }
 
 // NewEventStore initializes the gw_event_* tables in db.
@@ -119,6 +144,7 @@ func NewEventStore(db *sql.DB, now func() time.Time) (*EventStore, error) {
 		db:              db,
 		now:             now,
 		maxSubsPerAgent: MaxSubsPerAgent,
+		maxLogPerAgent:  MaxEventLogPerAgent,
 	}, nil
 }
 
@@ -397,6 +423,12 @@ func (s *EventStore) DeleteAgentSubscriptions(ctx context.Context, agent string)
 	if _, err := tx.ExecContext(ctx, `DELETE FROM gw_event_subscriptions WHERE agent = ?`, agent); err != nil {
 		return nil, err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM gw_event_log WHERE agent = ?`, agent); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM gw_event_cursors WHERE agent = ?`, agent); err != nil {
+		return nil, err
+	}
 	return subs, tx.Commit()
 }
 
@@ -486,6 +518,22 @@ func (s *EventStore) SweepExpired(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM gw_event_deliveries WHERE subscription_id NOT IN (SELECT id FROM gw_event_subscriptions)`); err != nil {
+		return 0, err
+	}
+	logCutoffMs := s.now().UTC().Add(-EventLogRetention).UnixMilli()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE gw_event_cursors
+		SET evicted_seq = MAX(
+			evicted_seq,
+			COALESCE((SELECT MAX(seq) FROM gw_event_log WHERE gw_event_log.agent = gw_event_cursors.agent AND gw_event_log.created_at <= ?), evicted_seq)
+		),
+		updated_at = ?
+		WHERE EXISTS (SELECT 1 FROM gw_event_log WHERE gw_event_log.agent = gw_event_cursors.agent AND gw_event_log.created_at <= ?)`,
+		logCutoffMs, nowMs, logCutoffMs,
+	); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM gw_event_log WHERE created_at <= ?`, logCutoffMs); err != nil {
 		return 0, err
 	}
 	return n, tx.Commit()
@@ -844,4 +892,233 @@ func scanSubscriptions(rows *sql.Rows) ([]EventSubscription, error) {
 		out = append(out, sub)
 	}
 	return out, rows.Err()
+}
+
+// AppendEvent appends a metadata-only event to agent's bounded monotonic event
+// log, evicting rows past maxLogPerAgent and updating evicted_seq so clients
+// polling with aged-out cursors observe truncated=true.
+func (s *EventStore) AppendEvent(ctx context.Context, agent string, rec mcpserver.EventRecord) (mcpserver.EventRecord, error) {
+	if rec.Timestamp.IsZero() {
+		rec.Timestamp = s.now().UTC()
+	} else {
+		rec.Timestamp = rec.Timestamp.UTC()
+	}
+	if rec.EventID == "" {
+		rec.EventID = mcpserver.NewEventID("evt_")
+	}
+	dataBytes, err := json.Marshal(rec.Data)
+	if err != nil {
+		return mcpserver.EventRecord{}, err
+	}
+	urgentInt := 0
+	if rec.Urgent {
+		urgentInt = 1
+	}
+	nowMs := s.now().UTC().UnixMilli()
+	createdMs := rec.Timestamp.UnixMilli()
+	maxLog := s.maxLogPerAgent
+	if maxLog <= 0 {
+		maxLog = MaxEventLogPerAgent
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return mcpserver.EventRecord{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var evictedSeq, maxSeq int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT evicted_seq, max_seq FROM gw_event_cursors WHERE agent = ?`,
+		agent,
+	).Scan(&evictedSeq, &maxSeq)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return mcpserver.EventRecord{}, err
+	}
+
+	seq := maxSeq + 1
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO gw_event_log(agent, seq, event_id, event_name, request_id, urgent, data_json, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		agent, seq, rec.EventID, rec.Name, rec.RequestID, urgentInt, string(dataBytes), createdMs,
+	); err != nil {
+		return mcpserver.EventRecord{}, err
+	}
+
+	if cutoff := seq - int64(maxLog); cutoff > evictedSeq {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM gw_event_log WHERE agent = ? AND seq <= ?`,
+			agent, cutoff,
+		); err != nil {
+			return mcpserver.EventRecord{}, err
+		}
+		evictedSeq = cutoff
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO gw_event_cursors(agent, evicted_seq, max_seq, updated_at)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(agent) DO UPDATE SET
+		   evicted_seq = excluded.evicted_seq,
+		   max_seq = excluded.max_seq,
+		   updated_at = excluded.updated_at`,
+		agent, evictedSeq, seq, nowMs,
+	); err != nil {
+		return mcpserver.EventRecord{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return mcpserver.EventRecord{}, err
+	}
+	rec.Seq = seq
+	rec.Cursor = mcpserver.FormatEventCursor(seq)
+	return rec, nil
+}
+
+// HeadCursor returns the latest monotonic sequence number recorded for agent (0 if none).
+func (s *EventStore) HeadCursor(ctx context.Context, agent string) (int64, error) {
+	var maxSeq int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT max_seq FROM gw_event_cursors WHERE agent = ?`,
+		agent,
+	).Scan(&maxSeq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return maxSeq, err
+}
+
+// IsTokenActive reports whether tokenHash is still a live access token for (agent, clientID).
+func (s *EventStore) IsTokenActive(ctx context.Context, tokenHash, agent, clientID string) (bool, error) {
+	if tokenHash == "" || agent == "" || clientID == "" {
+		return false, nil
+	}
+	var exp int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT expires_at FROM gw_tokens WHERE hash = ? AND kind = ? AND agent = ? AND client_id = ?`,
+		tokenHash, kindAccess, agent, clientID,
+	).Scan(&exp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return s.now().UnixMilli() <= exp, nil
+}
+
+// ReadEvents reads up to limit matching events for agent strictly after
+// afterCursor. It enforces strict per-agent isolation and reports Truncated
+// whenever events after afterCursor were evicted or skipped due to maxAge.
+func (s *EventStore) ReadEvents(ctx context.Context, agent, eventName string, filters map[string]any, afterCursor string, maxAge time.Duration, limit int) (mcpserver.EventPage, error) {
+	if limit <= 0 {
+		limit = mcpserver.DefaultPollMaxEvents
+	}
+	maxCap := max(s.maxLogPerAgent, mcpserver.MaxPollEvents)
+	if limit > maxCap {
+		limit = maxCap
+	}
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return mcpserver.EventPage{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var evictedSeq, maxSeq int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT evicted_seq, max_seq FROM gw_event_cursors WHERE agent = ?`,
+		agent,
+	).Scan(&evictedSeq, &maxSeq)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return mcpserver.EventPage{}, err
+	}
+
+	var afterSeq int64
+	truncated := false
+	if afterCursor != "" {
+		reqSeq, err := mcpserver.ParseEventCursor(afterCursor)
+		if err != nil {
+			return mcpserver.EventPage{}, err
+		}
+		switch {
+		case reqSeq > maxSeq:
+			// Cursor ahead of current log (e.g. fresh DB): mark truncated and
+			// replay retained events so the caller reconciles.
+			truncated = true
+			afterSeq = evictedSeq
+		case reqSeq < evictedSeq:
+			truncated = true
+			afterSeq = evictedSeq
+		default:
+			afterSeq = reqSeq
+		}
+	} else {
+		truncated = evictedSeq > 0
+		afterSeq = evictedSeq
+	}
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT seq, event_id, event_name, request_id, urgent, data_json, created_at
+		 FROM gw_event_log
+		 WHERE agent = ? AND seq > ? AND seq <= ?
+		 ORDER BY seq ASC`,
+		agent, afterSeq, maxSeq,
+	)
+	if err != nil {
+		return mcpserver.EventPage{}, err
+	}
+	defer rows.Close()
+
+	var cutoffMs int64
+	if maxAge > 0 {
+		cutoffMs = s.now().UTC().Add(-maxAge).UnixMilli()
+	}
+
+	events := make([]mcpserver.EventRecord, 0, min(limit, 16))
+	hasMore := false
+	for rows.Next() {
+		var rec mcpserver.EventRecord
+		var urgentInt int
+		var dataJSON string
+		var createdMs int64
+		if err := rows.Scan(&rec.Seq, &rec.EventID, &rec.Name, &rec.RequestID, &urgentInt, &dataJSON, &createdMs); err != nil {
+			return mcpserver.EventPage{}, err
+		}
+		if cutoffMs > 0 && createdMs < cutoffMs {
+			truncated = true
+			continue
+		}
+		rec.Urgent = urgentInt != 0
+		if !mcpserver.MatchesEventFilter(eventName, filters, rec.Name, rec.RequestID, rec.Urgent) {
+			continue
+		}
+		if len(events) >= limit {
+			hasMore = true
+			break
+		}
+		var data map[string]any
+		if err := json.Unmarshal([]byte(dataJSON), &data); err != nil || data == nil {
+			data = map[string]any{}
+		}
+		rec.Timestamp = time.UnixMilli(createdMs).UTC()
+		rec.Cursor = mcpserver.FormatEventCursor(rec.Seq)
+		rec.Data = data
+		events = append(events, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return mcpserver.EventPage{}, err
+	}
+
+	nextCursor := mcpserver.FormatEventCursor(maxSeq)
+	if hasMore && len(events) > 0 {
+		nextCursor = events[len(events)-1].Cursor
+	}
+	return mcpserver.EventPage{
+		Events:     events,
+		NextCursor: nextCursor,
+		MaxSeq:     maxSeq,
+		Truncated:  truncated,
+		HasMore:    hasMore,
+	}, nil
 }
