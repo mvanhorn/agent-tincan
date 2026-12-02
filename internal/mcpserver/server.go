@@ -69,6 +69,12 @@ const (
 	attachRemoteFiles = `- Small supported images you receive can show inline. Use get_attachment with an attachment id to fetch a file: text comes back directly and binary files come back as embedded MCP resources. To send a file, call upload_attachment with its name, optional MIME type and base64 content, then pass the returned id in attach on ask or reply. Local paths are unavailable on this connection.`
 )
 
+// RemoteFilesInstructions returns Instructions formatted for remote OAuth
+// gateway connections where files transfer via upload_attachment / get_attachment.
+func RemoteFilesInstructions() string {
+	return strings.Replace(Instructions, attachLocal, attachRemoteFiles, 1)
+}
+
 // attachmentID is the rule an attachment id must match, the same rule the
 // client applies before an id names a saved file (client.SaveAttachmentFile).
 var attachmentID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)

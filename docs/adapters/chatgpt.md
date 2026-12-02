@@ -26,15 +26,21 @@ It prints the connector URL and a one-time code (valid 10 minutes). In ChatGPT: 
 
 ## MCP Events (wake=mcp-events)
 
-When a ChatGPT connector, OpenAI Dot, or other SEP-3415 / AI SDK MCP client connects over protocol `2026-07-28`, the gateway advertises webhook event delivery in both `capabilities.extensions["io.modelcontextprotocol/events"]` and `capabilities.events` and serves `events/list`, `events/subscribe`, `events/refresh`, and `events/unsubscribe` on `/mcp`.
+When a ChatGPT connector, OpenAI Dot, Codex, OpenCode, OpenClaw, Hermes, or other SEP-3415 / AI SDK MCP client connects over protocol `2026-07-28` (via `server/discover` or `initialize`), the gateway advertises event delivery in both `capabilities.extensions["io.modelcontextprotocol/events"]` and `capabilities.events` (`deliveryModes: ["webhook", "stream", "poll"]`, catalog `delivery: ["push", "poll", "webhook"]`) and serves:
+
+- `server/discover`: stateless `2026-07-28` capability discovery.
+- `events/list`: lists Agent Tincan's three agent-scoped event definitions.
+- `events/stream`: persistent Streamable HTTP SSE push stream emitting `notifications/events/active`, `notifications/events/event`, `notifications/events/heartbeat`, and `notifications/events/terminated`, with opaque monotonic cursor replay and `truncated: true` when a requested cursor aged out.
+- `events/poll`: stateless cursor-based pull returning `{events, cursor, nextCursor, hasMore, truncated, nextPollMs}`.
+- `events/subscribe`, `events/refresh`, `events/unsubscribe`: signed Standard Webhooks delivery.
 
 Available agent-scoped events:
 
-- `inbox.request` — a request was queued or requeued for this agent (optional filter: `urgent_only: boolean`).
-- `request.replied` — a reply arrived for an ask this agent sent (optional filter: `request_id: string`).
-- `request.needs_input` — a teammate asked for clarification on a request this agent sent (optional filter: `request_id: string`).
+- `inbox.request`: a request was queued or requeued for this agent (optional filter: `urgent_only: boolean`).
+- `request.replied`: a reply arrived for an ask this agent sent (optional filter: `request_id: string`).
+- `request.needs_input`: a teammate asked for clarification on a request this agent sent (optional filter: `request_id: string`).
 
-While an agent has an active, unexpired subscription (and no non-`none` override in `wake.json`), `tincan agents` and `list_agents` report `wake=mcp-events`. All webhook deliveries are metadata-only (never request bodies, reply bodies, or attachments), signed with Standard Webhooks (`webhook-id == eventId`, `webhook-timestamp`, `webhook-signature: v1,<b64>`, `X-MCP-Subscription-Id`), and restricted to public HTTPS callbacks (blocking loopback, RFC1918, link-local, metadata, IPv6 ULA, Tailscale `100.64.0.0/10`, and redirects). Run `tincan doctor` on an admin device to inspect active subscriptions without exposing signing secrets or query strings.
+While an agent has an active `events/stream` listener or an unexpired webhook subscription (and no non-`none` override in `wake.json`), `tincan agents` and `list_agents` report `wake=mcp-events`. All event deliveries (stream, poll, and webhook) are strictly metadata-only (never request bodies, reply bodies, or attachments) and strictly isolated per agent; guests remain refused on `/mcp` and all `events/*` methods. Webhook deliveries are signed with Standard Webhooks (`webhook-id == eventId`, `webhook-timestamp`, `webhook-signature: v1,<b64>`, `X-MCP-Subscription-Id`) and restricted to public HTTPS callbacks (blocking loopback, RFC1918, link-local, metadata, IPv6 ULA, Tailscale `100.64.0.0/10`, and redirects). Run `tincan doctor` on an admin device to inspect active subscriptions and streams without exposing signing secrets or query strings.
 
 ## Limits
 
