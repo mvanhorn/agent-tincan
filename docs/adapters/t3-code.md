@@ -31,10 +31,10 @@ TINCAN_CONFIG=~/.config/tincan/t3.json tincan join <code> --relay http://tincan-
 3. Authorize Agent Tincan against T3 Code's `/mcp` server:
 
 ```bash
-tincan t3 auth --config ~/.config/tincan/t3.json
+tincan t3 auth --full-access --config ~/.config/tincan/t3.json
 ```
 
-This runs OAuth 2.1 PKCE (with a 15-minute approval window) against T3 Code's local origin (discovered from `~/.t3/userdata/server-runtime.json`, or pass `--t3-url https://<host>` for a remote T3 host), opens T3 Code's approval page so you can choose `Full access`, verifies `events/list` and `orchestrator_capabilities`, and saves the bearer token (plus detected `runtime_mode_ceiling`) at mode `0600` in `~/.config/tincan/t3-auth.json`.
+This runs OAuth 2.1 PKCE (with a 15-minute approval window) against T3 Code's local origin (discovered from `~/.t3/userdata/server-runtime.json`, or pass `--t3-url https://<host>` for a remote T3 host), opens T3 Code's approval page so you can choose `Full access`, verifies `events/list` and `orchestrator_capabilities`, and saves the bearer token (plus detected `runtime_mode_ceiling`) at mode `0600` in `~/.config/tincan/t3-auth.json`. Passing `--full-access` (or `--yolo`, or `--require-mode <mode>`) fails non-zero without overwriting credentials if T3 Code clamped the token below the requested level. After saving, `tincan t3 auth` automatically restarts a running local `com.agenttincan.t3` / `tincan-t3.service` daemon (pass `--no-restart` to skip), and `tincan t3 serve` also hot-reloads `t3-auth.json` if updated on disk.
 
 When T3 Code is installed locally, `tincan t3 auth` also runs T3's local `auth pairing create` command and prints a fresh sign-in code right below the approval URL in case your browser asks to pair first.
 
@@ -52,7 +52,7 @@ On macOS this writes `~/Library/LaunchAgents/com.agenttincan.t3.plist` (logging 
 
 Runtime mode, expiry alerts, and model selection flags on `tincan t3 install` and `tincan t3 serve`:
 
-- `--runtime-mode <mode>`: default T3 `runtimeMode` for launched threads (`full-access`, `auto`, `auto-accept-edits`, `approval-required`, or `inherit`; defaults to `full-access`).
+- `--runtime-mode <mode>`: default T3 `runtimeMode` for launched threads (`full-access`/`yolo`, `auto`, `auto-accept-edits`, `approval-required`/`supervised`, or `inherit`; defaults to `full-access`). Pass `--yolo` as shorthand for `--runtime-mode full-access`. Guest asks are always hard-clamped to Scratch + `approval-required` regardless of the bridge's token ceiling or `--runtime-mode`.
 - `--notify-expiry <agent>`: Agent Tincan teammate notified once per day when `t3-auth.json` is within 5 days of expiry. If T3 Code ever issues an OAuth `refresh_token`, the bridge rotates credentials automatically within 24 hours of expiry before alerting.
 - `--default-project <name>`: default T3 project title or folder basename for asks without a project header or `--project`.
 - `--default-provider <id-or-driver>`: default T3 provider instance ID (such as `claude-gmail` or `claudeAgent`, matched first) or driver kind (`claudeAgent`, `codex`, `antigravity`, `opencode`).
@@ -71,7 +71,7 @@ tincan t3 doctor --config ~/.config/tincan/t3.json
 
 `tincan t3 doctor` checks the relay, `t3-auth.json` validity and expiry, the token's `t3 mode ceiling`, SEP-3415 `events/list` + `events/stream`, service status, saved bridge state, and every discovered T3 provider.
 
-The mode ceiling check reads the live ceiling from `orchestrator_capabilities`, says whether `t3-auth.json` records it, and compares it with the mode the bridge's threads run in (the LaunchAgent's `--runtime-mode`, else `full-access`). When the ceiling is lower, T3 Code refuses every send into those threads with `runtime_mode_escalation_denied`, and doctor warns with the fix: run `tincan t3 auth --config <t3.json>` again and choose Full access on T3 Code's approval page. Tokens issued before v0.35 never saved `runtime_mode_ceiling`; `tincan t3 serve` now records it on start and logs a warning when it is too low.
+The mode ceiling check reads the live ceiling from `orchestrator_capabilities`, says whether `t3-auth.json` records it, and compares it with the mode the bridge's threads run in (the LaunchAgent's `--runtime-mode`, else `full-access`). When the ceiling is lower, T3 Code refuses every send into those threads with `runtime_mode_escalation_denied`, and doctor warns with the fix: run `tincan t3 auth --full-access --config <t3.json>` and choose Full access on T3 Code's approval page. Tokens issued before v0.35 never saved `runtime_mode_ceiling`; `tincan t3 serve` now records it on start and logs a warning when it is too low.
 
 ### Late-reply delivery failures
 
@@ -96,7 +96,7 @@ Put one or more header lines at the top of a launch prompt (in any order, separa
 - `provider: <instance-or-driver>`: pick an exact T3 provider instance ID (`claude-gmail`, `claudeAgent`) or driver (`codex`, `antigravity`, `opencode`).
 - `model: <id-or-alias>`: pick a model ID or friendly alias (`opus`, `sonnet`, `haiku`, `codex`, `astra`, `sol`, `gemini`, `neon`, `flash`, `deepseek`) or substring across enabled providers.
 - `effort: <low|medium|high|max>`: auto-mapped to each provider's native option (`effort` for Claude, `reasoningEffort` for Codex, `thought_level` for Antigravity, `variant` for OpenCode).
-- `mode: <plan|full-access|auto|auto-accept-edits|approval-required>`: sets T3 `interactionMode` (`plan`) or per-thread `runtimeMode` (`full-access`/`normal`, `auto`, `auto-accept-edits`, `approval-required`/`supervised`).
+- `mode: <plan|full-access|yolo|auto|auto-accept-edits|approval-required>`: sets T3 `interactionMode` (`plan`) or per-thread `runtimeMode` (`full-access`/`normal`/`yolo`, `auto`, `auto-accept-edits`, `approval-required`/`supervised`).
 
 Example:
 
@@ -131,9 +131,9 @@ Every directive below accepts raw thread IDs, `https://app.t3.codes/threads/<env
 
 ## Shell commands
 
-- `tincan t3 auth [--config <path>] [--t3-url <url>] [--listen-host <ip>] [--remote-approve] [--no-browser] [--token-file <path>]`
-- `tincan t3 serve [--config <path>] [--t3-url <url>] [--default-project <name>] [--default-provider <id>] [--default-model <id>] [--runtime-mode <mode>] [--notify-expiry <agent>]`
-- `tincan t3 install [--config <path>] [--runtime-mode <mode>] [--notify-expiry <agent>] [--default-project <name>] [--default-provider <id>] [--default-model <id>] [--wire-providers=true] [--override-shared] [--start]`
+- `tincan t3 auth [--config <path>] [--t3-url <url>] [--listen-host <ip>] [--remote-approve] [--no-browser] [--token-file <path>] [--full-access|--yolo|--require-mode <mode>] [--no-restart]`
+- `tincan t3 serve [--config <path>] [--t3-url <url>] [--default-project <name>] [--default-provider <id>] [--default-model <id>] [--runtime-mode <mode>|--yolo] [--notify-expiry <agent>]`
+- `tincan t3 install [--config <path>] [--runtime-mode <mode>|--yolo] [--notify-expiry <agent>] [--default-project <name>] [--default-provider <id>] [--default-model <id>] [--wire-providers=true] [--override-shared] [--start]`
 - `tincan t3 threads [--project <name>] [--running] [--limit <n>] [--json]`
 - `tincan t3 models [--json]`
 - `tincan t3 switch <thread-id-or-url> [--provider <p>] [--model <m>] [--effort <e>]`

@@ -180,7 +180,7 @@ func deliveryBackoffDelay(failures int) time.Duration {
 // permanentDeliveryHint explains a permanent failure code in one clause.
 func permanentDeliveryHint(code string) string {
 	if code == "runtime_mode_escalation_denied" {
-		return "the bridge token's runtime-mode ceiling is below the thread's mode; run `tincan t3 auth` and choose Full access on T3 Code's approval page (check with `tincan t3 doctor`)"
+		return "the bridge token's runtime-mode ceiling is below the thread's mode; run `tincan t3 auth --full-access` and choose Full access on T3 Code's approval page (check with `tincan t3 doctor`)"
 	}
 	return "T3 Code refused the call and a retry will not change that"
 }
@@ -199,27 +199,10 @@ func (b *Bridge) forwardUndeliverableReply(ctx context.Context, to string, res c
 	return nil
 }
 
-// runtimeModeRank orders T3 runtime modes from most to least supervised.
-// Unknown modes (and "inherit") return -1.
-func runtimeModeRank(mode string) int {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "approval-required":
-		return 0
-	case "auto-accept-edits":
-		return 1
-	case "auto":
-		return 2
-	case "full-access":
-		return 3
-	default:
-		return -1
-	}
-}
-
 // RuntimeModeBelow reports whether a token clamped to ceiling cannot act on a
 // thread running in mode. It is false when either mode is unknown.
 func RuntimeModeBelow(ceiling, mode string) bool {
-	c, m := runtimeModeRank(ceiling), runtimeModeRank(mode)
+	c, m := RuntimeModeRank(ceiling), RuntimeModeRank(mode)
 	return c >= 0 && m >= 0 && c < m
 }
 

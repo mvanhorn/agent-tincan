@@ -64,13 +64,43 @@ See docs/adapters/t3-code.md.`,
 }
 
 func resolveT3ConfigPath(flagVal string) string {
+	p, _ := resolveT3ConfigPathWithNote(flagVal)
+	return p
+}
+
+// resolveT3ConfigPathWithNote chooses the t3 teammate config path. When
+// --config is omitted and TINCAN_CONFIG points to a different standalone
+// teammate (such as claude-code or codex), it falls back to the default
+// ~/.config/tincan/t3.json when that file exists so `tincan t3 auth` updates
+// the bridge's credentials instead of writing a stray t3-auth.json beside an
+// unrelated teammate config.
+func resolveT3ConfigPathWithNote(flagVal string) (string, string) {
 	if strings.TrimSpace(flagVal) != "" {
-		return expandHome(flagVal)
+		return expandHome(flagVal), ""
 	}
+	defaultCfg := filepath.Join(defaultT3ConfigDirFunc(), "t3.json")
 	if env := strings.TrimSpace(os.Getenv("TINCAN_CONFIG")); env != "" {
-		return expandHome(env)
+		envPath := expandHome(env)
+		if cfg, err := client.LoadConfigFrom(envPath); err == nil && cfg.Agent != "" && !isT3TeammateConfig(envPath, cfg) {
+			if _, statErr := os.Stat(defaultCfg); statErr == nil {
+				note := fmt.Sprintf("Note: TINCAN_CONFIG points to non-t3 teammate %q (%s); using %s instead (pass --config to override).", cfg.Agent, envPath, defaultCfg)
+				return defaultCfg, note
+			}
+		}
+		return envPath, ""
 	}
-	return expandHome(defaultT3ConfigPath)
+	return defaultCfg, ""
+}
+
+func isT3TeammateConfig(cfgPath string, cfg client.Config) bool {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.Agent)), "t3") {
+		return true
+	}
+	base := strings.ToLower(filepath.Base(cfgPath))
+	if base == "t3.json" || strings.HasPrefix(base, "t3-") {
+		return true
+	}
+	return t3LateReplyRoutingActive(cfgPath, cfg)
 }
 
 func resolveT3Home(flagVal string) (string, error) {
@@ -100,14 +130,17 @@ func resolveT3Origin(urlFlag, t3Home string, auth t3bridge.AuthConfig) (string, 
 }
 
 func t3AuthCmd() *cobra.Command {
-	var configPath, t3URL, t3HomeFlag, tokenFile, listenHost string
-	var noBrowser, remoteApprove bool
+	var configPath, t3URL, t3HomeFlag, tokenFile, listenHost, requireMode string
+	var noBrowser, remoteApprove, fullAccess, yolo, noRestart bool
 	cmd := &cobra.Command{
 		Use:   "auth",
 		Short: "Authorize Agent Tincan with T3 Code's /mcp server",
 		Long: `Run T3 Code's OAuth 2.1 PKCE login so you can choose the access level
 (recommended: Full access) in T3 Code's approval screen, then save the bearer
 token privately (mode 0600) beside the t3 teammate's TINCAN_CONFIG.
+
+Pass --full-access (or --yolo) to verify T3 Code granted a full-access ceiling
+and fail non-zero instead of saving a Supervised-clamped token.
 
 When T3 Code is installed locally, tincan also mints a fresh one-time sign-in
 code beside the approval URL in case your browser asks to pair first. Pass
@@ -119,7 +152,14 @@ pass --token-file <path>. Note that T3 CLI-issued mcp-client tokens are clamped
 to approval-required (Supervised); use browser OAuth for Full access.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfgPath := resolveT3ConfigPath(configPath)
+			reqMode, err := resolveT3RequiredModeFlags(requireMode, fullAccess || yolo)
+			if err != nil {
+				return err
+			}
+			cfgPath, cfgNote := resolveT3ConfigPathWithNote(configPath)
+			if cfgNote != "" {
+				cmd.Println(cfgNote)
+			}
 			t3Home, err := resolveT3Home(t3HomeFlag)
 			if err != nil {
 				return err
@@ -129,6 +169,7 @@ to approval-required (Supervised); use browser OAuth for Full access.`,
 				return err
 			}
 			authPath := t3bridge.AuthPathForConfig(cfgPath)
+			cmd.Printf("Authorizing %s -> %s\n", origin, authPath)
 
 			var auth t3bridge.AuthConfig
 			if tokenFile != "" {
@@ -191,6 +232,15 @@ to approval-required (Supervised); use browser OAuth for Full access.`,
 			case caps.RuntimeMode != "":
 				auth.RuntimeModeCeiling = caps.RuntimeMode
 			}
+			if reqMode != "" && reqMode != "inherit" {
+				if capErr != nil {
+					return fmt.Errorf("could not verify T3 runtime-mode ceiling for required mode %q (orchestrator_capabilities failed: %w); credentials were not saved", reqMode, capErr)
+				}
+				if !t3bridge.RuntimeModeMeets(auth.RuntimeModeCeiling, reqMode) {
+					return fmt.Errorf("T3 Code granted mode ceiling %q, narrower than required %q; credentials were not saved. Re-run `tincan t3 auth --full-access --config %s` in a browser and choose Full access on T3 Code's approval page (CLI --token-file tokens are always clamped to approval-required)",
+						nonEmptyStr(auth.RuntimeModeCeiling, "unknown"), reqMode, cfgPath)
+				}
+			}
 			auth.ConfigPath = cleanAbsPath(cfgPath)
 			if cfg, err := client.LoadConfigFrom(cfgPath); err == nil && cfg.Agent != "" {
 				auth.Agent = cfg.Agent
@@ -204,7 +254,16 @@ to approval-required (Supervised); use browser OAuth for Full access.`,
 				cmd.Printf("Mode ceiling: %s.\n", auth.RuntimeModeCeiling)
 			}
 			if t3bridge.RuntimeModeBelow(auth.RuntimeModeCeiling, "full-access") {
-				cmd.Printf("Warning: T3 Code clamped this token to %s. The bridge cannot send into full-access threads (runtime_mode_escalation_denied), so late replies to them fall back to the asker's Tincan inbox.\nRun `tincan t3 auth --config %s` again and choose Full access on T3 Code's approval page.\n", auth.RuntimeModeCeiling, cfgPath)
+				cmd.Printf("Warning: T3 Code clamped this token to %s. The bridge cannot send into full-access threads (runtime_mode_escalation_denied), so late replies to them fall back to the asker's Tincan inbox.\nRun `tincan t3 auth --full-access --config %s` in a browser and choose Full access on T3 Code's approval page.\n", auth.RuntimeModeCeiling, cfgPath)
+			}
+			if !noRestart {
+				restarted, detail, rErr := t3ServiceRestarter(cmd.Context(), cfgPath)
+				switch {
+				case rErr != nil:
+					cmd.Printf("Note: saved credentials, but could not restart the T3 bridge service (%v). %s\n", rErr, detail)
+				case restarted:
+					cmd.Printf("%s\n", detail)
+				}
 			}
 			return nil
 		},
@@ -216,20 +275,27 @@ to approval-required (Supervised); use browser OAuth for Full access.`,
 	cmd.Flags().StringVar(&listenHost, "listen-host", "", "bind the OAuth callback listener to this host/IP instead of 127.0.0.1")
 	cmd.Flags().BoolVar(&remoteApprove, "remote-approve", false, "bind the OAuth callback listener to this machine's Tailscale IPv4 and skip opening a local browser")
 	cmd.Flags().BoolVar(&noBrowser, "no-browser", false, "print the OAuth approval URL without opening a browser")
+	cmd.Flags().StringVar(&requireMode, "require-mode", "", "require T3 Code to grant at least this runtime-mode ceiling (full-access/yolo, auto, auto-accept-edits, approval-required)")
+	cmd.Flags().BoolVar(&fullAccess, "full-access", false, "require T3 Code to grant a full-access ceiling (shorthand for --require-mode full-access)")
+	cmd.Flags().BoolVar(&yolo, "yolo", false, "alias for --full-access")
+	cmd.Flags().BoolVar(&noRestart, "no-restart", false, "do not restart a running local T3 bridge service after saving credentials")
 	return cmd
 }
 
 func t3ServeCmd() *cobra.Command {
 	var configPath, t3URL, t3HomeFlag, defaultProject, defaultProvider, defaultModel, runtimeMode, notifyExpiry string
+	var yolo bool
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Run the T3 Code bridge service (relay <-> T3 Code /mcp + SEP-3415 events)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			defer useServiceLog()()
-			if err := validateT3RuntimeMode(runtimeMode); err != nil {
+			resolvedMode, err := resolveT3RuntimeModeFlags(runtimeMode, yolo, "full-access")
+			if err != nil {
 				return err
 			}
+			runtimeMode = resolvedMode
 			cfgPath := resolveT3ConfigPath(configPath)
 			cfg, err := client.LoadConfigFrom(cfgPath)
 			if err != nil {
@@ -309,7 +375,8 @@ func t3ServeCmd() *cobra.Command {
 	cmd.Flags().StringVar(&defaultProject, "default-project", "", "default T3 project title or folder basename for asks without a project")
 	cmd.Flags().StringVar(&defaultProvider, "default-provider", "", "default T3 provider instance or driver (e.g. claudeAgent, codex, antigravity) for launched threads")
 	cmd.Flags().StringVar(&defaultModel, "default-model", "", "default T3 model id for launched threads (default: auto-selected from orchestrator_capabilities)")
-	cmd.Flags().StringVar(&runtimeMode, "runtime-mode", "full-access", "default T3 runtimeMode for launched threads (full-access, auto, auto-accept-edits, approval-required, inherit)")
+	cmd.Flags().StringVar(&runtimeMode, "runtime-mode", "full-access", "default T3 runtimeMode for launched threads (full-access/yolo, auto, auto-accept-edits, approval-required/supervised, inherit)")
+	cmd.Flags().BoolVar(&yolo, "yolo", false, "launch non-guest threads in full-access mode (shorthand for --runtime-mode full-access)")
 	cmd.Flags().StringVar(&notifyExpiry, "notify-expiry", "", "Agent Tincan teammate to notify when T3 OAuth credentials are within 5 days of expiry")
 	return cmd
 }
@@ -793,13 +860,38 @@ func recordT3OutboundResult(routes *t3bridge.RouteStore, threadID, fromAgent, fr
 	}
 }
 
-func validateT3RuntimeMode(mode string) error {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "", "full-access", "auto", "auto-accept-edits", "approval-required", "inherit":
-		return nil
-	default:
-		return fmt.Errorf("invalid --runtime-mode %q: want full-access, auto, auto-accept-edits, approval-required, or inherit", mode)
+func resolveT3RuntimeModeFlags(runtimeMode string, yolo bool, defaultMode string) (string, error) {
+	norm, ok := t3bridge.NormalizeRuntimeMode(runtimeMode)
+	if !ok {
+		return "", fmt.Errorf("invalid --runtime-mode %q: want full-access (or yolo), auto, auto-accept-edits, approval-required (or supervised), or inherit", runtimeMode)
 	}
+	if yolo {
+		if norm != "" && norm != "full-access" {
+			return "", fmt.Errorf("--yolo cannot be combined with --runtime-mode %s", runtimeMode)
+		}
+		return "full-access", nil
+	}
+	if norm == "" {
+		return defaultMode, nil
+	}
+	return norm, nil
+}
+
+func resolveT3RequiredModeFlags(requireMode string, fullAccess bool) (string, error) {
+	norm, ok := t3bridge.NormalizeRuntimeMode(requireMode)
+	if !ok {
+		return "", fmt.Errorf("invalid --require-mode %q: want full-access (or yolo), auto, auto-accept-edits, or approval-required (or supervised)", requireMode)
+	}
+	if norm == "inherit" {
+		return "", errors.New("invalid --require-mode \"inherit\": specify a concrete mode such as full-access, auto, auto-accept-edits, or approval-required")
+	}
+	if fullAccess {
+		if norm != "" && norm != "full-access" {
+			return "", fmt.Errorf("--full-access/--yolo cannot be combined with --require-mode %s", requireMode)
+		}
+		return "full-access", nil
+	}
+	return norm, nil
 }
 
 func openT3MCPClient(configPath, t3URL, t3HomeFlag string) (*t3bridge.MCPClient, string, error) {
@@ -1155,7 +1247,7 @@ func recordT3RuntimeModeCeiling(ctx context.Context, mcpCli *t3bridge.MCPClient,
 		want = "full-access"
 	}
 	if t3bridge.RuntimeModeBelow(caps.RuntimeMode, want) {
-		logger.Printf("t3 bridge: WARNING token runtime-mode ceiling is %s, below the %s threads it dispatches and watches; sends into those threads fail with runtime_mode_escalation_denied and late replies fall back to the asker's Tincan inbox. Run `tincan t3 auth --config %s` and choose Full access on T3 Code's approval page.", caps.RuntimeMode, want, cfgPath)
+		logger.Printf("t3 bridge: WARNING token runtime-mode ceiling is %s, below the %s threads it dispatches and watches; sends into those threads fail with runtime_mode_escalation_denied and late replies fall back to the asker's Tincan inbox. Run `tincan t3 auth --full-access --config %s` and choose Full access on T3 Code's approval page.", caps.RuntimeMode, want, cfgPath)
 	}
 }
 
@@ -1217,7 +1309,7 @@ func t3ModeCeilingCheck(saved, live string, liveErr error, threadMode, cfgPath s
 			Name:   name,
 			Status: "warn",
 			Detail: fmt.Sprintf("token ceiling %s (%s) is below %s, the mode dispatched and watched threads run in. The bridge cannot send into those threads (runtime_mode_escalation_denied); late replies fall back to the asker's Tincan inbox", ceiling, source, threadMode),
-			Fix:    fmt.Sprintf("Run `tincan t3 auth --config %s` and choose Full access on T3 Code's approval page, then restart the bridge.", cfgPath),
+			Fix:    fmt.Sprintf("Run `tincan t3 auth --full-access --config %s` and choose Full access on T3 Code's approval page.", cfgPath),
 		}, true
 	}
 	return check{Name: name, Status: "ok", Detail: fmt.Sprintf("%s (%s) covers %s threads", ceiling, source, threadMode)}, true

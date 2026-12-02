@@ -2,6 +2,7 @@ package t3bridge
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -747,6 +748,72 @@ func pathInAllowedDirs(filePath string, allowedDirs []string) bool {
 	return false
 }
 
+// reloadAuthFromDisk checks whether t3-auth.json changed on disk (for example
+// after the owner runs `tincan t3 auth --full-access`) and hot-swaps the live
+// bearer token on MCPClient without restarting the bridge.
+func (b *Bridge) reloadAuthFromDisk(ctx context.Context) {
+	if b.cfg.AuthPath == "" {
+		return
+	}
+	fi, err := os.Stat(b.cfg.AuthPath)
+	if err != nil {
+		return
+	}
+	b.authMaintMu.Lock()
+	unchanged := b.authFileInfo != nil &&
+		os.SameFile(b.authFileInfo, fi) &&
+		fi.ModTime().Equal(b.authFileInfo.ModTime()) &&
+		fi.Size() == b.authFileInfo.Size()
+	b.authMaintMu.Unlock()
+	if unchanged {
+		return
+	}
+
+	auth, err := LoadAuth(b.cfg.AuthPath)
+	if err != nil {
+		b.cfg.Logger.Printf("t3 bridge: ignore unreadable updated auth file %s: %v", b.cfg.AuthPath, err)
+		b.authMaintMu.Lock()
+		b.authFileInfo = fi
+		b.authMaintMu.Unlock()
+		return
+	}
+	if auth.Origin != "" && !strings.EqualFold(auth.Origin, b.cfg.T3.Origin()) {
+		b.cfg.Logger.Printf("t3 bridge: auth file %s changed origin from %s to %s; restart tincan t3 serve to switch T3 servers", b.cfg.AuthPath, b.cfg.T3.Origin(), auth.Origin)
+		b.authMaintMu.Lock()
+		b.authFileInfo = fi
+		b.authMaintMu.Unlock()
+		return
+	}
+	tok := strings.TrimSpace(auth.Token)
+	if tok == "" {
+		return
+	}
+	hash := sha256.Sum256([]byte(tok))
+	b.authMaintMu.Lock()
+	sameToken := b.hasActiveToken && b.activeTokenHash == hash
+	b.authFileInfo = fi
+	if sameToken {
+		b.authMaintMu.Unlock()
+		return
+	}
+	b.activeTokenHash = hash
+	b.hasActiveToken = true
+	b.authMaintMu.Unlock()
+
+	b.cfg.T3.SetToken(tok)
+	ceiling := auth.RuntimeModeCeiling
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	if caps, capErr := b.cfg.T3.Capabilities(cctx); capErr == nil && caps.RuntimeMode != "" {
+		ceiling = caps.RuntimeMode
+	}
+	cancel()
+	if ceiling != "" {
+		b.cfg.Logger.Printf("t3 bridge: reloaded T3 credentials from %s (mode ceiling: %s)", b.cfg.AuthPath, ceiling)
+	} else {
+		b.cfg.Logger.Printf("t3 bridge: reloaded T3 credentials from %s", b.cfg.AuthPath)
+	}
+}
+
 // checkAuthMaintenance handles automatic OAuth refresh_token rotation (when
 // supported by the T3 server) and sends at most one daily Agent Tincan alert
 // when the saved T3 token is within 5 days of expiry.
@@ -773,6 +840,16 @@ func (b *Bridge) checkAuthMaintenance(ctx context.Context) {
 		if rErr == nil {
 			if sErr := SaveAuth(b.cfg.AuthPath, next); sErr == nil {
 				b.cfg.T3.SetToken(next.Token)
+				tok := strings.TrimSpace(next.Token)
+				hash := sha256.Sum256([]byte(tok))
+				fi, _ := os.Stat(b.cfg.AuthPath)
+				b.authMaintMu.Lock()
+				b.activeTokenHash = hash
+				b.hasActiveToken = tok != ""
+				if fi != nil {
+					b.authFileInfo = fi
+				}
+				b.authMaintMu.Unlock()
 				b.cfg.Logger.Printf("t3 bridge: rotated T3 OAuth token via refresh_token (new expiry %s)", next.ExpiresAt.Format(time.RFC3339))
 				return
 			}
@@ -827,5 +904,63 @@ func isRuntimeModeCeilingError(err error) bool {
 		return false
 	}
 	low := strings.ToLower(err.Error())
-	return strings.Contains(low, "runtimemode") || strings.Contains(low, "runtime mode") || strings.Contains(low, "ceiling") || strings.Contains(low, "broader")
+	return strings.Contains(low, "runtimemode") || strings.Contains(low, "runtime mode") || strings.Contains(low, "runtime_mode") || strings.Contains(low, "ceiling") || strings.Contains(low, "broader")
+}
+
+// NormalizeRuntimeMode maps canonical T3 runtime modes and friendly aliases
+// (yolo, full, normal, supervised, edits) to their canonical T3 value.
+// Empty input returns ("", true) so callers can apply their own default.
+func NormalizeRuntimeMode(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", true
+	case "full-access", "full", "normal", "yolo":
+		return "full-access", true
+	case "auto":
+		return "auto", true
+	case "auto-accept-edits", "accept-edits", "edits":
+		return "auto-accept-edits", true
+	case "approval-required", "supervised", "approve":
+		return "approval-required", true
+	case "inherit":
+		return "inherit", true
+	default:
+		return "", false
+	}
+}
+
+// RuntimeModeRank orders concrete T3 runtime modes from most supervised (0) to
+// full-access (3). Unknown values and "inherit" return -1.
+func RuntimeModeRank(mode string) int {
+	norm, ok := NormalizeRuntimeMode(mode)
+	if !ok {
+		return -1
+	}
+	switch norm {
+	case "approval-required":
+		return 0
+	case "auto-accept-edits":
+		return 1
+	case "auto":
+		return 2
+	case "full-access":
+		return 3
+	default:
+		return -1
+	}
+}
+
+// RuntimeModeMeets reports whether a token ceiling is at least as broad as the
+// required runtime mode. Empty or "inherit" required modes are always satisfied;
+// unknown or missing ceilings fail closed when a concrete mode is required.
+func RuntimeModeMeets(ceiling, required string) bool {
+	reqNorm, ok := NormalizeRuntimeMode(required)
+	if !ok {
+		return false
+	}
+	if reqNorm == "" || reqNorm == "inherit" {
+		return true
+	}
+	cRank, rRank := RuntimeModeRank(ceiling), RuntimeModeRank(reqNorm)
+	return cRank >= 0 && rRank >= 0 && cRank >= rRank
 }
