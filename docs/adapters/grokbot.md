@@ -13,7 +13,7 @@ What was not live-tested: this page follows Grok Bot's published Tailscale plugi
 | Thing | Where it lives | Survives |
 |---|---|---|
 | Grok Bot's tailnet device | the managed connector, on Cursor's side | yes, it is not on the computer |
-| `tincan` and `tincan-up.sh` | `~/.local/bin/` | yes |
+| `tincan` and `tincan-up.sh` | `~/.local/bin/` | yes, usually (see [If tincan is gone after a restore](#if-tincan-is-gone-after-a-restore)) |
 | Grok Bot's tincan config | `~/.config/tincan/` | yes |
 | Relay state, if the relay runs here | `~/.config/tincan-relay/` (the default `--state-dir`) | yes |
 | `TS_MODE`, `START_RELAY`, `RELAY_ADMIN` | Grok Bot environment variables | yes, they live on Cursor's side |
@@ -76,7 +76,7 @@ Either way, the relay never treats Grok Bot's device as an admin device unless i
 With the managed connector, set `TS_MODE=managed` as a Grok Bot environment variable. The script then installs, starts and logs in to no Tailscale at all. It:
 
 1. Notes a `tailscaled` that is still running on the computer, which the managed connector does not need.
-2. Checks that `tincan` is installed at `~/.local/bin/tincan` (or `TINCAN`). A missing or non-executable `tincan` is unhealthy.
+2. Checks that `tincan` is installed at `~/.local/bin/tincan` (or `TINCAN`). A missing `tincan` is reinstalled from the relay (see [If tincan is gone after a restore](#if-tincan-is-gone-after-a-restore)). A `tincan` that cannot be reinstalled, or is there but not executable, is unhealthy.
 3. With `START_RELAY=1`, starts `tincan relay` if no relay is running as this user, as described below. Read section 5 before using this.
 4. Runs `tincan doctor --json` and checks that the relay answered.
 
@@ -94,11 +94,12 @@ The relay, in both modes, always runs as its own tsnet node with its state in `~
 | Exit | Meaning | Fix |
 |---|---|---|
 | 0 | healthy | |
-| 1 | something unhealthy, including a missing `tincan` or an unknown `TS_MODE` | read the output, run `tincan doctor` |
+| 1 | something unhealthy, including a missing `tincan` the relay could not supply, or an unknown `TS_MODE` | read the output, which names the install command when `tincan` is missing; otherwise run `tincan doctor` |
 | 2 | userspace: device waiting for approval | approve it in the admin under Machines; next time make the key with Pre-approved on |
 | 3 | userspace: logged out and the auth key is missing, the wrong type, expired, already used or rejected | the owner generates a fresh one-off key as in the fallback and sets the secret, then removes it after the login |
 | 4 | userspace: legacy layout, a `tincan relay` started with `--listen` or a system `tailscaled` with its state in `/var/lib/tailscale` is running; nothing was started | move the box to the fallback layout (see [Moving an existing box to this layout](#moving-an-existing-box-to-this-layout)) |
 | 5 | managed: the relay did not answer | check that the connector is connected, that this turn is one the connector serves (section 1), and that the relay URL is the full MagicDNS name. If the script says the config still uses the userspace proxy, clear it as in section 4 |
+| 6 | `tincan` was missing and was reinstalled from the relay; everything else is healthy | restart the app's tincan MCP server, which was pointing at a missing file. The next run exits 0 |
 
 ## 4. Join Grok Bot
 
@@ -142,6 +143,29 @@ You can also add a recurring Grok Bot routine, hourly for example, that runs the
 Exit 0 means healthy. For any other exit code, tell the owner and include the output. Grok Bot should also run the script at the start of any turn where `tincan` fails.
 
 With the managed connector, `tincan doctor` warns under `relay moves` that this computer cannot list the tailnet. That is expected: there is no local tailscaled to ask. The full MagicDNS name keeps working when the relay's address changes, because the tsnet relay keeps its name. If you ever rename the relay, run `tincan rejoin --relay http://<new name>.<tailnet>.ts.net` on Grok Bot's computer.
+
+## If tincan is gone after a restore
+
+A restore has been seen to bring back `~/.config/tincan` and leave out `~/.local/bin`, on 2026-12-02 on one Grok Bot computer. The agent is still joined and can still reach the relay, but `tincan` and `tincan-up.sh` are both gone, the MCP server entry points at a missing file, and `tincan upgrade` cannot help because it is a `tincan` command.
+
+If `tincan-up.sh` is still there, it repairs this itself. When `tincan` does not exist at its path, the script reads the relay and agent name from the saved config (or `TINCAN_RELAY`), asks the relay's `/v1/dist` for its manifest, downloads the `tincan_<os>_<arch>` build, checks it against the manifest's sha256, and installs it. This is the build `tincan upgrade` would install, checked the same way, from the folder the relay operator chose with `--dist`, so it matches the relay's version. The checksum proves the file arrived whole from the relay, not who built it. A file that is there but not executable is never replaced. The script then exits 6 once, so the owner hears that the app's tincan MCP server needs a restart.
+
+The download goes through the saved proxy, or `TINCAN_PROXY`, passed to `curl` on stdin so a password in it never shows in the process list. With no saved proxy, or with `proxy_credentials_from_env` set, the route is left to the computer's own proxy variables as `curl` reads them, which is close to what `tincan` does but not identical: `curl` ignores an upper-case `HTTP_PROXY`.
+
+The relay must serve builds for this to work: `tincan relay --dist <dir>` with the release files in that folder. If it does not, or the relay does not answer or does not know this machine, the script exits 1 and prints the reason and the install command.
+
+If the script is gone too, put both back by hand:
+
+```bash
+curl -fsSL https://agenttincan.com/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mvanhorn/agent-tincan/main/examples/grokbot/tincan-up.sh \
+  -o ~/.local/bin/tincan-up.sh && chmod +x ~/.local/bin/tincan-up.sh
+~/.local/bin/tincan-up.sh
+```
+
+`install.sh` installs the newest stable release from GitHub; set `TINCAN_VERSION=v<relay version>` to match the relay. Then restart the app's tincan MCP server. The config was not lost, so there is nothing to join again.
+
+If your restores keep dropping `~/.local/bin`, keep both files in a folder that does come back, as the [Hark guide](hark.md) does with `/workspace/bin`: install with `TINCAN_INSTALL_DIR=<folder>`, set `TINCAN=<folder>/tincan` as an environment variable for the script, point the MCP server entry at that path, and change the path in the standing instructions' bring-up line to match.
 
 ## Moving an existing grokbot agent to the managed connector
 
