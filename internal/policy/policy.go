@@ -363,6 +363,10 @@ func (p *Policy) CheckMove(ctx context.Context, req envelope.Request, to string)
 // are not held.
 var holdByDefault = map[string]bool{onboard.KindCouncil: true, onboard.KindDotWeb: true, onboard.KindDuetWeb: true, onboard.KindPass: true}
 
+// HoldByDefault reports whether asks to an agent of kind wait for the owner's
+// approval by default when approval.json does not name the target.
+func HoldByDefault(kind string) bool { return holdByDefault[kind] }
+
 // holdByKind holds a request to an agent whose kind is in holdByDefault and
 // that approval.json does not name, even with no approval.json at all. An
 // explicit entry wins, so {"from": []} holds nothing. A failed kind lookup

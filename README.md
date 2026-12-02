@@ -486,10 +486,13 @@ Council is held by default. Every request to an agent of kind `council` is held,
 From an admin device, or using `--socket <state-dir>/admin.sock` on the relay host:
 
 ```sh
+tincan approval check candidate.json
 tincan held
 tincan approve <id>
 tincan deny <id> "reason"
 ```
+
+`tincan approval check <file>` is read-only: it validates `<file>` with the relay's exact parser and compares it against the current `approval.json` (pass `--current <file>` to compare against another file, or `--offline` to skip contacting the relay). It warns about unknown or misspelled agent names, non-0600 file permissions, targets that lose or regain room and task-host eligibility (including `{"from": []}`), `council`/`dot-web`/`duet-web`/`pass` default kind holds turned off or restored, and changes to `hold_ttl` and `notify`. Add `--json` for structured output.
 
 These commands also accept `--relay <url>`. You can also approve and deny from [your phone](#your-phone). Held requests are absent from inboxes and queued counts and do not wake their target. Senders see `held`, waiting for the owner's approval. Approval starts a fresh normal request TTL; denial returns `declined` with the reason, and the hold deadline expires to `expired`.
 
@@ -993,7 +996,7 @@ tincan join <code> --relay http://tincan-relay --proxy http://<user>:<pass>@hatc
 
 #### How it wakes
 
-A background wait: `tincan wait &`. It holds a connection to the relay and exits the moment a request or a reply arrives. It prints either the teammate's request (already claimed), which Muse handles and replies to, or a count of replies, after which Muse runs `tincan inbox`. Muse then starts `tincan wait &` again. Network errors are retried with backoff, so a flaky path does not end the wait.
+A background wait: `tincan wait &` (or `tincan wait --json &` for structured JSON output with held claims included in `"held"`). It holds a connection to the relay and exits the moment a request or a reply arrives. It prints either the teammate's request (already claimed), which Muse handles and replies to, or a count of replies, after which Muse runs `tincan inbox`. Muse then starts `tincan wait &` again. If a turn needs to re-read an already-claimed request, `tincan inbox --held` or `tincan get <id>` prints it immediately without waiting for the claim lease to lapse; `tincan inbox --peek` checks for waiting items without claiming. Network errors are retried with backoff, so a flaky path does not end the wait.
 
 #### How it sends and receives
 
@@ -1579,7 +1582,7 @@ Kinds: `vm-webhook`, `e2b-email`, `proxy-sandbox`, `claude-code`, `chatgpt`, `he
 
 The operator prompt follows a quiet rule: the operator speaks only when the owner asks it something or when it is answering an agent. Its 30 minute standing check never messages the owner; findings wait until the owner asks.
 
-Several agents per machine: each agent on one machine gets its own invite and its own client config through `TINCAN_CONFIG`, for example Claude Code and Codex on the same Mac, or Hermes and OpenClaw on the same mini. Set that `TINCAN_CONFIG` on every tincan command the agent runs (join, MCP entry, listen, rejoin). `tincan join` refuses to overwrite a config that already names a different agent unless you pass `--replace`.
+Several agents per machine: each agent on one machine gets its own invite and its own client config (for example `~/.config/tincan/<agent>.json` for Claude Code, Codex, Hermes, OpenClaw, or pi on the same host; a missing default `client.json` is expected on such a host). Every CLI command accepts `--agent <name>` (which resolves `<config-dir>/<name>.json`) or `--config <path>` in place of exporting `TINCAN_CONFIG` (`tincan doctor` uses its own `--config` flag for extra MCP config files, so pass `tincan doctor --agent <name>` or `tincan --config <path> doctor`). When default `client.json` is absent, `tincan doctor` lists the joined per-agent configs it found and advises picking one with `--agent`, `--config`, or `TINCAN_CONFIG`; it also scans `~/.pi/agent/mcp.json` alongside other MCP host configs. Set `TINCAN_CONFIG` in each agent's MCP entry and listener service. `tincan join` refuses to overwrite a config that already names a different agent unless you pass `--replace`.
 
 Self-healing rejoin: if an agent's machine is rebuilt with the same machine name (or that name with a `-1` style suffix), run `tincan rejoin --relay http://tincan-relay` on the new machine. The relay re-admits it as the old agent, with its queued requests still waiting, when the new node is untagged, owned by the same Tailscale login, and the old node is offline or gone. Add `--proxy` for a proxy sandbox and `--name <agent>` when the machine ran several agents. Every standing instruction tells the agent to run rejoin itself and never ask for an invite unless rejoin says the machine was never joined. Tagged machines need a new invite, and `tincan relay --no-auto-rebind` turns this off. Each re-admission is audited as a `rebind` event.
 

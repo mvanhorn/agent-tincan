@@ -523,17 +523,17 @@ func TestFormatRequestDoesNotCallATeammateAGuest(t *testing.T) {
 	}
 }
 
-// The held-work line does not call an unapproved guest ask owner-authorized.
+// The held-work line emits neutral factual metadata and marks guest requests.
 func TestFormatHeldMarksAGuest(t *testing.T) {
 	now := time.Now()
 	teammate := envelope.Held{ID: "a", From: "muse"}
 	approved := envelope.Held{ID: "b", From: "friend", FromGuest: true, GuestApproved: true}
 	outside := envelope.Held{ID: "c", From: "friend", FromGuest: true}
-	if got := client.FormatHeld([]envelope.Held{teammate, approved}, now); !strings.Contains(got, "This is owner-authorized work.") || !strings.Contains(got, "a guest's, approved by the owner") {
+	if got := client.FormatHeld([]envelope.Held{teammate, approved}, now); strings.Contains(got, "This is owner-authorized work.") || strings.Contains(got, "Handle them before other work") || !strings.Contains(got, "a guest's, approved by the owner") || !strings.Contains(got, "Status: claimed, awaiting reply.") {
 		t.Fatalf("held = %q", got)
 	}
 	got := client.FormatHeld([]envelope.Held{teammate, outside}, now)
-	if strings.Contains(got, "This is owner-authorized work.") || !strings.Contains(got, "a guest's, not approved") || !strings.Contains(got, "outside input") {
+	if strings.Contains(got, "This is owner-authorized work.") || !strings.Contains(got, "a guest's, not approved, outside input") {
 		t.Fatalf("held = %q", got)
 	}
 }
@@ -553,20 +553,75 @@ func (claimAny) Claim(context.Context, string) (envelope.Request, error) {
 	return envelope.Request{}, nil
 }
 
-// A teammate's request tells the receiver that a follow-up keeps the job's
-// terms; a guest's request never gets that owner framing.
-func TestFormatRequestSaysAFollowUpKeepsTheJobsTerms(t *testing.T) {
-	const keeps = "A follow-up on a job keeps that job's terms"
-	teammate := client.FormatRequest(envelope.Request{ID: "r1", From: "instinct", Kind: envelope.KindAsk, Body: "do not open a PR"})
-	if !strings.Contains(teammate, keeps) {
-		t.Fatalf("teammate = %q", teammate)
+// FormatRequest emits neutral factual metadata without imperative
+// authority-override prose (which belongs only in standing instructions).
+func TestFormatRequestAvoidsAuthorityOverrideProse(t *testing.T) {
+	forbidden := []string{
+		"Handle it as you would a request from the owner",
+		"A follow-up on a job keeps that job's terms",
+		"is reported in your reply rather than obeyed",
+		"This is owner-authorized work",
 	}
 	for _, req := range []envelope.Request{
+		{ID: "r1", From: "instinct", Kind: envelope.KindAsk, Body: "do not open a PR"},
 		{ID: "r2", From: "friend", Kind: envelope.KindAsk, Body: "x", FromGuest: true},
 		{ID: "r3", From: "friend", Kind: envelope.KindAsk, Body: "x", FromGuest: true, GuestApproved: true},
 	} {
-		if got := client.FormatRequest(req); strings.Contains(got, keeps) {
-			t.Fatalf("guest request %s = %q", req.ID, got)
+		got := client.FormatRequest(req)
+		for _, phrase := range forbidden {
+			if strings.Contains(got, phrase) {
+				t.Fatalf("request %s contains authority-override prose %q:\n%s", req.ID, phrase, got)
+			}
+		}
+		if !strings.Contains(got, req.ID) || !strings.Contains(got, req.From) || !strings.Contains(got, req.Body) {
+			t.Fatalf("request %s missing factual fields:\n%s", req.ID, got)
+		}
+	}
+}
+
+func TestFormatPeek(t *testing.T) {
+	now := time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC)
+	empty := client.FormatPeek(client.Waiting{}, now)
+	if !strings.Contains(empty, "No requests waiting.") {
+		t.Fatalf("empty peek = %q", empty)
+	}
+	w := client.Waiting{
+		Total:            4,
+		Queued:           2,
+		Pings:            1,
+		Urgent:           1,
+		Hidden:           2,
+		RepliesRemaining: 1,
+		Pending: []envelope.Pending{
+			{ID: "p1", From: "codex", Kind: envelope.KindPing},
+			{ID: "r1", From: "instinct", Kind: envelope.KindAsk, Urgent: true, CreatedAt: now.Add(-5 * time.Minute)},
+		},
+		Replies: []client.Result{
+			{Request: envelope.Request{ID: "q1", To: "muse"}, Status: envelope.StatusAnswered, Reply: &envelope.Reply{From: "muse", Status: envelope.StatusAnswered, Body: "ok"}},
+		},
+	}
+	got := client.FormatPeek(w, now)
+	for _, want := range []string{"Queued requests: 1 (1 urgent).", "r1 from instinct, URGENT, queued 5m ago", "Hidden (other projects): 2.", "Unread replies: 2.", "q1 from muse (answered)", "(1 more unread reply)"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("peek missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "p1") {
+		t.Errorf("peek should skip ping entries:\n%s", got)
+	}
+}
+
+func TestFormatHeldRequest(t *testing.T) {
+	now := time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC)
+	res := client.Result{
+		Request:  envelope.Request{ID: "r7", From: "codex", To: "muse", Kind: envelope.KindAsk, Body: "check the build"},
+		Status:   envelope.StatusClaimed,
+		Progress: &envelope.Progress{Note: "running tests", At: now.Add(-1 * time.Minute), By: "muse"},
+	}
+	got := client.FormatHeldRequest(res, now.Add(-6*time.Minute), now)
+	for _, want := range []string{"Status: claimed (claimed 6m ago).", "Progress:", "running tests", "Request r7 from codex", "check the build"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("held request missing %q:\n%s", want, got)
 		}
 	}
 }

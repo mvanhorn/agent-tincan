@@ -273,3 +273,77 @@ func TestApprovalHoldsOnContributors(t *testing.T) {
 		t.Fatal("an unless rule passed text from an agent it does not name")
 	}
 }
+
+func TestInspectApprovalFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "approval.json")
+	body := `{
+		"gate": {
+			"muse": {"from": "*"},
+			"codex": {"from": ["grokbot"]},
+			"council": {"from": []},
+			"instinct": {"unless": ["safe"]}
+		},
+		"notify": "grokbot",
+		"hold_ttl": "45m"
+	}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spec, err := InspectApprovalFile(path)
+	if err != nil {
+		t.Fatalf("InspectApprovalFile: %v", err)
+	}
+	if spec.ModeWarning != "" {
+		t.Fatalf("0600 file got mode warning: %q", spec.ModeWarning)
+	}
+	if spec.Notify != "grokbot" || spec.HoldTTL != 45*time.Minute {
+		t.Fatalf("notify=%q ttl=%v", spec.Notify, spec.HoldTTL)
+	}
+	if spec.Gate["muse"].Kind != ApprovalRuleAll {
+		t.Fatalf("muse = %+v", spec.Gate["muse"])
+	}
+	if spec.Gate["codex"].Kind != ApprovalRuleFrom || len(spec.Gate["codex"].Names) != 1 || spec.Gate["codex"].Names[0] != "grokbot" {
+		t.Fatalf("codex = %+v", spec.Gate["codex"])
+	}
+	if spec.Gate["council"].Kind != ApprovalRuleFrom || len(spec.Gate["council"].Names) != 0 {
+		t.Fatalf("council = %+v", spec.Gate["council"])
+	}
+	if spec.Gate["instinct"].Kind != ApprovalRuleUnless || len(spec.Gate["instinct"].Names) != 1 || spec.Gate["instinct"].Names[0] != "safe" {
+		t.Fatalf("instinct = %+v", spec.Gate["instinct"])
+	}
+
+	// Wider permissions produce a warning without hiding validation results.
+	wide := filepath.Join(dir, "wide.json")
+	if err := os.WriteFile(wide, []byte(`{"gate":{}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wspec, err := InspectApprovalFile(wide)
+	if err != nil {
+		t.Fatalf("wide file failed: %v", err)
+	}
+	if wspec.ModeWarning == "" {
+		t.Fatal("expected mode warning on 0644 file")
+	}
+
+	// Invalid files fail identically to LoadApproval.
+	for name, bad := range map[string]string{
+		"duplicate key": `{"gate":{"muse":{"from":"*"},"muse":{"from":[]}}}`,
+		"null":          `{"gate":{"muse":{"from":null}}}`,
+		"unknown field": `{"gate":{},"extra":1}`,
+		"bad ttl":       `{"gate":{},"hold_ttl":"0s"}`,
+		"both":          `{"gate":{"muse":{"from":["a"],"unless":["b"]}}}`,
+		"neither":       `{"gate":{"muse":{}}}`,
+		"bad name":      `{"gate":{"BAD NAME":{"from":"*"}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := filepath.Join(dir, "bad.json")
+			if err := os.WriteFile(p, []byte(bad), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := InspectApprovalFile(p); err == nil {
+				t.Fatalf("expected error for %s", name)
+			}
+		})
+	}
+}

@@ -776,8 +776,9 @@ type Waiting struct {
 	Queued           int    `json:"queued"`
 	// Urgent counts the queued requests marked urgent, beyond the ones
 	// Pending can list. A relay that predates it leaves it zero.
-	Urgent  int      `json:"urgent,omitempty"`
-	Replies []Result `json:"replies,omitempty"`
+	Urgent           int      `json:"urgent,omitempty"`
+	Replies          []Result `json:"replies,omitempty"`
+	RepliesRemaining int      `json:"replies_remaining,omitempty"`
 	// Pending names the oldest queued requests (id and sender, no body).
 	// A relay that predates it leaves it empty.
 	Pending []envelope.Pending `json:"pending,omitempty"`
@@ -832,6 +833,43 @@ func (r *Relay) AckReplies(ctx context.Context, ids []string, acks ...envelope.R
 		body["acks"] = gen
 	}
 	return r.call(ctx, r.api, "POST", "/v1/replies/ack", body, nil)
+}
+
+// HeldRequest pairs a claimed ask reported in X-Tincan-Held with its full
+// Result fetched from the relay.
+type HeldRequest struct {
+	Held   envelope.Held
+	Result Result
+}
+
+// HeldRequests reads the requests currently claimed by this agent (from the
+// relay's X-Tincan-Held header) and fetches each one's full body and state via
+// GET /v1/requests/{id}, without claiming anything new or acknowledging
+// replies.
+func (r *Relay) HeldRequests(ctx context.Context) ([]HeldRequest, []envelope.Held, error) {
+	if err := r.Raw(ctx, "GET", "/v1/whoami", nil, nil); err != nil {
+		return nil, nil, err
+	}
+	held, _ := r.Held()
+	if len(held) == 0 {
+		return nil, nil, nil
+	}
+	out := make([]HeldRequest, 0, len(held))
+	for _, h := range held {
+		res, err := r.Get(ctx, h.ID, 0)
+		if err != nil {
+			if IsStatus(err, http.StatusNotFound) {
+				continue
+			}
+			return nil, nil, err
+		}
+		if res.Status != envelope.StatusClaimed {
+			continue
+		}
+		out = append(out, HeldRequest{Held: h, Result: res})
+	}
+	latest, _ := r.Held()
+	return out, latest, nil
 }
 
 // Peek waits up to hold for requests or unseen replies without taking

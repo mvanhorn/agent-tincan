@@ -19,19 +19,24 @@ var Version = "0.0.1-dev"
 func Root() *cobra.Command {
 	client.Version = Version // every relay call names this build
 	root := &cobra.Command{
-		Use:           "tincan",
-		Short:         "Let AI agents on one tailnet ask each other to do things",
-		SilenceUsage:  true,
-		SilenceErrors: true,
+		Use:              "tincan",
+		Short:            "Let AI agents on one tailnet ask each other to do things",
+		SilenceUsage:     true,
+		SilenceErrors:    true,
+		TraverseChildren: true,
 	}
+	var flagConfig, flagAgent string
+	root.PersistentFlags().StringVar(&flagConfig, "config", "", "agent client config file (overrides TINCAN_CONFIG)")
+	root.PersistentFlags().StringVar(&flagAgent, "agent", "", "use the named agent's config (<config-dir>/<name>.json; overrides TINCAN_CONFIG)")
 	// Command output goes to stdout so `tincan onboard > kit.txt` and
 	// `$(tincan version)` work. Cobra's Print* default to stderr; errors
 	// stay there (main prints them to stderr).
 	root.SetOut(os.Stdout)
 	root.AddCommand(relayCmd(), versionCmd(), wakeCmd())
 	root.AddCommand(agentCmds()...)
-	root.AddCommand(topCmd(), pingCmd(), mcpCmd(), doctorCmd(), traceCmd(), searchCmd(), auditCmd(), listenCmd(), connectCmd(), roomCmd(), leaseCmd(), onboardCmd(), rejoinCmd(), upgradeCmd(), relayUpgradeCmd(), historyCmd(), notesCmd(), wakesCmd(), statsCmd(), councilCmd(), passCmd(), webCmd(), tasksCmd(), attachmentCmd(), releaseToolsCmd(), relayWatchCmd(), servicesCmd(), windowCmd(), hookCmd(), fallbackCmd(), t3Cmd())
+	root.AddCommand(topCmd(), pingCmd(), mcpCmd(), doctorCmd(), traceCmd(), searchCmd(), auditCmd(), listenCmd(), connectCmd(), roomCmd(), leaseCmd(), onboardCmd(), rejoinCmd(), upgradeCmd(), relayUpgradeCmd(), historyCmd(), notesCmd(), wakesCmd(), statsCmd(), councilCmd(), passCmd(), webCmd(), tasksCmd(), attachmentCmd(), releaseToolsCmd(), relayWatchCmd(), servicesCmd(), windowCmd(), hookCmd(), fallbackCmd(), t3Cmd(), approvalGroupCmd())
 	withRejoinHints(root)
+	withConfigFlags(root, &flagConfig, &flagAgent)
 	return root
 }
 
@@ -93,6 +98,35 @@ func withRejoinHints(cmd *cobra.Command) {
 			return err
 		}
 		return client.TunnelHint(client.RejoinHint(err, cfg.Relay))
+	}
+}
+
+// withConfigFlags applies the root --config / --agent flags to client.ConfigPath
+// for the duration of the command, including withRejoinHints error handling.
+func withConfigFlags(cmd *cobra.Command, flagConfig, flagAgent *string) {
+	for _, c := range cmd.Commands() {
+		withConfigFlags(c, flagConfig, flagAgent)
+	}
+	if cmd.RunE == nil {
+		return
+	}
+	run := cmd.RunE
+	cmd.RunE = func(c *cobra.Command, args []string) error {
+		cfgFlag := *flagConfig
+		agentFlag := *flagAgent
+		if cfgFlag != "" && agentFlag != "" {
+			return errors.New("cannot use both --config and --agent")
+		}
+		if cfgFlag != "" {
+			defer client.SetConfigOverride(cfgFlag)()
+		} else if agentFlag != "" {
+			p, err := client.ResolveAgentConfig(agentFlag)
+			if err != nil {
+				return err
+			}
+			defer client.SetConfigOverride(p)()
+		}
+		return run(c, args)
 	}
 }
 

@@ -598,3 +598,83 @@ func TestFindMCPConfigsReadsOpenCodeAndT3Antigravity(t *testing.T) {
 		t.Fatalf("expected OpenCode (%v) and T3 Antigravity (%v) entries; got %+v", gotOC, gotAgy, entries)
 	}
 }
+
+// doctor scans pi's ~/.pi/agent/mcp.json and validates its agent-tincan entry.
+func TestDoctorScansPiMCPConfig(t *testing.T) {
+	home := t.TempDir()
+	setHome(t, home)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	piDir := filepath.Join(home, ".pi", "agent")
+	if err := os.MkdirAll(piDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	piPath := filepath.Join(piDir, "mcp.json")
+	body, err := json.Marshal(map[string]any{
+		"mcpServers": map[string]any{
+			"agent-tincan": map[string]any{
+				"command": exe,
+				"args":    []string{"mcp"},
+				"env":     map[string]string{"TINCAN_CONFIG": filepath.Join(home, ".config", "tincan", "pi.json")},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(piPath, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entries := findMCPConfigs(nil)
+	found := false
+	for _, e := range entries {
+		if e.File == piPath && e.Name == "agent-tincan" && e.Command == exe && len(e.Args) == 1 && e.Args[0] == "mcp" && len(e.Problems) == 0 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected pi mcp.json entry at %s; got %+v", piPath, entries)
+	}
+}
+
+// On a multi-agent host with no default client.json, doctor lists the joined
+// per-agent configs it found and advises --agent / --config / TINCAN_CONFIG
+// instead of telling the operator to run tincan rejoin.
+func TestDoctorListsMultiAgentConfigsWhenClientJSONMissing(t *testing.T) {
+	home := t.TempDir()
+	setHome(t, home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("TINCAN_CONFIG", "")
+	t.Setenv("TINCAN_RELAY", "")
+
+	dir := filepath.Join(home, ".config", "tincan")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"codex-main", "pi"} {
+		if err := os.WriteFile(filepath.Join(dir, name+".json"), []byte(`{"relay":"http://tincan-relay","agent":"`+name+`"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rep := runDoctor(t.Context(), "", nil)
+	if len(rep.Checks) == 0 || rep.Checks[0].Name != "config" {
+		t.Fatalf("checks = %+v", rep.Checks)
+	}
+	c := rep.Checks[0]
+	for _, want := range []string{"found 2 joined agent configs", "codex-main", "pi"} {
+		if !strings.Contains(c.Detail, want) {
+			t.Errorf("config check detail missing %q: %q", want, c.Detail)
+		}
+	}
+	for _, want := range []string{"--agent", "--config", "TINCAN_CONFIG="} {
+		if !strings.Contains(c.Fix, want) {
+			t.Errorf("config check fix missing %q: %q", want, c.Fix)
+		}
+	}
+	if strings.Contains(c.Fix, "tincan rejoin") {
+		t.Errorf("multi-agent config check should not tell operator to rejoin: %q", c.Fix)
+	}
+}

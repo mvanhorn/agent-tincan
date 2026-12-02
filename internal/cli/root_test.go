@@ -2,15 +2,20 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
 
 	"github.com/mvanhorn/agent-tincan/internal/client"
+	"github.com/mvanhorn/agent-tincan/internal/relay"
+	"github.com/mvanhorn/agent-tincan/internal/testrelay"
 )
 
 // A command's exit code survives withRejoinHints, including when the hint
@@ -67,5 +72,95 @@ func TestExitStatusPlainError(t *testing.T) {
 	}
 	if code, silent := ExitStatus(nil); code != 0 || !silent {
 		t.Fatalf("nil = %d, %v", code, silent)
+	}
+}
+
+// Root persistent --agent and --config flags work before or after subcommands,
+// reject conflicting --config + --agent, and coexist with subcommands that
+// define their own --config flag (like doctor and t3).
+func TestRootConfigAndAgentFlags(t *testing.T) {
+	m := testrelay.New(t, relay.Config{})
+	home := t.TempDir()
+	setHome(t, home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("TINCAN_CONFIG", "")
+	t.Setenv("TINCAN_RELAY", "")
+
+	cfgDir := filepath.Join(home, ".config", "tincan")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	museCfg := filepath.Join(cfgDir, "muse.json")
+	if err := client.SaveConfigTo(museCfg, client.Config{Relay: m.URL("muse"), Agent: "muse"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// --agent before and after subcommand.
+	for _, args := range [][]string{
+		{"--agent", "muse", "inbox", "--peek", "--json"},
+		{"inbox", "--agent", "muse", "--peek", "--json"},
+		{"--config", museCfg, "inbox", "--peek", "--json"},
+		{"inbox", "--config", museCfg, "--peek", "--json"},
+	} {
+		stdout, stderr, err := runSplit(t, Root(), args...)
+		if err != nil || stderr != "" {
+			t.Fatalf("args %v: err=%v stderr=%q stdout=%q", args, err, stderr, stdout)
+		}
+		var doc peekInboxJSON
+		if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
+			t.Fatalf("args %v: invalid json: %v\n%s", args, err, stdout)
+		}
+	}
+
+	// Reject conflicting --config and --agent.
+	if _, _, err := runSplit(t, Root(), "--config", museCfg, "--agent", "muse", "inbox", "--peek"); err == nil || !strings.Contains(err.Error(), "cannot use both --config and --agent") {
+		t.Fatalf("conflict error = %v", err)
+	}
+
+	// doctor --agent muse --config <extra-mcp.json> and --config <muse.json> doctor --config <extra-mcp.json>
+	// both select muse's client config AND inspect the extra MCP config file.
+	prevExe := doctorExecutable
+	doctorExecutable = func() (string, error) { return "", errors.New("skip mcp self-test in unit test") }
+	t.Cleanup(func() { doctorExecutable = prevExe })
+	extraMCP := filepath.Join(home, "custom-mcp.json")
+	if err := os.WriteFile(extraMCP, []byte(`{"mcpServers":{"agent-tincan":{"command":"/usr/local/bin/tincan","args":["mcp"]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"doctor", "--agent", "muse", "--config", extraMCP, "--json"},
+		{"--config", museCfg, "doctor", "--config", extraMCP, "--json"},
+	} {
+		stdout, _, _ := runSplit(t, Root(), args...)
+		var rep doctorReport
+		if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+			t.Fatalf("doctor %v: invalid json: %v\n%s", args, err, stdout)
+		}
+		foundConfigOK := false
+		for _, c := range rep.Checks {
+			if c.Name == "config" && c.Status == "ok" && strings.Contains(c.Detail, `agent "muse"`) {
+				foundConfigOK = true
+			}
+		}
+		if !foundConfigOK {
+			t.Fatalf("doctor %v did not load muse config: %+v", args, rep.Checks)
+		}
+		foundExtra := false
+		for _, mc := range rep.Configs {
+			if mc.File == extraMCP {
+				foundExtra = true
+			}
+		}
+		if !foundExtra {
+			t.Fatalf("doctor %v did not inspect extra MCP config %s: %+v", args, extraMCP, rep.Configs)
+		}
+	}
+
+	// Subcommands with their own --config flag (like t3 doctor --config) still parse cleanly.
+	cmd, _, err := Root().Find([]string{"t3", "doctor"})
+	if err != nil {
+		t.Fatalf("Find t3 doctor: %v", err)
+	}
+	if err := cmd.ParseFlags([]string{"--config", museCfg}); err != nil {
+		t.Fatalf("t3 doctor ParseFlags --config: %v", err)
 	}
 }

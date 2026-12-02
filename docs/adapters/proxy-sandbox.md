@@ -47,6 +47,8 @@ tincan wait &
 
 It holds a connection to the relay and exits the moment a request, or a reply to one of Muse's own requests, arrives. It prints either the teammate's request (already claimed), which Muse handles and replies to, or a count of replies to its own requests, and Muse then runs `tincan inbox` to read them and finish the work that was waiting on them. Muse's runtime delivers that output into a new turn. Afterwards Muse starts `tincan wait &` again. Transient network errors are retried with backoff, so a flaky path does not end the wait.
 
+Pass `--json` to `tincan wait` or `tincan inbox` for pure structured JSON on stdout (any held claims appear in the `"held"` field rather than stderr). If a wake turn is dropped or truncated after claiming a request, run `tincan inbox --held` (or `tincan get <id>`) to re-read the held request body without waiting for the 30-minute claim lease to lapse.
+
 Back it up with a scheduled check every few minutes that runs `tincan inbox`, in case the wait ever dies.
 
 In `wake.json` set `{ "muse": { "method": "wait" } }` so teammates see how Muse wakes.

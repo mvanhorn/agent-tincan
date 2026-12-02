@@ -3,10 +3,13 @@ package client
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -81,10 +84,43 @@ func WithoutProxyPassword(proxy string) string {
 	return u.String()
 }
 
-// ConfigPath is where the agent config lives. A second agent on the same
-// machine sets TINCAN_CONFIG to its own file for join, MCP, and listen. A
-// leading ~ is expanded, since MCP config files pass the value unexpanded.
+var (
+	configOverrideMu sync.RWMutex
+	configOverride   string
+)
+
+// SetConfigOverride overrides ConfigPath for the current CLI run (for --config
+// and --agent flags). Call the returned function to restore the prior value.
+func SetConfigOverride(path string) func() {
+	configOverrideMu.Lock()
+	prev := configOverride
+	configOverride = path
+	configOverrideMu.Unlock()
+	return func() {
+		configOverrideMu.Lock()
+		configOverride = prev
+		configOverrideMu.Unlock()
+	}
+}
+
+// ConfigOverride returns the expanded CLI config override when active, or "".
+func ConfigOverride() string {
+	configOverrideMu.RLock()
+	p := configOverride
+	configOverrideMu.RUnlock()
+	if p == "" {
+		return ""
+	}
+	return ExpandHome(p)
+}
+
+// ConfigPath is where the agent config lives. A CLI --config or --agent flag
+// wins, then TINCAN_CONFIG, then DefaultConfigPath(). A leading ~ is expanded,
+// since MCP config files pass the value unexpanded.
 func ConfigPath() string {
+	if p := ConfigOverride(); p != "" {
+		return p
+	}
 	if p := os.Getenv("TINCAN_CONFIG"); p != "" {
 		return ExpandHome(p)
 	}
@@ -98,6 +134,103 @@ func DefaultConfigPath() string {
 		dir = "."
 	}
 	return filepath.Join(dir, "tincan", "client.json")
+}
+
+// AgentConfigDirs returns the standard directories where per-agent tincan
+// configs live: the OS config dir (<UserConfigDir>/tincan) and, when distinct,
+// ~/.config/tincan.
+func AgentConfigDirs() []string {
+	dirs := []string{filepath.Clean(filepath.Dir(DefaultConfigPath()))}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		xdg := filepath.Clean(filepath.Join(home, ".config", "tincan"))
+		if !slices.Contains(dirs, xdg) {
+			dirs = append(dirs, xdg)
+		}
+	}
+	return dirs
+}
+
+// DiscoveredConfig is a joined per-agent config file found in a standard
+// tincan config directory.
+type DiscoveredConfig struct {
+	Agent string
+	Path  string
+	Relay string
+}
+
+// DiscoverAgentConfigs scans the standard tincan config directories for joined
+// per-agent *.json configs (excluding the default client.json).
+func DiscoverAgentConfigs() []DiscoveredConfig {
+	defaultClean := filepath.Clean(DefaultConfigPath())
+	seenPaths := map[string]bool{}
+	var out []DiscoveredConfig
+	for _, dir := range AgentConfigDirs() {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			p := filepath.Clean(filepath.Join(dir, e.Name()))
+			if p == defaultClean || e.Name() == "client.json" || seenPaths[p] {
+				continue
+			}
+			seenPaths[p] = true
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				continue
+			}
+			var c Config
+			if json.Unmarshal(raw, &c) != nil || strings.TrimSpace(c.Relay) == "" {
+				continue
+			}
+			agent := strings.TrimSpace(c.Agent)
+			if agent == "" {
+				agent = strings.TrimSuffix(e.Name(), ".json")
+			}
+			out = append(out, DiscoveredConfig{Agent: agent, Path: p, Relay: c.Relay})
+		}
+	}
+	slices.SortFunc(out, func(a, b DiscoveredConfig) int {
+		if c := strings.Compare(a.Agent, b.Agent); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Path, b.Path)
+	})
+	return out
+}
+
+// ResolveAgentConfig resolves --agent <name> to a per-agent config file in the
+// standard tincan config directories.
+func ResolveAgentConfig(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || filepath.Base(name) != name {
+		return "", fmt.Errorf("invalid agent name %q", name)
+	}
+	dirs := AgentConfigDirs()
+	for _, dir := range dirs {
+		p := filepath.Join(dir, name+".json")
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p, nil
+		}
+	}
+	for _, d := range DiscoverAgentConfigs() {
+		if d.Agent == name {
+			return d.Path, nil
+		}
+	}
+	// File does not exist yet (for example, before join/rejoin). Prefer
+	// ~/.config/tincan if it already exists and the OS config dir does not.
+	if len(dirs) > 1 {
+		if _, err0 := os.Stat(dirs[0]); errors.Is(err0, os.ErrNotExist) {
+			if st, err1 := os.Stat(dirs[1]); err1 == nil && st.IsDir() {
+				return filepath.Join(dirs[1], name+".json"), nil
+			}
+		}
+	}
+	return filepath.Join(dirs[0], name+".json"), nil
 }
 
 // ExpandHome expands a leading ~/ in a config path.
