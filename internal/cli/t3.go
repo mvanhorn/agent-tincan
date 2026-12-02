@@ -1237,9 +1237,11 @@ func recordT3RuntimeModeCeiling(ctx context.Context, mcpCli *t3bridge.MCPClient,
 		return
 	}
 	if caps.RuntimeMode != auth.RuntimeModeCeiling {
-		auth.RuntimeModeCeiling = caps.RuntimeMode
-		if err := t3bridge.SaveAuth(authPath, *auth); err != nil {
-			logger.Printf("t3 bridge: save runtime-mode ceiling to %s failed: %v", authPath, err)
+		updated, saveErr := t3bridge.UpdateAuthCeilingIfTokenMatches(authPath, auth.Token, caps.RuntimeMode)
+		if saveErr != nil {
+			logger.Printf("t3 bridge: save runtime-mode ceiling to %s failed: %v", authPath, saveErr)
+		} else if updated {
+			auth.RuntimeModeCeiling = caps.RuntimeMode
 		}
 	}
 	want := runtimeMode

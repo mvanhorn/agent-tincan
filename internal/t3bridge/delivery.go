@@ -206,11 +206,66 @@ func RuntimeModeBelow(ceiling, mode string) bool {
 	return c >= 0 && m >= 0 && c < m
 }
 
+type relayBaseProvider interface {
+	Base() string
+}
+
+func normalizeRelayURL(u string) string {
+	return strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), "/")
+}
+
+// externalMatchesBridgeRelay reports whether ext (and rt.FromConfig) points at
+// the same relay as the bridge itself. When a standalone teammate belongs to a
+// different relay, forwarding through b.cfg.Relay would target the wrong relay.
+func (b *Bridge) externalMatchesBridgeRelay(ext ExternalReplyClient, fromConfig string) bool {
+	bp, ok := b.cfg.Relay.(relayBaseProvider)
+	if !ok {
+		return true
+	}
+	bridgeBase := normalizeRelayURL(bp.Base())
+	if bridgeBase == "" {
+		return true
+	}
+	if ep, ok := ext.(relayBaseProvider); ok {
+		extBase := normalizeRelayURL(ep.Base())
+		if extBase != "" {
+			if extBase == bridgeBase {
+				return true
+			}
+			if fromConfig != "" {
+				if cfg, err := client.LoadConfigFrom(fromConfig); err == nil {
+					for _, u := range cfg.RelayURLs {
+						if normalizeRelayURL(u) == bridgeBase {
+							return true
+						}
+					}
+				}
+			}
+			return false
+		}
+	}
+	if fromConfig != "" {
+		if cfg, err := client.LoadConfigFrom(fromConfig); err == nil && strings.TrimSpace(cfg.Relay) != "" {
+			if normalizeRelayURL(cfg.Relay) == bridgeBase {
+				return true
+			}
+			for _, u := range cfg.RelayURLs {
+				if normalizeRelayURL(u) == bridgeBase {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	return true
+}
+
 // giveUpExternalReply handles a reply T3 Code permanently refused for an
 // external route. Reading it with Get already marked it seen in the asker's
-// inbox, so it is forwarded there as a notify. Each step is persisted before
-// the next, so a failed save is retried without sending the notify again (a
-// crash between the send and the final save can repeat it once).
+// inbox, so it is forwarded there as a notify when the asker shares the
+// bridge's relay. Each step is persisted before the next, so a failed save is
+// retried without sending the notify again (a crash between the send and the
+// final save can repeat it once).
 func (b *Bridge) giveUpExternalReply(ctx context.Context, ext ExternalReplyClient, res client.Result, rt OutboundRoute, code string, cause error) {
 	id := rt.RequestID
 	retry := func(what string, err error) {
@@ -228,6 +283,16 @@ func (b *Bridge) giveUpExternalReply(ctx context.Context, ext ExternalReplyClien
 		b.delivery.clear(id)
 		b.cfg.Logger.Printf("t3 bridge: giving up on external late reply %s to thread %s (%s: %s); no asking agent recorded, read it with `tincan get %s`: %v",
 			id, rt.ThreadID, code, permanentDeliveryHint(code), id, cause)
+		return
+	}
+	if !b.externalMatchesBridgeRelay(ext, rt.FromConfig) {
+		if err := b.cfg.Routes.MarkUndeliverable(id, code, false); err != nil {
+			retry("save route", err)
+			return
+		}
+		b.delivery.clear(id)
+		b.cfg.Logger.Printf("t3 bridge: giving up on external late reply %s to thread %s (%s: %s); %s uses a different relay than the bridge, so not forwarding across relays; read it with `TINCAN_CONFIG=%s tincan get %s`: %v",
+			id, rt.ThreadID, code, permanentDeliveryHint(code), to, rt.FromConfig, id, nonNilErr(cause))
 		return
 	}
 	if !rt.Undeliverable {

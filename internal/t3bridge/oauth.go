@@ -217,7 +217,16 @@ func LoadTokenFile(path string) (string, error) {
 }
 
 // SaveAuth writes AuthConfig atomically at 0600 inside a 0700 directory.
+// SaveAuth writes AuthConfig atomically at 0600 inside a 0700 directory,
+// serialized by an adjacent lock file so concurrent ceiling updates never
+// clobber freshly saved credentials.
 func SaveAuth(path string, cfg AuthConfig) error {
+	return withFileLock(path, func() error {
+		return saveAuthUnlocked(path, cfg)
+	})
+}
+
+func saveAuthUnlocked(path string, cfg AuthConfig) error {
 	if strings.TrimSpace(cfg.Token) == "" {
 		return errors.New("refusing to save empty T3 auth token")
 	}
@@ -234,6 +243,38 @@ func SaveAuth(path string, cfg AuthConfig) error {
 	}
 	data = append(data, '\n')
 	return writePrivateAtomic(path, data)
+}
+
+// UpdateAuthCeilingIfTokenMatches updates RuntimeModeCeiling in path under a
+// shared file lock only when the file still holds expectedToken. If another
+// process (such as `tincan t3 auth --no-restart`) replaced the token in the
+// meantime, it leaves the newer credentials untouched and returns (false, nil).
+func UpdateAuthCeilingIfTokenMatches(path, expectedToken, ceiling string) (bool, error) {
+	expectedToken = strings.TrimSpace(expectedToken)
+	ceiling = strings.TrimSpace(ceiling)
+	if expectedToken == "" || ceiling == "" {
+		return false, nil
+	}
+	var updated bool
+	err := withFileLock(path, func() error {
+		cur, err := LoadAuth(path)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(cur.Token) != expectedToken {
+			return nil
+		}
+		if cur.RuntimeModeCeiling == ceiling {
+			return nil
+		}
+		cur.RuntimeModeCeiling = ceiling
+		if err := saveAuthUnlocked(path, cur); err != nil {
+			return err
+		}
+		updated = true
+		return nil
+	})
+	return updated, err
 }
 
 func checkPrivateFile(path string) error {

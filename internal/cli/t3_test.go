@@ -811,4 +811,25 @@ func TestRecordT3RuntimeModeCeilingBackfillsAuth(t *testing.T) {
 	if !strings.Contains(logs.String(), "WARNING token runtime-mode ceiling is approval-required") || !strings.Contains(logs.String(), "tincan t3 auth --full-access --config /c/t3.json") {
 		t.Fatalf("missing ceiling warning:\n%s", logs.String())
 	}
+
+	// If `tincan t3 auth --no-restart` writes a newer token while Capabilities
+	// is in flight, recordT3RuntimeModeCeiling must NOT overwrite the new token.
+	renewed := t3bridge.AuthConfig{
+		Origin:             srv.URL,
+		Token:              "fresh-full-access-tok",
+		RuntimeModeCeiling: "full-access",
+		IssuedAt:           time.Now().UTC(),
+	}
+	if err := t3bridge.SaveAuth(authPath, renewed); err != nil {
+		t.Fatal(err)
+	}
+	staleAuth := t3bridge.AuthConfig{Origin: srv.URL, Token: "tok", IssuedAt: time.Now().UTC()}
+	recordT3RuntimeModeCeiling(t.Context(), mcpCli, authPath, &staleAuth, "full-access", "/c/t3.json", log.New(&logs, "", 0))
+	after, err := t3bridge.LoadAuth(authPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Token != "fresh-full-access-tok" || after.RuntimeModeCeiling != "full-access" {
+		t.Fatalf("startup ceiling probe clobbered renewed auth: got ceiling=%q tokenMatched=%v", after.RuntimeModeCeiling, after.Token == "fresh-full-access-tok")
+	}
 }

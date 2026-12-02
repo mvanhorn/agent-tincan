@@ -499,3 +499,84 @@ func TestExternalForwardSendsNewerGenerationWhenOnlySaveWasLeft(t *testing.T) {
 		t.Fatalf("newer generation forwards = %d, want 1", n)
 	}
 }
+
+func TestGiveUpExternalReplySkipsCrossRelayForward(t *testing.T) {
+	bridgeMesh := testrelay.New(t, relay.Config{})
+	t3Relay := bridgeMesh.JoinOnMachineOf(t, "muse", "t3")
+	wrongCodex := bridgeMesh.JoinOnMachineOf(t, "muse", "codex")
+
+	otherMesh := testrelay.New(t, relay.Config{})
+	otherCodex := otherMesh.JoinOnMachineOf(t, "muse", "codex")
+	otherGrok := otherMesh.Client(t, "grokbot")
+
+	fake := newFakeT3Server(t)
+	fake.setSendErr("thr-full", escalationDeniedText)
+	mcpCli, _ := NewMCPClient(fake.srv.URL, "tok", "0.35.2")
+
+	dir := t.TempDir()
+	routes := NewRouteStore(filepath.Join(dir, "t3-routes.json"))
+	otherCfgPath := filepath.Join(dir, "codex-other.json")
+	if err := client.SaveConfigTo(otherCfgPath, client.Config{Agent: "codex", Relay: otherCodex.Base()}); err != nil {
+		t.Fatal(err)
+	}
+	logs := &syncBuffer{}
+	br, err := NewBridge(Config{
+		Relay:          t3Relay,
+		T3:             mcpCli,
+		State:          NewStateStore(filepath.Join(dir, "t3-state.json")),
+		Routes:         routes,
+		OwnAgent:       "t3",
+		PollHold:       50 * time.Millisecond,
+		LateReplyGrace: 0,
+		Logger:         log.New(logs, "", 0),
+		ExternalRelayFactory: func(string) (ExternalReplyClient, error) {
+			return otherCodex, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	sent, err := otherCodex.Send(ctx, "grokbot", "check other relay", envelope.KindAsk, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := routes.RecordOutbound(OutboundRoute{
+		RequestID:     sent.ID,
+		ThreadID:      "thr-full",
+		ToAgent:       "grokbot",
+		FromAgent:     "codex",
+		FromConfig:    otherCfgPath,
+		PromptSnippet: "check other relay",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := otherGrok.Poll(ctx, 50*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := otherGrok.Claim(ctx, sent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := otherGrok.Reply(ctx, sent.ID, "Secret on other relay.", envelope.StatusAnswered); err != nil {
+		t.Fatal(err)
+	}
+
+	br.pollExternalRouteReplies(ctx)
+
+	// Route is marked undeliverable (stopped) with no cross-relay forward to wrongCodex.
+	rt, _, _ := routes.Lookup(sent.ID)
+	if !rt.Undeliverable || rt.ForwardPending {
+		t.Fatalf("expected undeliverable without forward_pending, got %+v", rt)
+	}
+	wrongIn, err := wrongCodex.Poll(ctx, 50*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := countForwards(wrongIn.Requests, "Secret on other relay."); n != 0 {
+		t.Fatalf("cross-relay forward leaked to wrong relay's codex (%d notifies)", n)
+	}
+	if !strings.Contains(logs.String(), "uses a different relay") {
+		t.Fatalf("expected cross-relay skip log, got:\n%s", logs.String())
+	}
+}
