@@ -48,7 +48,7 @@ func newHarness(t *testing.T, cfg Config) *harness {
 // newHarnessDir is newHarness with directory settings (admins are set here).
 func newHarnessDir(t *testing.T, cfg Config, dcfg identity.Config) *harness {
 	t.Helper()
-	st, err := store.Open(":memory:")
+	st, err := store.OpenTestFixture()
 	if err != nil {
 		t.Fatal(err)
 	}

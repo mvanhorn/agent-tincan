@@ -53,7 +53,7 @@ func NewWithIdentityStore(t *testing.T, cfg relay.Config, wrap func(identity.Sto
 
 func start(t *testing.T, cfg relay.Config, adminLogins []string, wrap func(identity.Store) identity.Store) *Mesh {
 	t.Helper()
-	st, err := store.Open(":memory:")
+	st, err := store.OpenTestFixture()
 	if err != nil {
 		t.Fatal(err)
 	}

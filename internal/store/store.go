@@ -114,16 +114,9 @@ func Open(path string) (*Store, error) {
 		// One shared in-memory database per Store.
 		dsn = "file:" + randomID() + "?mode=memory&cache=shared"
 	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := openSQLite(dsn)
 	if err != nil {
 		return nil, err
-	}
-	db.SetMaxOpenConns(1) // SQLite has one writer; serialize in-process
-	for _, pragma := range []string{"PRAGMA journal_mode=WAL", "PRAGMA busy_timeout=5000", "PRAGMA foreign_keys=ON"} {
-		if _, err := db.Exec(pragma); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("%s: %w", pragma, err)
-		}
 	}
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
@@ -319,6 +312,21 @@ func Open(path string) (*Store, error) {
 		}
 	}
 	return s, nil
+}
+
+func openSQLite(dsn string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1) // SQLite has one writer; serialize in-process
+	for _, pragma := range []string{"PRAGMA journal_mode=WAL", "PRAGMA busy_timeout=5000", "PRAGMA foreign_keys=ON"} {
+		if _, err := db.Exec(pragma); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("%s: %w", pragma, err)
+		}
+	}
+	return db, nil
 }
 
 // migrateIdempotencyKey adds a send's idempotency key and the digest of what
