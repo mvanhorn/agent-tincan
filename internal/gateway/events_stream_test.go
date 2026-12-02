@@ -5,16 +5,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/mvanhorn/agent-tincan/internal/envelope"
 	"github.com/mvanhorn/agent-tincan/internal/gateway"
 	"github.com/mvanhorn/agent-tincan/internal/identity"
+	"github.com/mvanhorn/agent-tincan/internal/mcpserver"
 	"github.com/mvanhorn/agent-tincan/internal/relay"
 	"github.com/mvanhorn/agent-tincan/internal/t3bridge"
 	"github.com/mvanhorn/agent-tincan/internal/wake"
@@ -597,4 +600,277 @@ func TestGatewayInteroperatesWithT3BridgeMCPClient(t *testing.T) {
 	if len(polled.Events) != 1 || polled.Cursor == "" {
 		t.Fatalf("PollEvents = %+v", polled)
 	}
+}
+
+func TestEventsStreamConcurrentPublishesPreserveOrder(t *testing.T) {
+	const (
+		workers   = 8
+		perWorker = 10
+		total     = workers * perWorker
+	)
+	e, hub := setupWithEventsOpts(t, gateway.EventHubOptions{
+		MaxEventLogPerAgent: total + 16,
+		StreamBufferSize:    total + 16,
+		MinHeartbeat:        5 * time.Second,
+	})
+	code, _, err := e.conn.Connect(t.Context(), "codex", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _ := e.login(t, code)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	resp, ch := openSSEStream(t, ctx, e.gw.URL+"/mcp", tok, 101, map[string]any{
+		"name":        "inbox.request",
+		"heartbeatMs": 5000,
+	})
+	defer resp.Body.Close()
+	waitSSE(t, ch, "notifications/events/active")
+
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Go(func() {
+			for i := range perWorker {
+				hub.Queued(t.Context(), envelope.Request{
+					ID:        fmt.Sprintf("req_w%d_%d", w, i),
+					From:      "muse",
+					To:        "codex",
+					Kind:      envelope.KindAsk,
+					Body:      "concurrent",
+					CreatedAt: time.Now(),
+				})
+			}
+		})
+	}
+	wg.Wait()
+
+	seenIDs := make(map[string]struct{}, total)
+	for seq := 1; seq <= total; seq++ {
+		ev := waitSSE(t, ch, "notifications/events/event")
+		wantCursor := fmt.Sprintf("c_%d", seq)
+		if ev.Params["cursor"] != wantCursor {
+			t.Fatalf("event #%d cursor = %v, want %s (out-of-order or skipped wake)", seq, ev.Params["cursor"], wantCursor)
+		}
+		reqID, _ := ev.Params["data"].(map[string]any)["request_id"].(string)
+		if _, dup := seenIDs[reqID]; dup {
+			t.Fatalf("duplicate request_id %q at seq %d", reqID, seq)
+		}
+		seenIDs[reqID] = struct{}{}
+	}
+	if len(seenIDs) != total {
+		t.Fatalf("received %d unique events, want %d", len(seenIDs), total)
+	}
+}
+
+type blockingSSERecorder struct {
+	*httptest.ResponseRecorder
+	mu         sync.Mutex
+	writes     int
+	blockOn    int
+	blockedCh  chan struct{}
+	releaseCh  chan struct{}
+	activeDone chan struct{}
+	activeOnce sync.Once
+	blockOnce  sync.Once
+}
+
+func (b *blockingSSERecorder) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	b.writes++
+	n := b.writes
+	b.mu.Unlock()
+
+	if n == b.blockOn {
+		b.blockOnce.Do(func() { close(b.blockedCh) })
+		<-b.releaseCh
+	}
+	return b.ResponseRecorder.Write(p)
+}
+
+func (b *blockingSSERecorder) Flush() {
+	b.ResponseRecorder.Flush()
+	if strings.Contains(b.Body.String(), "notifications/events/active") {
+		b.activeOnce.Do(func() { close(b.activeDone) })
+	}
+}
+
+func TestEventsStreamSlowConsumerOverflowTerminatesOnTruncation(t *testing.T) {
+	e, hub := setupWithEventsOpts(t, gateway.EventHubOptions{
+		MaxEventLogPerAgent: 3,
+		StreamBufferSize:    2,
+		MinHeartbeat:        5 * time.Second,
+	})
+	code, _, err := e.conn.Connect(t.Context(), "codex", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _ := e.login(t, code)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":77,"method":"events/stream","params":{"name":"inbox.request","heartbeatMs":5000}}`))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("MCP-Protocol-Version", "2026-07-28")
+
+	// Write #1 is notifications/events/active; block on Write #2 (event #1)
+	// while overflowing both the stream channel (size 2) and retained log (max 3).
+	rec := &blockingSSERecorder{
+		ResponseRecorder: httptest.NewRecorder(),
+		blockOn:          2,
+		blockedCh:        make(chan struct{}),
+		releaseCh:        make(chan struct{}),
+		activeDone:       make(chan struct{}),
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.g.Handler().ServeHTTP(rec, req)
+	}()
+
+	select {
+	case <-rec.activeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for notifications/events/active")
+	}
+
+	// Event 1 enters Write #2 and blocks before lastSentSeq advances or finishes.
+	hub.Queued(t.Context(), envelope.Request{
+		ID: "req_1", From: "muse", To: "codex", Kind: envelope.KindAsk, Body: "b", CreatedAt: time.Now(),
+	})
+	select {
+	case <-rec.blockedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow consumer write to block")
+	}
+
+	// Publish 6 more events (2..7): fills stream.ch (2,3), sets dropped on 4..7,
+	// and evicts 1..4 from gw_event_log (retained: 5,6,7; evicted_seq=4).
+	for i := 2; i <= 7; i++ {
+		hub.Queued(t.Context(), envelope.Request{
+			ID: fmt.Sprintf("req_%d", i), From: "muse", To: "codex", Kind: envelope.KindAsk, Body: "b", CreatedAt: time.Now(),
+		})
+	}
+	close(rec.releaseCh)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for truncated stream to terminate")
+	}
+
+	// Parse emitted SSE notifications and verify stream terminated with cursor_truncated
+	// without advancing past the lost gap (events 5..7 must NOT be silently emitted).
+	var notifs []sseNotification
+	for line := range strings.SplitSeq(rec.Body.String(), "\n") {
+		if after, ok := strings.CutPrefix(strings.TrimSuffix(line, "\r"), "data:"); ok {
+			var n sseNotification
+			if json.Unmarshal([]byte(strings.TrimSpace(after)), &n) == nil && n.Method != "" {
+				notifs = append(notifs, n)
+			}
+		}
+	}
+	var gotTerm *sseNotification
+	for i := range notifs {
+		n := notifs[i]
+		if n.Method == "notifications/events/event" {
+			reqID, _ := n.Params["data"].(map[string]any)["request_id"].(string)
+			if reqID != "req_1" {
+				t.Fatalf("stream emitted %s past lost gap instead of terminating: %+v", reqID, notifs)
+			}
+		}
+		if n.Method == "notifications/events/terminated" {
+			gotTerm = &notifs[i]
+		}
+	}
+	if gotTerm == nil {
+		t.Fatalf("expected notifications/events/terminated on catchup truncation, got: %+v", notifs)
+	}
+	if gotTerm.Params["reason"] != "cursor_truncated" {
+		t.Fatalf("terminated reason = %v, want cursor_truncated", gotTerm.Params["reason"])
+	}
+	errData, _ := gotTerm.Params["error"].(map[string]any)["data"].(map[string]any)
+	if errData["truncated"] != true || errData["cursor"] != "c_1" {
+		t.Fatalf("terminated error data = %+v, want truncated=true cursor=c_1", errData)
+	}
+
+	// Reconnecting/polling from c_1 reports truncated=true so the client reconciles.
+	resp, raw := postMCP(t, e.gw.URL+"/mcp", tok, map[string]string{"MCP-Protocol-Version": "2026-07-28"}, map[string]any{
+		"jsonrpc": "2.0", "id": 78, "method": "events/poll",
+		"params": map[string]any{"name": "inbox.request", "cursor": "c_1"},
+	})
+	pollRes := decodeMCPResponse(t, resp, raw)["result"].(map[string]any)
+	if pollRes["truncated"] != true {
+		t.Fatalf("reconnect poll from c_1 should report truncated=true: %+v", pollRes)
+	}
+}
+
+func TestReadEventsSnapshotConsistencyUnderConcurrentAppends(t *testing.T) {
+	_, hub := setupWithEventsOpts(t, gateway.EventHubOptions{
+		MaxEventLogPerAgent: 8,
+	})
+
+	var stop atomic.Bool
+	var writerWG sync.WaitGroup
+	writerWG.Go(func() {
+		for i := 1; i <= 150 && !stop.Load(); i++ {
+			hub.Queued(t.Context(), envelope.Request{
+				ID:        fmt.Sprintf("req_snap_%d", i),
+				From:      "muse",
+				To:        "codex",
+				Kind:      envelope.KindAsk,
+				Body:      "snapshot",
+				CreatedAt: time.Now(),
+			})
+		}
+	})
+
+	cursor := ""
+	for i := range 200 {
+		page, err := hub.PollEvents(t.Context(), "codex", "inbox.request", map[string]any{}, cursor, 0, 5)
+		if err != nil {
+			stop.Store(true)
+			writerWG.Wait()
+			t.Fatalf("PollEvents iter %d: %v", i, err)
+		}
+		nextSeq, err := mcpserver.ParseEventCursor(page.NextCursor)
+		if err != nil {
+			stop.Store(true)
+			writerWG.Wait()
+			t.Fatalf("invalid nextCursor %q: %v", page.NextCursor, err)
+		}
+		var prevSeq int64
+		for _, ev := range page.Events {
+			if ev.Seq <= prevSeq {
+				stop.Store(true)
+				writerWG.Wait()
+				t.Fatalf("non-monotonic event seq %d after %d", ev.Seq, prevSeq)
+			}
+			if ev.Seq > page.MaxSeq || ev.Seq > nextSeq {
+				stop.Store(true)
+				writerWG.Wait()
+				t.Fatalf("poll cursor fell behind returned event: ev.Seq=%d maxSeq=%d nextCursor=%s", ev.Seq, page.MaxSeq, page.NextCursor)
+			}
+			prevSeq = ev.Seq
+		}
+		if cursor != "" && !page.Truncated {
+			reqSeq, _ := mcpserver.ParseEventCursor(cursor)
+			if len(page.Events) > 0 && page.Events[0].Seq != reqSeq+1 {
+				stop.Store(true)
+				writerWG.Wait()
+				t.Fatalf("unreported gap: cursor=%s first returned seq=%d (truncated=false)", cursor, page.Events[0].Seq)
+			}
+			if !page.HasMore && page.MaxSeq > reqSeq && len(page.Events) != int(page.MaxSeq-reqSeq) {
+				stop.Store(true)
+				writerWG.Wait()
+				t.Fatalf("unreported eviction: cursor=%s maxSeq=%d got %d events (truncated=false)", cursor, page.MaxSeq, len(page.Events))
+			}
+		}
+		cursor = page.NextCursor
+	}
+	stop.Store(true)
+	writerWG.Wait()
 }

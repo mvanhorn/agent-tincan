@@ -43,13 +43,14 @@ type EventPeeker interface {
 
 // EventsTransportOptions configures stdio SEP-3415 event serving.
 type EventsTransportOptions struct {
-	Version       string
-	PollHold      time.Duration
-	RecheckDelay  time.Duration
-	MinHeartbeat  time.Duration
-	MaxLogSize    int
-	Now           func() time.Time
-	PingResponder client.PingResponder
+	Version          string
+	PollHold         time.Duration
+	RecheckDelay     time.Duration
+	MinHeartbeat     time.Duration
+	MaxLogSize       int
+	StreamBufferSize int
+	Now              func() time.Time
+	PingResponder    client.PingResponder
 }
 
 // EventsTransport wraps a stdio (or in-memory) MCP transport to advertise and
@@ -97,6 +98,10 @@ func (t *EventsTransport) Connect(ctx context.Context) (mcp.Connection, error) {
 	if maxLog <= 0 {
 		maxLog = defaultStdioEventLogSize
 	}
+	streamBufSize := t.Opts.StreamBufferSize
+	if streamBufSize <= 0 {
+		streamBufSize = stdioStreamBufSize
+	}
 	connCtx, cancel := context.WithCancel(context.Background())
 	return &eventsConn{
 		inner:           innerConn,
@@ -107,7 +112,7 @@ func (t *EventsTransport) Connect(ctx context.Context) (mcp.Connection, error) {
 		recheckDelay:    recheck,
 		minHeartbeat:    minHB,
 		now:             nowFn,
-		ring:            newStdioEventRing(maxLog, nowFn),
+		ring:            newStdioEventRing(maxLog, streamBufSize, nowFn),
 		pendingInit:     map[string]string{},
 		pendingDiscover: map[string]struct{}{},
 		activeStreams:   map[string]context.CancelFunc{},
@@ -125,45 +130,47 @@ type stdioEventStream struct {
 }
 
 type stdioEventRing struct {
-	mu         sync.Mutex
-	maxSize    int
-	now        func() time.Time
-	evictedSeq int64
-	maxSeq     int64
-	entries    []EventRecord
-	seen       map[string]struct{}
-	streams    map[*stdioEventStream]struct{}
+	mu            sync.Mutex
+	maxSize       int
+	streamBufSize int
+	now           func() time.Time
+	evictedSeq    int64
+	maxSeq        int64
+	entries       []EventRecord
+	seen          map[string]struct{}
+	streams       map[*stdioEventStream]struct{}
 }
 
-func newStdioEventRing(maxSize int, now func() time.Time) *stdioEventRing {
+func newStdioEventRing(maxSize, streamBufSize int, now func() time.Time) *stdioEventRing {
+	if streamBufSize <= 0 {
+		streamBufSize = stdioStreamBufSize
+	}
 	return &stdioEventRing{
-		maxSize: maxSize,
-		now:     now,
-		seen:    map[string]struct{}{},
-		streams: map[*stdioEventStream]struct{}{},
+		maxSize:       maxSize,
+		streamBufSize: streamBufSize,
+		now:           now,
+		seen:          map[string]struct{}{},
+		streams:       map[*stdioEventStream]struct{}{},
 	}
 }
 
-func (r *stdioEventRing) headSeq() int64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.maxSeq
-}
-
-func (r *stdioEventRing) registerStream(eventName string, filters map[string]any) (*stdioEventStream, error) {
+// registerStream registers a live stream and atomically captures the ring's
+// current head sequence under the same lock so events ingested by a newly
+// started poller before runStream begins executing are never discarded.
+func (r *stdioEventRing) registerStream(eventName string, filters map[string]any) (*stdioEventStream, int64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(r.streams) >= maxStdioStreams {
-		return nil, errors.New("too many active event streams")
+		return nil, 0, errors.New("too many active event streams")
 	}
 	s := &stdioEventStream{
 		id:        NewEventID("stm_"),
 		eventName: eventName,
 		filters:   filters,
-		ch:        make(chan EventRecord, stdioStreamBufSize),
+		ch:        make(chan EventRecord, r.streamBufSize),
 	}
 	r.streams[s] = struct{}{}
-	return s, nil
+	return s, r.maxSeq, nil
 }
 
 func (r *stdioEventRing) unregisterStream(s *stdioEventStream) {
@@ -736,7 +743,7 @@ func (c *eventsConn) handleStream(ctx context.Context, req *jsonrpc.Request) {
 		}
 	}
 
-	stream, err := c.ring.registerStream(eventName, filters)
+	stream, startHead, err := c.ring.registerStream(eventName, filters)
 	if err != nil {
 		_ = c.writeError(ctx, req.ID, rpcEventSubscriptionLimited, err.Error())
 		return
@@ -759,8 +766,9 @@ func (c *eventsConn) handleStream(ctx context.Context, req *jsonrpc.Request) {
 	}
 	subMeta := map[string]any{EventsSubscriptionIDMetaKey: subID}
 
-	// Start the relay peek loop AFTER registering the stream so waiting items
-	// observed by the initial peek are pushed live to this stream.
+	// Start the relay peek loop AFTER registering the stream and capturing
+	// startHead so waiting items observed by the first peek have seq > startHead
+	// and are guaranteed to be pushed live to this stream.
 	c.startPolling()
 
 	c.wg.Go(func() {
@@ -773,18 +781,17 @@ func (c *eventsConn) handleStream(ctx context.Context, req *jsonrpc.Request) {
 				c.stateMu.Unlock()
 			}
 		}()
-		c.runStream(streamCtx, stream, subMeta, eventName, filters, cursor, time.Duration(p.MaxAgeMs)*time.Millisecond, heartbeatMs)
+		c.runStream(streamCtx, stream, startHead, subMeta, eventName, filters, cursor, time.Duration(p.MaxAgeMs)*time.Millisecond, heartbeatMs)
 	})
 }
 
-func (c *eventsConn) runStream(ctx context.Context, stream *stdioEventStream, subMeta map[string]any, eventName string, filters map[string]any, cursor string, maxAge time.Duration, heartbeatMs int) {
+func (c *eventsConn) runStream(ctx context.Context, stream *stdioEventStream, startHead int64, subMeta map[string]any, eventName string, filters map[string]any, cursor string, maxAge time.Duration, heartbeatMs int) {
 	var lastSentSeq int64
 	if cursor == "" {
-		head := c.ring.headSeq()
-		lastSentSeq = head
+		lastSentSeq = startHead
 		if err := c.writeNotification(ctx, "notifications/events/active", map[string]any{
 			"_meta":       subMeta,
-			"cursor":      FormatEventCursor(head),
+			"cursor":      FormatEventCursor(startHead),
 			"truncated":   false,
 			"heartbeatMs": heartbeatMs,
 		}); err != nil {
@@ -829,7 +836,19 @@ func (c *eventsConn) runStream(ctx context.Context, stream *stdioEventStream, su
 			return
 		case ev := <-stream.ch:
 			if stream.dropped.Swap(false) {
-				if catchup, err := c.ring.readEvents(eventName, filters, FormatEventCursor(lastSentSeq), 0, c.ring.maxSize); err == nil {
+				for {
+					catchup, err := c.ring.readEvents(eventName, filters, FormatEventCursor(lastSentSeq), 0, c.ring.maxSize)
+					if err != nil {
+						_ = c.writeNotification(ctx, "notifications/events/terminated", stdioTerminatedParams(subMeta, "catchup_failed", FormatEventCursor(lastSentSeq), false))
+						return
+					}
+					if catchup.Truncated {
+						// Do not silently advance lastSentSeq past evicted events:
+						// terminate so the client reconciles via check_inbox or
+						// reconnects from its last cursor (receiving truncated=true).
+						_ = c.writeNotification(ctx, "notifications/events/terminated", stdioTerminatedParams(subMeta, "cursor_truncated", FormatEventCursor(lastSentSeq), true))
+						return
+					}
 					for _, cev := range catchup.Events {
 						if cev.Seq <= lastSentSeq {
 							continue
@@ -841,8 +860,11 @@ func (c *eventsConn) runStream(ctx context.Context, stream *stdioEventStream, su
 						}
 						lastSentSeq = cev.Seq
 					}
-					if catchup.MaxSeq > lastSentSeq {
-						lastSentSeq = catchup.MaxSeq
+					if !catchup.HasMore {
+						if catchup.MaxSeq > lastSentSeq {
+							lastSentSeq = catchup.MaxSeq
+						}
+						break
 					}
 				}
 			}
@@ -863,6 +885,27 @@ func (c *eventsConn) runStream(ctx context.Context, stream *stdioEventStream, su
 				return
 			}
 		}
+	}
+}
+
+func stdioTerminatedParams(subMeta map[string]any, reason, cursor string, truncated bool) map[string]any {
+	data := map[string]any{
+		"reason": reason,
+		"cursor": cursor,
+	}
+	msg := "event stream terminated: " + reason
+	if truncated {
+		data["truncated"] = true
+		msg = "event stream fell behind retained log (cursor truncated); reconnect or call check_inbox"
+	}
+	return map[string]any{
+		"_meta":  subMeta,
+		"reason": reason,
+		"error": map[string]any{
+			"code":    rpcEventSubscriptionEnded,
+			"message": msg,
+			"data":    data,
+		},
 	}
 }
 

@@ -862,7 +862,7 @@ func (g *Gateway) handleEventsStream(w http.ResponseWriter, r *http.Request, id,
 			return
 		}
 	} else {
-		page, err := g.events.PollEvents(r.Context(), agent, eventName, filters, cursor, time.Duration(p.MaxAgeMs)*time.Millisecond, MaxEventLogPerAgent)
+		page, err := g.events.PollEvents(r.Context(), agent, eventName, filters, cursor, time.Duration(p.MaxAgeMs)*time.Millisecond, g.events.maxEventLog())
 		if err != nil {
 			_ = writeSSENotification(w, rc, "notifications/events/terminated", terminatedParams(subMeta, "internal_error"))
 			return
@@ -902,8 +902,26 @@ func (g *Gateway) handleEventsStream(w http.ResponseWriter, r *http.Request, id,
 			return
 		case ev := <-stream.ch:
 			if stream.dropped.Swap(false) {
-				catchup, cerr := g.events.PollEvents(r.Context(), agent, eventName, filters, mcpserver.FormatEventCursor(lastSentSeq), 0, MaxEventLogPerAgent)
-				if cerr == nil {
+				for {
+					catchup, cerr := g.events.PollEvents(r.Context(), agent, eventName, filters, mcpserver.FormatEventCursor(lastSentSeq), 0, g.events.maxEventLog())
+					if cerr != nil {
+						_ = writeSSENotification(w, rc, "notifications/events/terminated", terminatedWithDataParams(subMeta, "catchup_failed", map[string]any{
+							"reason": "catchup_failed",
+							"cursor": mcpserver.FormatEventCursor(lastSentSeq),
+						}))
+						return
+					}
+					if catchup.Truncated {
+						// Do not silently advance lastSentSeq past evicted events:
+						// terminate so the client reconciles via check_inbox or
+						// reconnects from its last cursor (receiving truncated=true).
+						_ = writeSSENotification(w, rc, "notifications/events/terminated", terminatedWithDataParams(subMeta, "cursor_truncated", map[string]any{
+							"reason":    "cursor_truncated",
+							"truncated": true,
+							"cursor":    mcpserver.FormatEventCursor(lastSentSeq),
+						}))
+						return
+					}
 					for _, cev := range catchup.Events {
 						if cev.Seq <= lastSentSeq {
 							continue
@@ -913,8 +931,11 @@ func (g *Gateway) handleEventsStream(w http.ResponseWriter, r *http.Request, id,
 						}
 						lastSentSeq = cev.Seq
 					}
-					if catchup.MaxSeq > lastSentSeq {
-						lastSentSeq = catchup.MaxSeq
+					if !catchup.HasMore {
+						if catchup.MaxSeq > lastSentSeq {
+							lastSentSeq = catchup.MaxSeq
+						}
+						break
 					}
 				}
 			}
@@ -959,16 +980,27 @@ func eventNotificationParams(subMeta map[string]any, ev mcpserver.EventRecord) m
 }
 
 func terminatedParams(subMeta map[string]any, reason string) map[string]any {
+	return terminatedWithDataParams(subMeta, reason, map[string]any{"reason": reason})
+}
+
+func terminatedWithDataParams(subMeta map[string]any, reason string, data map[string]any) map[string]any {
 	if reason == "" {
 		reason = "terminated"
+	}
+	if data == nil {
+		data = map[string]any{"reason": reason}
+	}
+	msg := "event stream terminated: " + reason
+	if reason == "cursor_truncated" {
+		msg = "event stream fell behind retained log (cursor truncated); reconnect or call check_inbox"
 	}
 	return map[string]any{
 		"_meta":  subMeta,
 		"reason": reason,
 		"error": map[string]any{
 			"code":    rpcEventSubscriptionNotFound,
-			"message": "event stream terminated: " + reason,
-			"data":    map[string]any{"reason": reason},
+			"message": msg,
+			"data":    data,
 		},
 	}
 }

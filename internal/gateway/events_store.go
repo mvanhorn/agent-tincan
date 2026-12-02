@@ -1019,8 +1019,14 @@ func (s *EventStore) ReadEvents(ctx context.Context, agent, eventName string, fi
 		limit = maxCap
 	}
 
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return mcpserver.EventPage{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var evictedSeq, maxSeq int64
-	err := s.db.QueryRowContext(ctx,
+	err = tx.QueryRowContext(ctx,
 		`SELECT evicted_seq, max_seq FROM gw_event_cursors WHERE agent = ?`,
 		agent,
 	).Scan(&evictedSeq, &maxSeq)
@@ -1052,12 +1058,12 @@ func (s *EventStore) ReadEvents(ctx context.Context, agent, eventName string, fi
 		afterSeq = evictedSeq
 	}
 
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := tx.QueryContext(ctx,
 		`SELECT seq, event_id, event_name, request_id, urgent, data_json, created_at
 		 FROM gw_event_log
-		 WHERE agent = ? AND seq > ?
+		 WHERE agent = ? AND seq > ? AND seq <= ?
 		 ORDER BY seq ASC`,
-		agent, afterSeq,
+		agent, afterSeq, maxSeq,
 	)
 	if err != nil {
 		return mcpserver.EventPage{}, err

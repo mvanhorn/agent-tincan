@@ -876,7 +876,7 @@ See the [trust model](docs/trust-model.md#per-request-workers) for what this mod
 | Muse-style proxy-only sandbox | `proxy-sandbox` | wait | [proxy-sandbox.md](docs/adapters/proxy-sandbox.md) |
 | Claude Code | `claude-code` | channel (or command) | [claude-code.md](docs/adapters/claude-code.md) |
 | OpenAI Codex CLI | `codex` | command (or `mcp-events`) | [codex.md](docs/adapters/codex.md) |
-| OpenCode (v2.4+) | `opencode` | `mcp-events` (stdio or `/mcp`) | [opencode.md](docs/adapters/opencode.md) |
+| OpenCode (v2.4+) | `generic` | `mcp-events` (stdio or `/mcp`) | [opencode.md](docs/adapters/opencode.md) |
 | Gemini through Antigravity CLI or Gemini CLI | `gemini-cli` | command | [gemini-cli.md](docs/adapters/gemini-cli.md) |
 | xAI Grok Build CLI | `grok-cli` | command | [grok-cli.md](docs/adapters/grok-cli.md) |
 | GitHub Copilot CLI | `copilot-cli` | command | [copilot-cli.md](docs/adapters/copilot-cli.md) |

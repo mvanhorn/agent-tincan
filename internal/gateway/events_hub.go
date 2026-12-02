@@ -60,6 +60,7 @@ type EventHubOptions struct {
 	VerifyTimeout          time.Duration
 	DeliverTimeout         time.Duration
 	MaxEventLogPerAgent    int
+	StreamBufferSize       int
 	MinHeartbeat           time.Duration
 }
 
@@ -92,11 +93,15 @@ type EventHub struct {
 	pollInterval           time.Duration
 	sweepInterval          time.Duration
 	minHeartbeat           time.Duration
+	streamBufSize          int
 
 	clientMu      sync.RWMutex
 	validateURL   func(string) (*url.URL, error)
 	verifyClient  *http.Client
 	deliverClient *http.Client
+
+	publishMu  sync.Mutex
+	agentLocks map[string]*sync.Mutex
 
 	streamMu sync.RWMutex
 	streams  map[string]map[*eventStream]struct{}
@@ -137,6 +142,10 @@ func NewEventHub(db *sql.DB, opts EventHubOptions) (*EventHub, error) {
 	minHeartbeat := opts.MinHeartbeat
 	if minHeartbeat <= 0 {
 		minHeartbeat = time.Duration(mcpserver.MinEventHeartbeatMs) * time.Millisecond
+	}
+	streamBufSize := opts.StreamBufferSize
+	if streamBufSize <= 0 {
+		streamBufSize = streamChannelBuffer
 	}
 	maxPerHour := opts.MaxPerHour
 	if maxPerHour <= 0 {
@@ -180,9 +189,11 @@ func NewEventHub(db *sql.DB, opts EventHubOptions) (*EventHub, error) {
 		pollInterval:           pollInterval,
 		sweepInterval:          sweepInterval,
 		minHeartbeat:           minHeartbeat,
+		streamBufSize:          streamBufSize,
 		validateURL:            ValidateCallbackURL,
 		verifyClient:           SafeWebhookClient(verifyTimeout),
 		deliverClient:          SafeWebhookClient(deliverTimeout),
+		agentLocks:             map[string]*sync.Mutex{},
 		streams:                map[string]map[*eventStream]struct{}{},
 		sentTimes:              map[string][]time.Time{},
 		inflightSubs:           map[string]struct{}{},
@@ -282,11 +293,45 @@ func (h *EventHub) registerStream(agent, clientID, eventName string, filters map
 		eventName: eventName,
 		filters:   filters,
 		createdAt: h.now().UTC(),
-		ch:        make(chan mcpserver.EventRecord, streamChannelBuffer),
+		ch:        make(chan mcpserver.EventRecord, h.streamBufSize),
 		termCh:    make(chan string, 1),
 	}
 	set[s] = struct{}{}
 	return s, nil
+}
+
+func (h *EventHub) agentPublishMu(agent string) *sync.Mutex {
+	h.publishMu.Lock()
+	mu := h.agentLocks[agent]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		h.agentLocks[agent] = mu
+	}
+	h.publishMu.Unlock()
+	return mu
+}
+
+// appendAndBroadcast serializes sequence assignment (AppendEvent) and live
+// stream fanout (broadcastEvent) per agent so concurrent callbacks for the
+// same agent always deliver events in strict monotonic sequence order.
+// Lock order: agentPublishMu -> store.db / streamMu (never reversed).
+func (h *EventHub) appendAndBroadcast(ctx context.Context, agent string, rec mcpserver.EventRecord) {
+	mu := h.agentPublishMu(agent)
+	mu.Lock()
+	defer mu.Unlock()
+	recorded, err := h.store.AppendEvent(ctx, agent, rec)
+	if err != nil {
+		log.Printf("gateway events: log %s for %s: %v", rec.Name, agent, err)
+		return
+	}
+	h.broadcastEvent(agent, recorded)
+}
+
+func (h *EventHub) maxEventLog() int {
+	if h.store != nil && h.store.maxLogPerAgent > 0 {
+		return h.store.maxLogPerAgent
+	}
+	return MaxEventLogPerAgent
 }
 
 func (h *EventHub) unregisterStream(s *eventStream) {
@@ -382,17 +427,13 @@ func (h *EventHub) Replied(ctx context.Context, req envelope.Request) {
 	}
 	now := h.now().UTC()
 	data := mcpserver.BuildRequestRepliedData(req.ID, req.To, status, now)
-	if rec, err := h.store.AppendEvent(ctx, req.From, mcpserver.EventRecord{
+	h.appendAndBroadcast(ctx, req.From, mcpserver.EventRecord{
 		EventID:   newEventID("evt_"),
 		Name:      EventRequestReplied,
 		RequestID: req.ID,
 		Timestamp: now,
 		Data:      data,
-	}); err != nil {
-		log.Printf("gateway events: log %s for %s: %v", EventRequestReplied, req.From, err)
-	} else {
-		h.broadcastEvent(req.From, rec)
-	}
+	})
 
 	subs, err := h.store.ActiveSubscriptionsForEvent(ctx, req.From, EventRequestReplied)
 	if err != nil || len(subs) == 0 {
@@ -430,17 +471,13 @@ func (h *EventHub) NeedsInput(ctx context.Context, req envelope.Request) {
 	}
 	now := h.now().UTC()
 	data := mcpserver.BuildRequestNeedsInputData(req.ID, req.To, now)
-	if rec, err := h.store.AppendEvent(ctx, req.From, mcpserver.EventRecord{
+	h.appendAndBroadcast(ctx, req.From, mcpserver.EventRecord{
 		EventID:   newEventID("evt_"),
 		Name:      EventRequestNeedsInput,
 		RequestID: req.ID,
 		Timestamp: now,
 		Data:      data,
-	}); err != nil {
-		log.Printf("gateway events: log %s for %s: %v", EventRequestNeedsInput, req.From, err)
-	} else {
-		h.broadcastEvent(req.From, rec)
-	}
+	})
 
 	subs, err := h.store.ActiveSubscriptionsForEvent(ctx, req.From, EventRequestNeedsInput)
 	if err != nil || len(subs) == 0 {
@@ -495,18 +532,14 @@ func (h *EventHub) enqueueInboxRequest(ctx context.Context, req envelope.Request
 		}
 	}
 	data := mcpserver.BuildInboxRequestData(req.ID, req.From, kind, req.Urgent, queuedCount, queuedAt)
-	if rec, err := h.store.AppendEvent(ctx, req.To, mcpserver.EventRecord{
+	h.appendAndBroadcast(ctx, req.To, mcpserver.EventRecord{
 		EventID:   newEventID("evt_"),
 		Name:      EventInboxRequest,
 		RequestID: req.ID,
 		Urgent:    req.Urgent,
 		Timestamp: now,
 		Data:      data,
-	}); err != nil {
-		log.Printf("gateway events: log %s for %s: %v", EventInboxRequest, req.To, err)
-	} else {
-		h.broadcastEvent(req.To, rec)
-	}
+	})
 
 	subs, err := h.store.ActiveSubscriptionsForEvent(ctx, req.To, EventInboxRequest)
 	if err != nil || len(subs) == 0 {
@@ -563,8 +596,11 @@ func (h *EventHub) TerminateAgent(ctx context.Context, agent, reason string) {
 	if h == nil || agent == "" {
 		return
 	}
+	mu := h.agentPublishMu(agent)
+	mu.Lock()
 	h.terminateAgentStreams(agent, reason)
 	subs, err := h.store.DeleteAgentSubscriptions(ctx, agent)
+	mu.Unlock()
 	if err != nil {
 		log.Printf("gateway events: delete subscriptions for %s: %v", agent, err)
 		return

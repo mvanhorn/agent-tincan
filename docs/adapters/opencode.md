@@ -7,7 +7,7 @@ OpenCode (v2.4+) supports MCP `2026-07-28` (`server/discover`) and SEP-3415 MCP 
 On an admin device:
 
 ```bash
-tincan invite opencode --kind opencode
+tincan invite opencode --kind generic
 ```
 
 On the OpenCode machine, using a dedicated config path so it never collides with other local agents:
