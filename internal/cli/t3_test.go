@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -486,5 +487,185 @@ func TestT3BridgeRoutesPathFallsBackToDefaultT3DirForOSConfig(t *testing.T) {
 	// An unrelated custom config directory must NOT fall back to ~/.config/tincan.
 	if gotOther, okOther := t3BridgeRoutesPath(filepath.Join(otherDir, "custom.json"), cfg); okOther {
 		t.Fatalf("unrelated dir should not fall back to default t3 dir, got %q", gotOther)
+	}
+}
+
+func TestResolveT3ConfigPathGuardAgainstStrayEnv(t *testing.T) {
+	base := t.TempDir()
+	t3Dir := filepath.Join(base, ".config", "tincan")
+	if err := os.MkdirAll(t3Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t3Cfg := filepath.Join(t3Dir, "t3.json")
+	codexCfg := filepath.Join(t3Dir, "codex.json")
+	customT3Cfg := filepath.Join(base, "t3-work.json")
+	if err := client.SaveConfigTo(t3Cfg, client.Config{Agent: "t3", Relay: "http://relay"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SaveConfigTo(codexCfg, client.Config{Agent: "codex", Relay: "http://relay"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SaveConfigTo(customT3Cfg, client.Config{Agent: "t3-work", Relay: "http://relay"}); err != nil {
+		t.Fatal(err)
+	}
+
+	origT3 := defaultT3ConfigDirFunc
+	defaultT3ConfigDirFunc = func() string { return t3Dir }
+	t.Cleanup(func() { defaultT3ConfigDirFunc = origT3 })
+
+	// TINCAN_CONFIG pointing to a standalone teammate falls back to ~/.config/tincan/t3.json.
+	t.Setenv("TINCAN_CONFIG", codexCfg)
+	got, note := resolveT3ConfigPathWithNote("")
+	if cleanAbsPath(got) != cleanAbsPath(t3Cfg) || note == "" {
+		t.Fatalf("resolveT3ConfigPathWithNote(stray codex env) = (%q, %q), want (%q, non-empty note)", got, note, t3Cfg)
+	}
+
+	// Explicit --config always wins even when pointing to a non-t3 teammate.
+	gotFlag, noteFlag := resolveT3ConfigPathWithNote(codexCfg)
+	if cleanAbsPath(gotFlag) != cleanAbsPath(codexCfg) || noteFlag != "" {
+		t.Fatalf("resolveT3ConfigPathWithNote(explicit flag) = (%q, %q), want (%q, \"\")", gotFlag, noteFlag, codexCfg)
+	}
+
+	// Custom t3-* teammate via TINCAN_CONFIG is preserved.
+	t.Setenv("TINCAN_CONFIG", customT3Cfg)
+	gotCustom, noteCustom := resolveT3ConfigPathWithNote("")
+	if cleanAbsPath(gotCustom) != cleanAbsPath(customT3Cfg) || noteCustom != "" {
+		t.Fatalf("resolveT3ConfigPathWithNote(custom t3 env) = (%q, %q), want (%q, \"\")", gotCustom, noteCustom, customT3Cfg)
+	}
+}
+
+func TestResolveT3RuntimeModeAndRequiredModeFlags(t *testing.T) {
+	if got, err := resolveT3RuntimeModeFlags("yolo", false, "full-access"); err != nil || got != "full-access" {
+		t.Fatalf("resolveT3RuntimeModeFlags(yolo) = (%q, %v)", got, err)
+	}
+	if got, err := resolveT3RuntimeModeFlags("supervised", false, "full-access"); err != nil || got != "approval-required" {
+		t.Fatalf("resolveT3RuntimeModeFlags(supervised) = (%q, %v)", got, err)
+	}
+	if got, err := resolveT3RuntimeModeFlags("full-access", true, "full-access"); err != nil || got != "full-access" {
+		t.Fatalf("resolveT3RuntimeModeFlags(full-access, yolo=true) = (%q, %v)", got, err)
+	}
+	if _, err := resolveT3RuntimeModeFlags("supervised", true, "full-access"); err == nil {
+		t.Fatal("expected error combining --yolo with --runtime-mode supervised")
+	}
+
+	if got, err := resolveT3RequiredModeFlags("", true); err != nil || got != "full-access" {
+		t.Fatalf("resolveT3RequiredModeFlags(fullAccess=true) = (%q, %v)", got, err)
+	}
+	if got, err := resolveT3RequiredModeFlags("yolo", false); err != nil || got != "full-access" {
+		t.Fatalf("resolveT3RequiredModeFlags(yolo) = (%q, %v)", got, err)
+	}
+	if _, err := resolveT3RequiredModeFlags("inherit", false); err == nil {
+		t.Fatal("expected error for --require-mode inherit")
+	}
+	if _, err := resolveT3RequiredModeFlags("supervised", true); err == nil {
+		t.Fatal("expected error combining --full-access with --require-mode supervised")
+	}
+}
+
+func TestT3AuthRequireFullAccessAndAutoRestart(t *testing.T) {
+	var currentCeiling string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("MCP-Method") == "tools/call" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result": map[string]any{
+					"isError":           false,
+					"structuredContent": map[string]any{"runtimeMode": currentCeiling, "providers": []any{}},
+				},
+			})
+			return
+		}
+		events := make([]map[string]any, 0, len(t3bridge.WatchedMilestoneEvents))
+		for _, name := range t3bridge.WatchedMilestoneEvents {
+			events = append(events, map[string]any{"name": name})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result": map[string]any{
+				"_meta":  map[string]any{"io.modelcontextprotocol/serverInfo": map[string]any{"name": "T3 Code", "version": "0.1.14"}},
+				"events": events,
+			},
+		})
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "t3.json")
+	if err := client.SaveConfigTo(cfgPath, client.Config{Agent: "t3", Relay: "http://relay"}); err != nil {
+		t.Fatal(err)
+	}
+	tokFile := filepath.Join(dir, "tok.txt")
+	if err := os.WriteFile(tokFile, []byte("test-bearer-tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	authPath := t3bridge.AuthPathForConfig(cfgPath)
+
+	restartCalls := 0
+	origRestarter := t3ServiceRestarter
+	t3ServiceRestarter = func(_ context.Context, gotCfg string) (bool, string, error) {
+		restartCalls++
+		if cleanAbsPath(gotCfg) != cleanAbsPath(cfgPath) {
+			t.Errorf("restarter got cfgPath=%q, want %q", gotCfg, cfgPath)
+		}
+		return true, "Restarted com.agenttincan.t3 so the new credentials take effect immediately.", nil
+	}
+	t.Cleanup(func() { t3ServiceRestarter = origRestarter })
+
+	// 1. Clamped token with --full-access fails without writing t3-auth.json or restarting.
+	currentCeiling = "approval-required"
+	cmd1 := t3AuthCmd()
+	var out1 bytes.Buffer
+	cmd1.SetOut(&out1)
+	cmd1.SetErr(&out1)
+	cmd1.SetArgs([]string{"--config", cfgPath, "--t3-url", srv.URL, "--token-file", tokFile, "--full-access"})
+	err := cmd1.ExecuteContext(t.Context())
+	if err == nil || !strings.Contains(err.Error(), `narrower than required "full-access"`) {
+		t.Fatalf("expected ceiling mismatch error, got err=%v output=%q", err, out1.String())
+	}
+	if _, statErr := os.Stat(authPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected %s not to be written on failed --full-access check, statErr=%v", authPath, statErr)
+	}
+	if restartCalls != 0 {
+		t.Fatalf("expected 0 restarts on failed auth, got %d", restartCalls)
+	}
+
+	// 2. Full-access token with --yolo saves credentials and restarts the service.
+	currentCeiling = "full-access"
+	cmd2 := t3AuthCmd()
+	var out2 bytes.Buffer
+	cmd2.SetOut(&out2)
+	cmd2.SetErr(&out2)
+	cmd2.SetArgs([]string{"--config", cfgPath, "--t3-url", srv.URL, "--token-file", tokFile, "--yolo"})
+	if err := cmd2.ExecuteContext(t.Context()); err != nil {
+		t.Fatalf("expected --yolo auth to succeed: %v\n%s", err, out2.String())
+	}
+	saved, err := t3bridge.LoadAuth(authPath)
+	if err != nil || saved.RuntimeModeCeiling != "full-access" {
+		t.Fatalf("saved auth = (%+v, %v), want ceiling full-access", saved, err)
+	}
+	if restartCalls != 1 {
+		t.Fatalf("expected 1 service restart after saving auth, got %d", restartCalls)
+	}
+	if !strings.Contains(out2.String(), "Restarted com.agenttincan.t3") {
+		t.Fatalf("expected restart confirmation in output: %q", out2.String())
+	}
+
+	// 3. --no-restart skips restarting the service.
+	cmd3 := t3AuthCmd()
+	var out3 bytes.Buffer
+	cmd3.SetOut(&out3)
+	cmd3.SetErr(&out3)
+	cmd3.SetArgs([]string{"--config", cfgPath, "--t3-url", srv.URL, "--token-file", tokFile, "--full-access", "--no-restart"})
+	if err := cmd3.ExecuteContext(t.Context()); err != nil {
+		t.Fatalf("expected --no-restart auth to succeed: %v", err)
+	}
+	if restartCalls != 1 {
+		t.Fatalf("expected --no-restart not to restart service, got %d calls", restartCalls)
 	}
 }

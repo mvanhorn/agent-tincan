@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -15,6 +18,66 @@ import (
 )
 
 const t3ServiceLabel = "com.agenttincan.t3"
+
+// Test hook so unit tests never kickstart the host's launchd/systemd service.
+var t3ServiceRestarter = restartT3ServiceIfRunning
+
+func restartT3ServiceIfRunning(ctx context.Context, cfgPath string) (bool, string, error) {
+	absCfg := cleanAbsPath(cfgPath)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false, "", nil
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		l := launchctl{uid: os.Getuid()}
+		if !l.Loaded(t3ServiceLabel) {
+			return false, "", nil
+		}
+		plistPath := filepath.Join(home, "Library", "LaunchAgents", t3ServiceLabel+".plist")
+		raw, err := os.ReadFile(plistPath)
+		if err != nil || (absCfg != "" && !strings.Contains(string(raw), xmlText(absCfg))) {
+			return false, "", nil
+		}
+		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		target := l.target(t3ServiceLabel)
+		if out, err := exec.CommandContext(rctx, "/bin/launchctl", "kickstart", "-k", target).CombinedOutput(); err != nil {
+			hint := fmt.Sprintf("Run `launchctl kickstart -k %s` to reload it.", target)
+			msg := strings.TrimSpace(string(out))
+			if msg != "" {
+				return false, hint, fmt.Errorf("%v: %s", err, msg)
+			}
+			return false, hint, err
+		}
+		return true, fmt.Sprintf("Restarted %s so the new credentials take effect immediately.", t3ServiceLabel), nil
+	case "linux":
+		unitPath := filepath.Join(home, ".config", "systemd", "user", "tincan-t3.service")
+		raw, err := os.ReadFile(unitPath)
+		if err != nil || (absCfg != "" && !strings.Contains(string(raw), absCfg)) {
+			return false, "", nil
+		}
+		checkCtx, cancelCheck := context.WithTimeout(ctx, 3*time.Second)
+		active := exec.CommandContext(checkCtx, "systemctl", "--user", "is-active", "--quiet", "tincan-t3.service").Run() == nil
+		cancelCheck()
+		if !active {
+			return false, "", nil
+		}
+		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if out, err := exec.CommandContext(rctx, "systemctl", "--user", "restart", "tincan-t3.service").CombinedOutput(); err != nil {
+			hint := "Run `systemctl --user restart tincan-t3.service` to reload it."
+			msg := strings.TrimSpace(string(out))
+			if msg != "" {
+				return false, hint, fmt.Errorf("%v: %s", err, msg)
+			}
+			return false, hint, err
+		}
+		return true, "Restarted tincan-t3.service so the new credentials take effect immediately.", nil
+	default:
+		return false, "", nil
+	}
+}
 
 type t3ServiceOptions struct {
 	binary, config, path, home    string
@@ -129,7 +192,7 @@ WantedBy=default.target
 
 func t3InstallCmd() *cobra.Command {
 	var configPath, binary, t3URL, t3HomeFlag, defaultProj, defaultProvider, defaultModel, runtimeMode, notifyExpiry string
-	var wireProviders, overrideShared, start bool
+	var wireProviders, overrideShared, start, yolo bool
 	cmd := &cobra.Command{
 		Use:   "install",
 		Short: "Wire T3 providers for outbound Tincan and install the tincan t3 serve background service",
@@ -144,6 +207,11 @@ Join the t3 teammate and authorize with T3 Code first:
   tincan t3 auth --config ~/.config/tincan/t3.json`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			resolvedMode, err := resolveT3RuntimeModeFlags(runtimeMode, yolo, "")
+			if err != nil {
+				return err
+			}
+			runtimeMode = resolvedMode
 			home, err := os.UserHomeDir()
 			if err != nil {
 				return err
@@ -198,11 +266,6 @@ Join the t3 teammate and authorize with T3 Code first:
 			pathEnv := os.Getenv("PATH")
 			if pathEnv == "" {
 				pathEnv = "/usr/bin:/bin:/usr/sbin:/sbin"
-			}
-			if runtimeMode != "" {
-				if err := validateT3RuntimeMode(runtimeMode); err != nil {
-					return err
-				}
 			}
 			opts := t3ServiceOptions{
 				binary:          binary,
@@ -270,7 +333,8 @@ Join the t3 teammate and authorize with T3 Code first:
 	cmd.Flags().StringVar(&defaultProj, "default-project", "", "default T3 project title or folder basename for asks without a project")
 	cmd.Flags().StringVar(&defaultProvider, "default-provider", "", "default T3 provider instance or driver for launched threads")
 	cmd.Flags().StringVar(&defaultModel, "default-model", "", "default T3 model id for launched threads (default: auto-selected from orchestrator_capabilities)")
-	cmd.Flags().StringVar(&runtimeMode, "runtime-mode", "", "default T3 runtimeMode for launched threads (full-access, auto, auto-accept-edits, approval-required, inherit; default: full-access)")
+	cmd.Flags().StringVar(&runtimeMode, "runtime-mode", "", "default T3 runtimeMode for launched threads (full-access/yolo, auto, auto-accept-edits, approval-required/supervised, inherit; default: full-access)")
+	cmd.Flags().BoolVar(&yolo, "yolo", false, "write --runtime-mode full-access into the installed service (default behavior for non-guest threads)")
 	cmd.Flags().StringVar(&notifyExpiry, "notify-expiry", "", "Agent Tincan teammate to notify when T3 OAuth credentials are within 5 days of expiry")
 	cmd.Flags().BoolVar(&wireProviders, "wire-providers", true, "add agent-tincan to unconfigured T3 provider MCP configs")
 	cmd.Flags().BoolVar(&overrideShared, "override-shared", false, "also repoint shared configs (e.g. ~/.claude.json, ~/.codex/config.toml) that already have another agent-tincan entry")
