@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"syscall"
@@ -225,7 +226,10 @@ to approval-required (Supervised); use browser OAuth for Full access.`,
 				return fmt.Errorf("T3 Code accepted login but events/list failed: %w", err)
 			}
 			caps, capErr := mcpCli.Capabilities(cmd.Context())
-			if capErr == nil && caps.RuntimeMode != "" {
+			switch {
+			case capErr != nil:
+				cmd.PrintErrf("Warning: could not read the token's runtime-mode ceiling (orchestrator_capabilities: %v); `tincan t3 serve` records it on start.\n", capErr)
+			case caps.RuntimeMode != "":
 				auth.RuntimeModeCeiling = caps.RuntimeMode
 			}
 			if reqMode != "" && reqMode != "inherit" {
@@ -249,8 +253,8 @@ to approval-required (Supervised); use browser OAuth for Full access.`,
 			if auth.RuntimeModeCeiling != "" {
 				cmd.Printf("Mode ceiling: %s.\n", auth.RuntimeModeCeiling)
 			}
-			if auth.RuntimeModeCeiling == "approval-required" {
-				cmd.Printf("Warning: T3 Code clamped this token to approval-required (Supervised). Dispatched threads will pause on tool approvals or fail under --runtime-mode full-access.\nRun `tincan t3 auth --full-access --config %s` in a browser and pick Full access for normal unattended threads.\n", cfgPath)
+			if t3bridge.RuntimeModeBelow(auth.RuntimeModeCeiling, "full-access") {
+				cmd.Printf("Warning: T3 Code clamped this token to %s. The bridge cannot send into full-access threads (runtime_mode_escalation_denied), so late replies to them fall back to the asker's Tincan inbox.\nRun `tincan t3 auth --full-access --config %s` in a browser and choose Full access on T3 Code's approval page.\n", auth.RuntimeModeCeiling, cfgPath)
 			}
 			if !noRestart {
 				restarted, detail, rErr := t3ServiceRestarter(cmd.Context(), cfgPath)
@@ -334,6 +338,7 @@ func t3ServeCmd() *cobra.Command {
 			state := t3bridge.NewStateStore(t3bridge.StatePathForConfig(cfgPath))
 			routes := t3bridge.NewRouteStore(t3bridge.RoutesPathForConfig(cfgPath))
 			logger := newT3BridgeLogger(cmd.ErrOrStderr(), time.Now)
+			recordT3RuntimeModeCeiling(cmd.Context(), mcpCli, authPath, &auth, runtimeMode, cfgPath, logger)
 			br, err := t3bridge.NewBridge(t3bridge.Config{
 				Relay:                     r,
 				T3:                        mcpCli,
@@ -656,30 +661,8 @@ func runT3DoctorChecks(ctx context.Context, home, t3Home, cfgPath, t3URL string)
 			cctx, ccancel := context.WithTimeout(ctx, 5*time.Second)
 			caps, capErr := mcpCli.Capabilities(cctx)
 			ccancel()
-			ceiling := auth.RuntimeModeCeiling
-			if capErr == nil && caps.RuntimeMode != "" {
-				ceiling = caps.RuntimeMode
-			}
-			switch {
-			case ceiling == "approval-required":
-				checks = append(checks, check{
-					Name:   "t3 mode ceiling",
-					Status: "warn",
-					Detail: "token is clamped to approval-required (Supervised); dispatched threads will pause on tool approvals or fail under --runtime-mode full-access",
-					Fix:    fmt.Sprintf("Run `tincan t3 auth --config %s` in a browser and pick Full access in T3 Code's approval screen.", cfgPath),
-				})
-			case ceiling != "":
-				checks = append(checks, check{
-					Name:   "t3 mode ceiling",
-					Status: "ok",
-					Detail: fmt.Sprintf("%s (dispatched threads run without Supervised clamping)", ceiling),
-				})
-			case capErr != nil:
-				checks = append(checks, check{
-					Name:   "t3 mode ceiling",
-					Status: "warn",
-					Detail: fmt.Sprintf("could not read orchestrator_capabilities: %v", capErr),
-				})
+			if c, ok := t3ModeCeilingCheck(auth.RuntimeModeCeiling, caps.RuntimeMode, capErr, t3ServiceRuntimeMode(home), cfgPath); ok {
+				checks = append(checks, c)
 			}
 		}
 	}
@@ -1236,4 +1219,100 @@ func nonEmptyStr(s, fallback string) string {
 		return s
 	}
 	return fallback
+}
+
+// recordT3RuntimeModeCeiling reads the token's live runtime-mode ceiling at
+// serve start, saves it to t3-auth.json when it changed (tokens issued before
+// v0.35 never recorded one), and warns when it is below the mode the bridge
+// launches threads in.
+func recordT3RuntimeModeCeiling(ctx context.Context, mcpCli *t3bridge.MCPClient, authPath string, auth *t3bridge.AuthConfig, runtimeMode, cfgPath string, logger *log.Logger) {
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	caps, err := mcpCli.Capabilities(cctx)
+	cancel()
+	if err != nil {
+		logger.Printf("t3 bridge: could not read runtime-mode ceiling: %v", err)
+		return
+	}
+	if caps.RuntimeMode == "" {
+		return
+	}
+	if caps.RuntimeMode != auth.RuntimeModeCeiling {
+		updated, saveErr := t3bridge.UpdateAuthCeilingIfTokenMatches(authPath, auth.Token, caps.RuntimeMode)
+		if saveErr != nil {
+			logger.Printf("t3 bridge: save runtime-mode ceiling to %s failed: %v", authPath, saveErr)
+		} else if updated {
+			auth.RuntimeModeCeiling = caps.RuntimeMode
+		}
+	}
+	want := runtimeMode
+	if want == "" || want == "inherit" {
+		want = "full-access"
+	}
+	if t3bridge.RuntimeModeBelow(caps.RuntimeMode, want) {
+		logger.Printf("t3 bridge: WARNING token runtime-mode ceiling is %s, below the %s threads it dispatches and watches; sends into those threads fail with runtime_mode_escalation_denied and late replies fall back to the asker's Tincan inbox. Run `tincan t3 auth --full-access --config %s` and choose Full access on T3 Code's approval page.", caps.RuntimeMode, want, cfgPath)
+	}
+}
+
+// t3ServiceRuntimeMode returns the --runtime-mode the installed service (the
+// macOS LaunchAgent or the Linux systemd user unit) passes to tincan t3 serve,
+// or serve's default (full-access).
+func t3ServiceRuntimeMode(home string) string {
+	if home != "" {
+		for _, f := range []struct {
+			path string
+			re   *regexp.Regexp
+		}{
+			{filepath.Join(home, "Library", "LaunchAgents", t3ServiceLabel+".plist"), t3PlistRuntimeModeRE},
+			{filepath.Join(home, ".config", "systemd", "user", "tincan-t3.service"), t3UnitRuntimeModeRE},
+		} {
+			raw, err := os.ReadFile(f.path)
+			if err != nil {
+				continue
+			}
+			if m := f.re.FindSubmatch(raw); m != nil {
+				return string(m[1])
+			}
+		}
+	}
+	return "full-access"
+}
+
+var (
+	t3PlistRuntimeModeRE = regexp.MustCompile(`<string>--runtime-mode</string>\s*<string>([a-z-]+)</string>`)
+	t3UnitRuntimeModeRE  = regexp.MustCompile(`(?m)^ExecStart=.*\s'?--runtime-mode'?\s+'?([a-z-]+)'?`)
+)
+
+// t3ModeCeilingCheck builds the doctor's "t3 mode ceiling" check from the
+// ceiling saved in t3-auth.json, the live one from orchestrator_capabilities,
+// and the mode the bridge's threads run in. ok is false when there is nothing
+// to report.
+func t3ModeCeilingCheck(saved, live string, liveErr error, threadMode, cfgPath string) (check, bool) {
+	const name = "t3 mode ceiling"
+	ceiling, source := live, "live from T3 Code"
+	if liveErr != nil || live == "" {
+		ceiling, source = saved, "saved in t3-auth.json"
+	}
+	if ceiling == "" {
+		if liveErr != nil {
+			return check{Name: name, Status: "warn", Detail: fmt.Sprintf("could not read orchestrator_capabilities and t3-auth.json records no ceiling: %v", liveErr)}, true
+		}
+		return check{}, false
+	}
+	if saved == "" {
+		source += "; t3-auth.json records none, `tincan t3 serve` saves it on start"
+	} else if saved != ceiling {
+		source += fmt.Sprintf("; t3-auth.json says %s", saved)
+	}
+	if threadMode == "" || threadMode == "inherit" {
+		threadMode = "full-access"
+	}
+	if t3bridge.RuntimeModeBelow(ceiling, threadMode) {
+		return check{
+			Name:   name,
+			Status: "warn",
+			Detail: fmt.Sprintf("token ceiling %s (%s) is below %s, the mode dispatched and watched threads run in. The bridge cannot send into those threads (runtime_mode_escalation_denied); late replies fall back to the asker's Tincan inbox", ceiling, source, threadMode),
+			Fix:    fmt.Sprintf("Run `tincan t3 auth --full-access --config %s` and choose Full access on T3 Code's approval page.", cfgPath),
+		}, true
+	}
+	return check{Name: name, Status: "ok", Detail: fmt.Sprintf("%s (%s) covers %s threads", ceiling, source, threadMode)}, true
 }

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -698,5 +700,136 @@ func TestT3ServiceConfigPathExactMatch(t *testing.T) {
 	}
 	if t3ServiceMatchesConfig(unitBackup, exactCfg, "linux") {
 		t.Fatalf("systemd unit for %q must not match prefix path %q", backupCfg, exactCfg)
+	}
+}
+
+func TestT3ModeCeilingCheck(t *testing.T) {
+	cfg := "/home/u/.config/tincan/t3.json"
+	for _, tc := range []struct {
+		name                    string
+		saved, live, threadMode string
+		liveErr                 error
+		wantOK                  bool
+		wantStatus              string
+		wantDetail, wantFix     string
+	}{
+		{name: "live approval-required, nothing saved", live: "approval-required", wantOK: true, wantStatus: "warn",
+			wantDetail: "approval-required (live from T3 Code; t3-auth.json records none", wantFix: "tincan t3 auth --full-access --config " + cfg + "` and choose Full access"},
+		{name: "full-access covers", saved: "full-access", live: "full-access", wantOK: true, wantStatus: "ok", wantDetail: "covers full-access threads"},
+		{name: "saved differs from live", saved: "full-access", live: "approval-required", wantOK: true, wantStatus: "warn", wantDetail: "t3-auth.json says full-access"},
+		{name: "live unreadable falls back to saved", saved: "approval-required", liveErr: errors.New("boom"), wantOK: true, wantStatus: "warn", wantDetail: "saved in t3-auth.json"},
+		{name: "approval-required threads are covered", live: "approval-required", threadMode: "approval-required", wantOK: true, wantStatus: "ok"},
+		{name: "auto ceiling below full-access", live: "auto", wantOK: true, wantStatus: "warn", wantDetail: "runtime_mode_escalation_denied"},
+		{name: "nothing known, no error", wantOK: false},
+		{name: "nothing known, error", liveErr: errors.New("boom"), wantOK: true, wantStatus: "warn", wantDetail: "records no ceiling"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, ok := t3ModeCeilingCheck(tc.saved, tc.live, tc.liveErr, tc.threadMode, cfg)
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v, want %v (%+v)", ok, tc.wantOK, c)
+			}
+			if !ok {
+				return
+			}
+			if c.Status != tc.wantStatus || !strings.Contains(c.Detail, tc.wantDetail) || !strings.Contains(c.Fix, tc.wantFix) {
+				t.Fatalf("check = %+v, want status %q detail ~%q fix ~%q", c, tc.wantStatus, tc.wantDetail, tc.wantFix)
+			}
+		})
+	}
+}
+
+func TestT3ServiceRuntimeModeReadsPlist(t *testing.T) {
+	home := t.TempDir()
+	if got := t3ServiceRuntimeMode(home); got != "full-access" {
+		t.Fatalf("no plist: got %q, want full-access", got)
+	}
+	dir := filepath.Join(home, "Library", "LaunchAgents")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	plist := t3ServicePlist(t3ServiceOptions{binary: "/usr/local/bin/tincan", config: "/c/t3.json", runtimeMode: "auto"})
+	if err := os.WriteFile(filepath.Join(dir, t3ServiceLabel+".plist"), []byte(plist), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := t3ServiceRuntimeMode(home); got != "auto" {
+		t.Fatalf("plist with --runtime-mode auto: got %q\n%s", got, plist)
+	}
+}
+
+func TestT3ServiceRuntimeModeReadsSystemdUnit(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, ".config", "systemd", "user")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	unit := t3ServiceSystemd(t3ServiceOptions{binary: "/usr/local/bin/tincan", config: "/c/t3.json", runtimeMode: "auto-accept-edits"})
+	if err := os.WriteFile(filepath.Join(dir, "tincan-t3.service"), []byte(unit), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := t3ServiceRuntimeMode(home); got != "auto-accept-edits" {
+		t.Fatalf("unit with --runtime-mode auto-accept-edits: got %q\n%s", got, unit)
+	}
+	// An auto ceiling under an auto unit is not a false Full access warning.
+	c, ok := t3ModeCeilingCheck("", "auto", nil, "auto", "/c/t3.json")
+	if !ok || c.Status != "ok" {
+		t.Fatalf("auto ceiling under auto threads = %+v", c)
+	}
+}
+
+func TestRecordT3RuntimeModeCeilingBackfillsAuth(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result": map[string]any{
+				"isError":           false,
+				"structuredContent": map[string]any{"runtimeMode": "approval-required", "providers": []any{}},
+			},
+		})
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	authPath := filepath.Join(dir, "t3-auth.json")
+	auth := t3bridge.AuthConfig{Origin: srv.URL, Token: "tok", IssuedAt: time.Now().UTC()}
+	if err := t3bridge.SaveAuth(authPath, auth); err != nil {
+		t.Fatal(err)
+	}
+	mcpCli, err := t3bridge.NewMCPClient(srv.URL, "tok", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	recordT3RuntimeModeCeiling(t.Context(), mcpCli, authPath, &auth, "full-access", "/c/t3.json", log.New(&logs, "", 0))
+	saved, err := t3bridge.LoadAuth(authPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.RuntimeModeCeiling != "approval-required" || saved.Token != "tok" {
+		t.Fatalf("saved auth ceiling = %q (token kept %v)", saved.RuntimeModeCeiling, saved.Token == "tok")
+	}
+	if !strings.Contains(logs.String(), "WARNING token runtime-mode ceiling is approval-required") || !strings.Contains(logs.String(), "tincan t3 auth --full-access --config /c/t3.json") {
+		t.Fatalf("missing ceiling warning:\n%s", logs.String())
+	}
+
+	// If `tincan t3 auth --no-restart` writes a newer token while Capabilities
+	// is in flight, recordT3RuntimeModeCeiling must NOT overwrite the new token.
+	renewed := t3bridge.AuthConfig{
+		Origin:             srv.URL,
+		Token:              "fresh-full-access-tok",
+		RuntimeModeCeiling: "full-access",
+		IssuedAt:           time.Now().UTC(),
+	}
+	if err := t3bridge.SaveAuth(authPath, renewed); err != nil {
+		t.Fatal(err)
+	}
+	staleAuth := t3bridge.AuthConfig{Origin: srv.URL, Token: "tok", IssuedAt: time.Now().UTC()}
+	recordT3RuntimeModeCeiling(t.Context(), mcpCli, authPath, &staleAuth, "full-access", "/c/t3.json", log.New(&logs, "", 0))
+	after, err := t3bridge.LoadAuth(authPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Token != "fresh-full-access-tok" || after.RuntimeModeCeiling != "full-access" {
+		t.Fatalf("startup ceiling probe clobbered renewed auth: got ceiling=%q tokenMatched=%v", after.RuntimeModeCeiling, after.Token == "fresh-full-access-tok")
 	}
 }
