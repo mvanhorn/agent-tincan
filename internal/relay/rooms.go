@@ -50,18 +50,31 @@ func roomVendor(a identity.Agent) bool {
 	return web || a.Kind == onboard.KindChatGPT || a.Kind == onboard.KindSesame || a.NodeID == identity.VirtualAddr(a.Name)
 }
 
+// RoomKindRefusal returns the reason an agent with the given kind or guest
+// status cannot join rooms regardless of approval.json, or "" when its kind
+// is eligible.
+func RoomKindRefusal(kind string, guest bool) string {
+	switch {
+	case guest:
+		return "it is a guest"
+	case roomHeldKinds[kind]:
+		return "asks to a " + kind + " agent are held for the owner's approval"
+	case roomServiceKinds[kind]:
+		return kind + " is a service agent"
+	}
+	return ""
+}
+
 // roomRefusal says why agent a may not be in a room, or nil when it may.
 // An approval.json that cannot be read refuses too. It is checked when a
 // member is added and again on every read and post, so an agent that
 // approval.json starts holding is shut out at once.
 func (s *Server) roomRefusal(a identity.Agent) error {
-	switch {
-	case a.Guest.Set():
+	if a.Guest.Set() {
 		return errors.New(a.Name + " is a guest")
-	case roomHeldKinds[a.Kind]:
-		return errors.New("asks to a " + a.Kind + " agent are held for the owner's approval")
-	case roomServiceKinds[a.Kind]:
-		return errors.New(a.Kind + " is a service agent")
+	}
+	if reason := RoomKindRefusal(a.Kind, false); reason != "" {
+		return errors.New(reason)
 	}
 	rp, ok := s.preparer().(RoomPolicy)
 	if !ok {

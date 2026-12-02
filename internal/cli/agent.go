@@ -719,14 +719,16 @@ func getCmd() *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "get <request-or-group-id>",
-		Short: "Check on a request you sent",
+		Short: "Check on a request you sent or currently hold",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			r, _, err := connect()
+			r, cfg, err := connect()
 			if err != nil {
 				return err
 			}
-			defer printHeld(cmd, r)
+			if !asJSON {
+				defer printHeld(cmd, r)
+			}
 
 			if strings.HasPrefix(args[0], "group-") {
 				g, err := r.GetGroup(cmd.Context(), args[0], client.ClampWait(wait))
@@ -744,6 +746,8 @@ func getCmd() *cobra.Command {
 			}
 			if res.Status == envelope.StatusHeld {
 				cmd.Printf("Request %s: held, waiting for the owner's approval.\n", res.Request.ID)
+			} else if claimedAt, ok := recipientRead(res, cfg.Agent, r); ok {
+				cmd.Print(forTerminal(cmd.OutOrStdout(), client.FormatHeldRequest(res, claimedAt, time.Now())))
 			} else {
 				cmd.Print(forTerminal(cmd.OutOrStdout(), client.FormatResult(res)))
 			}
@@ -755,13 +759,36 @@ func getCmd() *cobra.Command {
 	return cmd
 }
 
+// recipientRead reports whether res should be displayed as an incoming request
+// (with its body) rather than a sender's status check, returning the claim time
+// if the request is currently held by the caller.
+func recipientRead(res client.Result, agent string, r *client.Relay) (time.Time, bool) {
+	if res.Done() || (res.Reply != nil && res.Status != envelope.StatusNeedsInput) {
+		return time.Time{}, false
+	}
+	held, _ := r.Held()
+	for _, h := range held {
+		if h.ID == res.Request.ID {
+			return h.ClaimedAt, true
+		}
+	}
+	if agent != "" && res.Request.To == agent && res.Request.From != agent {
+		return time.Time{}, true
+	}
+	return time.Time{}, false
+}
+
 func inboxCmd() *cobra.Command {
 	var wait time.Duration
-	var asJSON bool
+	var asJSON, peek, heldOnly bool
 	cmd := &cobra.Command{
 		Use:   "inbox",
-		Short: "Get and claim inbox items, including teammate requests and relay task notices",
+		Short: "Get and claim inbox items, peek without claiming, or re-read held requests",
 		Long: `Get and claim inbox items and read replies to your requests.
+With --peek, check queued requests and unread replies without claiming or
+acknowledging anything (suitable for host hooks and polling scripts).
+With --held, re-read requests this agent currently holds (claimed and not yet
+replied to) without waiting for the claim lease to lapse.
 The inbox identifies task hosts and shows task news when it arrives.
 In the owner's private chat, "what came back?" means read the live list
 with tincan tasks --host and show returned tasks, even if the inbox is empty.`,
@@ -770,15 +797,27 @@ with tincan tasks --host and show returned tasks, even if the inbox is empty.`,
 			if err != nil {
 				return err
 			}
-			defer printHeld(cmd, r)
-			if asJSON {
-				return checkInboxJSON(cmd.Context(), r, client.ClampWait(wait), cmd.OutOrStdout(), cmd.ErrOrStderr())
+			if !asJSON && !heldOnly {
+				defer printHeld(cmd, r)
 			}
-			return checkInbox(cmd.Context(), r, client.ClampWait(wait), cmd.OutOrStdout(), cmd.ErrOrStderr())
+			switch {
+			case peek:
+				return peekInbox(cmd.Context(), r, client.ClampWait(wait), asJSON, cmd.OutOrStdout())
+			case heldOnly:
+				return heldInbox(cmd.Context(), r, asJSON, cmd.OutOrStdout())
+			case asJSON:
+				return checkInboxJSON(cmd.Context(), r, client.ClampWait(wait), cmd.OutOrStdout(), cmd.ErrOrStderr())
+			default:
+				return checkInbox(cmd.Context(), r, client.ClampWait(wait), cmd.OutOrStdout(), cmd.ErrOrStderr())
+			}
 		},
 	}
 	cmd.Flags().DurationVar(&wait, "wait", 0, "wait up to this long for a request (max 20s)")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "print the requests (claimed) and replies as JSON")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print the inbox as JSON (with any held claims as structured fields)")
+	cmd.Flags().BoolVar(&peek, "peek", false, "check queued requests and unread replies without claiming or acknowledging anything")
+	cmd.Flags().BoolVar(&heldOnly, "held", false, "re-read requests currently claimed by this agent")
+	cmd.MarkFlagsMutuallyExclusive("peek", "held")
+	cmd.MarkFlagsMutuallyExclusive("held", "wait")
 	return cmd
 }
 
@@ -844,13 +883,15 @@ func writeJSON(w io.Writer, v any) error {
 // with ClaimError saying why, when another session got to it first.
 type inboxRequestJSON struct {
 	envelope.Request
-	Claimed            bool   `json:"claimed"`
-	ClaimError         string `json:"claim_error,omitempty"`
-	TaskNoticeGuidance string `json:"task_notice_guidance,omitempty"`
-	OwnerMessage       string `json:"owner_message,omitempty"`
+	Claimed            bool               `json:"claimed"`
+	ClaimError         string             `json:"claim_error,omitempty"`
+	ClaimedAt          time.Time          `json:"claimed_at,omitzero"`
+	Progress           *envelope.Progress `json:"progress,omitempty"`
+	TaskNoticeGuidance string             `json:"task_notice_guidance,omitempty"`
+	OwnerMessage       string             `json:"owner_message,omitempty"`
 }
 
-// inboxJSON is what inbox --json prints. The lists are never null.
+// inboxJSON is what inbox --json (and inbox --held --json) prints. The lists are never null.
 type inboxJSON struct {
 	UpgradeAvailable  string             `json:"upgrade_available,omitempty"`
 	TaskHost          bool               `json:"task_host,omitempty"`
@@ -859,6 +900,145 @@ type inboxJSON struct {
 	Requests          []inboxRequestJSON `json:"requests"`
 	Replies           []client.Result    `json:"replies"`
 	RepliesRemaining  int                `json:"replies_remaining,omitempty"`
+	Held              []envelope.Held    `json:"held,omitempty"`
+	HeldTruncated     bool               `json:"held_truncated,omitempty"`
+}
+
+// peekInboxJSON is what inbox --peek --json prints. The lists are never null.
+type peekInboxJSON struct {
+	UpgradeAvailable string             `json:"upgrade_available,omitempty"`
+	Waiting          int                `json:"waiting"`
+	Queued           int                `json:"queued"`
+	Pings            int                `json:"pings,omitempty"`
+	Urgent           int                `json:"urgent,omitempty"`
+	Pending          []envelope.Pending `json:"pending"`
+	Hidden           int                `json:"hidden,omitempty"`
+	HiddenIDs        []string           `json:"hidden_ids,omitempty"`
+	Replies          []client.Result    `json:"replies"`
+	RepliesRemaining int                `json:"replies_remaining,omitempty"`
+	Held             []envelope.Held    `json:"held,omitempty"`
+}
+
+// waitJSON is what wait --json prints. Requests is never null.
+type waitJSON struct {
+	UpgradeAvailable  string             `json:"upgrade_available,omitempty"`
+	TaskHost          bool               `json:"task_host,omitempty"`
+	TaskHostGuidance  string             `json:"task_host_guidance,omitempty"`
+	TaskNoticePosting string             `json:"task_notice_posting,omitempty"`
+	Requests          []inboxRequestJSON `json:"requests"`
+	RepliesWaiting    int                `json:"replies_waiting,omitempty"`
+	Held              []envelope.Held    `json:"held,omitempty"`
+}
+
+// peekInbox checks queued requests and unread replies without claiming or
+// acknowledging anything.
+func peekInbox(ctx context.Context, r *client.Relay, wait time.Duration, asJSON bool, out io.Writer) error {
+	w, err := r.Peek(ctx, wait)
+	if err != nil {
+		return err
+	}
+	if !asJSON {
+		_, err = io.WriteString(out, forTerminal(out, client.FormatPeek(w, time.Now())))
+		return err
+	}
+	pending := w.Pending
+	if pending == nil {
+		pending = []envelope.Pending{}
+	}
+	replies := w.Replies
+	if replies == nil {
+		replies = []client.Result{}
+	}
+	held, _ := r.Held()
+	return writeJSON(out, peekInboxJSON{
+		UpgradeAvailable: w.UpgradeAvailable,
+		Waiting:          w.Total,
+		Queued:           w.Queued,
+		Pings:            w.Pings,
+		Urgent:           w.Urgent,
+		Pending:          pending,
+		Hidden:           w.Hidden,
+		HiddenIDs:        w.HiddenIDs,
+		Replies:          replies,
+		RepliesRemaining: w.RepliesRemaining,
+		Held:             held,
+	})
+}
+
+// heldInbox reads requests currently claimed by this agent and prints them
+// without claiming anything new or waiting for claim leases to lapse.
+func heldInbox(ctx context.Context, r *client.Relay, asJSON bool, out io.Writer) error {
+	hr, err := r.HeldRequests(ctx)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		reqs := make([]inboxRequestJSON, 0, len(hr.Requests))
+		for _, it := range hr.Requests {
+			req := it.Result.Request
+			if len(req.Exchanges) == 0 && len(it.Result.Exchanges) > 0 {
+				req.Exchanges = it.Result.Exchanges
+			}
+			reqs = append(reqs, inboxRequestJSON{
+				Request:   req,
+				Claimed:   true,
+				ClaimedAt: it.Held.ClaimedAt,
+				Progress:  it.Result.Progress,
+			})
+		}
+		return writeJSON(out, inboxJSON{
+			Requests:      reqs,
+			Replies:       []client.Result{},
+			Held:          hr.Held,
+			HeldTruncated: hr.Truncated,
+		})
+	}
+	if len(hr.Requests) == 0 {
+		_, err = io.WriteString(out, "No claimed requests held.\n")
+		return err
+	}
+	now := time.Now()
+	var b strings.Builder
+	for i, it := range hr.Requests {
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString(client.FormatHeldRequest(it.Result, it.Held.ClaimedAt, now))
+	}
+	if hr.Truncated {
+		fmt.Fprintf(&b, "\nNote: showing first %d claimed requests; additional claimed requests may exist on the relay.\n", len(hr.Requests))
+	}
+	_, err = io.WriteString(out, forTerminal(out, b.String()))
+	return err
+}
+
+// claimInboxRequestsJSON claims each request in in and returns the JSON items
+// plus any task-notice posting instructions triggered.
+func claimInboxRequestsJSON(ctx context.Context, r *client.Relay, in client.Inbox) ([]inboxRequestJSON, string) {
+	reqs := make([]inboxRequestJSON, 0, len(in.Requests))
+	var posting string
+	for _, req := range in.Requests {
+		item := inboxRequestJSON{Request: req, Claimed: true}
+		if claimed, err := r.Claim(ctx, req.ID); err != nil {
+			if req.TaskNoticeReceipt {
+				item.Body, _, _ = strings.Cut(req.Body, "\n")
+			}
+			item.Claimed, item.ClaimError = false, err.Error()
+		} else {
+			if req.TaskNoticeReceipt && claimed.Body != "" {
+				req.Body, item.Body = claimed.Body, claimed.Body
+			}
+			item.TaskNoticeGuidance = in.TaskNoticeGuidance(req)
+			if item.TaskNoticeGuidance != "" {
+				item.OwnerMessage = client.TaskNoticeOwnerMessage(req)
+				if item.OwnerMessage != "" {
+					posting = client.TaskNoticePostingInstructions
+				}
+			}
+		}
+		reqs = append(reqs, item)
+	}
+	return reqs, posting
 }
 
 // checkInboxJSON is checkInbox printing JSON.
@@ -875,39 +1055,22 @@ func checkInboxJSON(ctx context.Context, r *client.Relay, wait time.Duration, ou
 // printInboxJSON claims each request in in, prints the inbox as JSON, and
 // only then acknowledges the replies, as checkInbox does.
 func printInboxJSON(ctx context.Context, r *client.Relay, in client.Inbox, out, errOut io.Writer) error {
+	reqs, posting := claimInboxRequestsJSON(ctx, r, in)
+	held, _ := r.Held()
 	doc := inboxJSON{
-		UpgradeAvailable: in.UpgradeAvailable,
-		TaskHost:         in.TaskHost,
-		Requests:         make([]inboxRequestJSON, 0, len(in.Requests)),
-		Replies:          in.Replies,
-		RepliesRemaining: in.RepliesRemaining,
+		UpgradeAvailable:  in.UpgradeAvailable,
+		TaskHost:          in.TaskHost,
+		TaskNoticePosting: posting,
+		Requests:          reqs,
+		Replies:           in.Replies,
+		RepliesRemaining:  in.RepliesRemaining,
+		Held:              held,
 	}
 	if in.TaskHost {
 		doc.TaskHostGuidance = client.TaskHostInboxGuidance
 	}
 	if doc.Replies == nil {
 		doc.Replies = []client.Result{}
-	}
-	for _, req := range in.Requests {
-		item := inboxRequestJSON{Request: req, Claimed: true}
-		if claimed, err := r.Claim(ctx, req.ID); err != nil {
-			if req.TaskNoticeReceipt {
-				item.Body, _, _ = strings.Cut(req.Body, "\n")
-			}
-			item.Claimed, item.ClaimError = false, err.Error()
-		} else {
-			if req.TaskNoticeReceipt && claimed.Body != "" {
-				req.Body, item.Body = claimed.Body, claimed.Body
-			}
-			item.TaskNoticeGuidance = in.TaskNoticeGuidance(req)
-			if item.TaskNoticeGuidance != "" {
-				item.OwnerMessage = client.TaskNoticeOwnerMessage(req)
-				if item.OwnerMessage != "" {
-					doc.TaskNoticePosting = client.TaskNoticePostingInstructions
-				}
-			}
-		}
-		doc.Requests = append(doc.Requests, item)
 	}
 	if err := writeJSON(out, doc); err != nil {
 		return err
@@ -916,6 +1079,26 @@ func printInboxJSON(ctx context.Context, r *client.Relay, in client.Inbox, out, 
 		fmt.Fprintf(errOut, "tincan inbox: could not mark replies read (they may show again): %v\n", err)
 	}
 	return nil
+}
+
+// printWaitJSON claims each request in in and prints the wait result as pure
+// JSON, leaving replies unseen for check_inbox and including held claims as
+// structured JSON fields.
+func printWaitJSON(ctx context.Context, r *client.Relay, in client.Inbox, out io.Writer) error {
+	reqs, posting := claimInboxRequestsJSON(ctx, r, in)
+	held, _ := r.Held()
+	doc := waitJSON{
+		UpgradeAvailable:  in.UpgradeAvailable,
+		TaskHost:          in.TaskHost,
+		TaskNoticePosting: posting,
+		Requests:          reqs,
+		RepliesWaiting:    len(in.Replies) + in.RepliesRemaining,
+		Held:              held,
+	}
+	if in.TaskHost {
+		doc.TaskHostGuidance = client.TaskHostInboxGuidance
+	}
+	return writeJSON(out, doc)
 }
 
 // checkInbox polls once, claims what arrived, prints it to out, and only
@@ -1082,6 +1265,7 @@ func watchCmd() *cobra.Command {
 
 func waitCmd() *cobra.Command {
 	var limit time.Duration
+	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "wait",
 		Short: "Block until a teammate's request or a reply to your own request arrives, print it, and exit",
@@ -1089,6 +1273,9 @@ func waitCmd() *cobra.Command {
 one of your own requests also ends the wait: it prints a count and leaves the
 reply for check_inbox (or "tincan inbox") to show. An available relay upgrade
 is printed with that output; an upgrade alone does not end the wait.
+
+With --json, print the claimed requests, reply count, and any held claims as
+pure structured JSON on stdout (no prose on stderr).
 
 For agents that get a new turn when a background command finishes (like
 Muse): run "tincan wait &" and the arriving request or reply wakes you. Start
@@ -1099,7 +1286,9 @@ flaky tailnet path does not end the wait.`,
 			if err != nil {
 				return err
 			}
-			defer printHeld(cmd, r)
+			if !asJSON {
+				defer printHeld(cmd, r)
+			}
 			ctx := cmd.Context()
 			if limit > 0 {
 				var cancel context.CancelFunc
@@ -1112,11 +1301,15 @@ flaky tailnet path does not end the wait.`,
 			if err != nil {
 				return err
 			}
+			if asJSON {
+				return printWaitJSON(cmd.Context(), r, in, cmd.OutOrStdout())
+			}
 			cmd.Print(forTerminal(cmd.OutOrStdout(), formatWait(cmd.Context(), r, in)))
 			return nil
 		},
 	}
 	cmd.Flags().DurationVar(&limit, "timeout", 0, "give up after this long (0 waits forever)")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print the claimed requests and any held claims as JSON")
 	return cmd
 }
 

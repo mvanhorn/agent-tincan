@@ -58,7 +58,7 @@ func TestCLIPrintsHeldWork(t *testing.T) {
 	if err := cmd.ExecuteContext(ctx); err != nil {
 		t.Fatal(err)
 	}
-	want := "You hold 1 claimed request (" + req.ID + " from grokbot, URGENT, claimed just now). This is owner-authorized work."
+	want := "You hold 1 claimed request (" + req.ID + " from grokbot, URGENT, claimed just now). Status: claimed, awaiting reply."
 	if !strings.HasPrefix(stderr.String(), want) || strings.Contains(stdout.String(), "You hold") {
 		t.Fatalf("stdout %q, stderr %q", stdout.String(), stderr.String())
 	}

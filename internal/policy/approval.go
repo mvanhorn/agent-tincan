@@ -17,9 +17,63 @@ import (
 	"github.com/mvanhorn/agent-tincan/internal/envelope"
 )
 
-// defaultHoldTTL is how long a held request waits for approval when
+// DefaultHoldTTL is how long a held request waits for approval when
 // approval.json sets no hold_ttl, or there is no file.
-const defaultHoldTTL = 2 * time.Hour
+const DefaultHoldTTL = 2 * time.Hour
+
+const defaultHoldTTL = DefaultHoldTTL
+
+// ApprovalRuleKind classifies one target's gate rule in approval.json.
+type ApprovalRuleKind string
+
+const (
+	ApprovalRuleAll    ApprovalRuleKind = "all"    // {"from": "*"}
+	ApprovalRuleFrom   ApprovalRuleKind = "from"   // {"from": [...]}
+	ApprovalRuleUnless ApprovalRuleKind = "unless" // {"unless": [...]}
+)
+
+// ApprovalRuleSpec is the validated form of one target's gate rule.
+type ApprovalRuleSpec struct {
+	Kind  ApprovalRuleKind `json:"kind"`
+	Names []string         `json:"names,omitempty"`
+}
+
+// Equal reports whether r and other express the exact same rule.
+func (r ApprovalRuleSpec) Equal(other ApprovalRuleSpec) bool {
+	return r.Kind == other.Kind && slices.Equal(r.Names, other.Names)
+}
+
+// Describe renders the rule in plain words.
+func (r ApprovalRuleSpec) Describe() string {
+	switch r.Kind {
+	case ApprovalRuleAll:
+		return `hold all asks (from: "*")`
+	case ApprovalRuleFrom:
+		if len(r.Names) == 0 {
+			return "hold no asks (from: [])"
+		}
+		return "hold asks involving " + strings.Join(r.Names, ", ") + " (sender, chain, contributors, or sender's open asks)"
+	case ApprovalRuleUnless:
+		if len(r.Names) == 0 {
+			return "hold all asks (unless: [])"
+		}
+		return "hold all asks unless every involved agent is in [" + strings.Join(r.Names, ", ") + "]"
+	default:
+		return "unknown rule"
+	}
+}
+
+// ApprovalSpec is a read-only validated snapshot of an approval.json file.
+type ApprovalSpec struct {
+	Path        string                      `json:"path,omitempty"`
+	Missing     bool                        `json:"missing,omitempty"`
+	Gate        map[string]ApprovalRuleSpec `json:"gate"`
+	Notify      string                      `json:"notify,omitempty"`
+	HoldTTL     time.Duration               `json:"hold_ttl"`
+	HoldTTLText string                      `json:"hold_ttl_text,omitempty"`
+	Mode        os.FileMode                 `json:"-"`
+	ModeWarning string                      `json:"mode_warning,omitempty"`
+}
 
 type approvalRule struct {
 	From   json.RawMessage `json:"from,omitempty"`
@@ -56,69 +110,132 @@ const maxApprovalBytes = 1 << 20
 var approvalName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
 func (a *Approval) reload() ([]byte, error) {
-	entry, err := os.Lstat(a.path)
+	raw, info, err := readApprovalFile(a.path, true)
 	if errors.Is(err, os.ErrNotExist) {
 		a.missing = true
 		a.info = nil
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read approval policy: %w", err)
+		return nil, err
+	}
+	c, ttl, err := parseApprovalBytes(raw)
+	if err != nil {
+		return nil, err
+	}
+	a.missing = false
+	a.good = &c
+	a.info = info
+	a.ttl = ttl
+	return raw, nil
+}
+
+// InspectApprovalFile reads and validates an approval.json candidate using the
+// exact same parser and rules as the relay. Unlike LoadApproval, it accepts
+// wider file permissions on a draft file and reports them in ModeWarning so
+// operators can inspect changes before chmod 600.
+func InspectApprovalFile(path string) (ApprovalSpec, error) {
+	raw, info, err := readApprovalFile(path, false)
+	if err != nil {
+		return ApprovalSpec{Path: path, Missing: errors.Is(err, os.ErrNotExist), Gate: map[string]ApprovalRuleSpec{}, HoldTTL: defaultHoldTTL}, err
+	}
+	c, ttl, err := parseApprovalBytes(raw)
+	if err != nil {
+		return ApprovalSpec{Path: path, Gate: map[string]ApprovalRuleSpec{}, HoldTTL: defaultHoldTTL}, err
+	}
+	spec := ApprovalSpec{
+		Path:        path,
+		Gate:        make(map[string]ApprovalRuleSpec, len(c.Gate)),
+		Notify:      c.Notify,
+		HoldTTL:     ttl,
+		HoldTTLText: c.HoldTTL,
+		Mode:        info.Mode().Perm(),
+	}
+	if spec.Mode&0077 != 0 {
+		spec.ModeWarning = fmt.Sprintf("%s has mode %04o; the relay requires mode 0600 (run chmod 600 %s)", path, spec.Mode, path)
+	}
+	for target, rule := range c.Gate {
+		switch {
+		case string(rule.From) == `"*"`:
+			spec.Gate[target] = ApprovalRuleSpec{Kind: ApprovalRuleAll}
+		case len(rule.From) > 0:
+			var names []string
+			_ = json.Unmarshal(rule.From, &names)
+			spec.Gate[target] = ApprovalRuleSpec{Kind: ApprovalRuleFrom, Names: names}
+		default:
+			spec.Gate[target] = ApprovalRuleSpec{Kind: ApprovalRuleUnless, Names: slices.Clone(rule.Unless)}
+		}
+	}
+	return spec, nil
+}
+
+func readApprovalFile(path string, strictMode bool) ([]byte, os.FileInfo, error) {
+	entry, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, err
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("read approval policy: %w", err)
 	}
 	if !entry.Mode().IsRegular() {
-		return nil, errors.New("approval.json must be a regular file")
+		return nil, nil, errors.New("approval.json must be a regular file")
 	}
-	f, err := os.Open(a.path)
+	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("read approval policy: %w", err)
+		return nil, nil, fmt.Errorf("read approval policy: %w", err)
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-		return nil, errors.New("approval.json must be a regular file with mode 0600")
+	if !info.Mode().IsRegular() || (strictMode && info.Mode().Perm()&0077 != 0) {
+		return nil, nil, errors.New("approval.json must be a regular file with mode 0600")
 	}
 	// Read the file on every check (it is capped at 1 MiB): an in-place edit
 	// that keeps the size and modification time must still take effect.
 	raw, err := io.ReadAll(io.LimitReader(f, maxApprovalBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(raw) > maxApprovalBytes {
-		return nil, errors.New("approval.json too large")
+		return nil, nil, errors.New("approval.json too large")
 	}
+	return raw, info, nil
+}
+
+func parseApprovalBytes(raw []byte) (approvalConfig, time.Duration, error) {
 	if err := approvalJSON(json.NewDecoder(bytes.NewReader(raw))); err != nil {
-		return nil, errors.New("invalid approval.json: duplicate key, null, or malformed JSON")
+		return approvalConfig{}, 0, errors.New("invalid approval.json: duplicate key, null, or malformed JSON")
 	}
 	var c approvalConfig
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&c); err != nil {
-		return nil, errors.New("invalid approval.json")
+		return approvalConfig{}, 0, errors.New("invalid approval.json")
 	}
 	if err := dec.Decode(new(any)); err != io.EOF {
-		return nil, errors.New("approval.json must contain one object")
+		return approvalConfig{}, 0, errors.New("approval.json must contain one object")
 	}
 	// An omitted gate means no configured rules. Malformed or ambiguous rules
 	// still fail closed because they may hide gates the owner intended to set.
 	ttl := defaultHoldTTL
 	if c.HoldTTL != "" {
+		var err error
 		ttl, err = time.ParseDuration(c.HoldTTL)
 		if err != nil || ttl < time.Millisecond {
-			return nil, errors.New("hold_ttl must be a positive duration of at least 1ms")
+			return approvalConfig{}, 0, errors.New("hold_ttl must be a positive duration of at least 1ms")
 		}
 	}
 	if c.Notify != "" && !approvalName.MatchString(c.Notify) {
-		return nil, errors.New("invalid approval notify agent")
+		return approvalConfig{}, 0, errors.New("invalid approval notify agent")
 	}
 	for target, rule := range c.Gate {
 		if !approvalName.MatchString(target) {
-			return nil, errors.New("invalid approval target")
+			return approvalConfig{}, 0, errors.New("invalid approval target")
 		}
 		if (len(rule.From) == 0) == (rule.Unless == nil) {
-			return nil, errors.New("approval rule requires exactly one of from or unless")
+			return approvalConfig{}, 0, errors.New("approval rule requires exactly one of from or unless")
 		}
 		names := rule.Unless
 		if len(rule.From) > 0 {
@@ -129,20 +246,16 @@ func (a *Approval) reload() ([]byte, error) {
 				continue
 			}
 			if err := json.Unmarshal(rule.From, &names); err != nil || names == nil {
-				return nil, errors.New("from must be '*' or an array of agent names")
+				return approvalConfig{}, 0, errors.New("from must be '*' or an array of agent names")
 			}
 		}
 		for _, name := range names {
 			if !approvalName.MatchString(name) {
-				return nil, errors.New("invalid approval agent name")
+				return approvalConfig{}, 0, errors.New("invalid approval agent name")
 			}
 		}
 	}
-	a.missing = false
-	a.good = &c
-	a.info = info
-	a.ttl = ttl
-	return raw, nil
+	return c, ttl, nil
 }
 
 // load reloads the policy and returns the copy to judge by with its hold

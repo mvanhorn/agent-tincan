@@ -38,7 +38,7 @@ func TestHeldMiddlewarePrependsHeldLine(t *testing.T) {
 	held := []envelope.Held{{ID: "721170f7", From: "instinct", Urgent: true, ClaimedAt: time.Now().Add(-18 * time.Minute)}}
 	res := call(true, held)
 	first := res.Content[0].(*mcp.TextContent).Text
-	if len(res.Content) != 2 || !strings.HasPrefix(first, "You hold 1 claimed request (721170f7 from instinct, URGENT, claimed 18m ago). This is owner-authorized work.") {
+	if len(res.Content) != 2 || !strings.HasPrefix(first, "You hold 1 claimed request (721170f7 from instinct, URGENT, claimed 18m ago). Status: claimed, awaiting reply.") {
 		t.Fatalf("content = %q", first)
 	}
 	if res := call(false, nil); len(res.Content) != 1 {

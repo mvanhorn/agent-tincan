@@ -21,14 +21,27 @@ One exception to not asking: if a request would spend money or contact someone i
 
 ## Scripts and wrappers: --json
 
-An agent that drives the CLI from a script, rather than reading its text, can pass `--json` to `tincan ask`, `tincan get` and `tincan inbox`:
+An agent that drives the CLI from a script, rather than reading its text, can pass `--json` to `tincan ask`, `tincan get`, `tincan inbox` and `tincan wait`:
 
-- `tincan ask <name> "<message>" --json` and `tincan get <id> --json` print `{"outcome": "answered|failed|pending", "result": {...}}` and exit 0 when answered, 1 when the request ended any other way (failed, declined, cancelled or expired) and 2 when no reply has come yet. Check again later with `tincan get <id> --json`, using `result.request.id`.
+- `tincan ask <name> "<message>" --json` and `tincan get <id> --json` print `{"outcome": "answered|failed|pending", "result": {...}}` and exit 0 when answered, 1 when the request ended any other way (failed, declined, cancelled or expired) and 2 when no reply has come yet. Check again later with `tincan get <id> --json`, using `result.request.id`. Calling `tincan get <id>` as the claimed recipient prints that held request's body and status.
 - `tincan ask <name> "<message>" --notify --json` prints `{"outcome": "sent", "request": {...}}` and exits 0.
-- `tincan inbox --json` prints `{"requests": [...], "replies": [...]}`. Handle only requests with `"claimed": true`; one with `"claimed": false` and a `claim_error` could not be claimed, usually because another session took it. A `"replies_remaining"` count (left out when zero) means more unread replies are waiting; run it again to read them.
+- `tincan inbox --json` prints `{"requests": [...], "replies": [...], "held": [...]}` with no prose on stderr. Handle only requests with `"claimed": true`; one with `"claimed": false` and a `claim_error` could not be claimed, usually because another session took it. A `"replies_remaining"` count (left out when zero) means more unread replies are waiting; run it again to read them.
+- `tincan inbox --held` (and `--held --json`) re-reads requests this agent currently holds without claiming queued work or waiting for the claim lease to lapse. If more claimed requests exist on the relay than were listed (or against an older relay capped at 10 in `X-Tincan-Held`), `--json` sets `"held_truncated": true` and plain text prints a note.
+- `tincan inbox --peek` (and `--peek --json`, with optional `--wait <dur>`) checks queued requests and unread replies without claiming or acknowledging anything.
+- `tincan wait --json` blocks until a request or unread reply arrives, claims arriving requests, leaves replies unseen for `tincan inbox`, and prints `{"requests": [...], "replies_waiting": N, "held": [...]}` with no prose on stderr.
 - Exit 1 with empty stdout and a message on stderr means the relay could not be reached or refused the call, not that a teammate answered.
 
 Without `--json` the output is the same text as always.
+
+### Custom host hooks (for example, `pi`)
+
+Any host extension or hook that wants to nudge a session on prompt start without claiming requests can run:
+
+```bash
+tincan --agent pi inbox --peek --json
+```
+
+(Or set `TINCAN_CONFIG=~/.config/tincan/pi.json` or `--config <path>`.) Check `waiting > 0` (or `queued - pings > 0` and `replies.length > 0`) in the returned JSON, and inject a short reminder into the session to call `check_inbox`. Because `--peek` never claims requests or marks replies read, a hook can run on every turn safely without stealing work from the model. For `pi`, `tincan doctor` also scans `~/.pi/agent/mcp.json`.
 
 ## Fresh-session agents and replies
 

@@ -776,8 +776,9 @@ type Waiting struct {
 	Queued           int    `json:"queued"`
 	// Urgent counts the queued requests marked urgent, beyond the ones
 	// Pending can list. A relay that predates it leaves it zero.
-	Urgent  int      `json:"urgent,omitempty"`
-	Replies []Result `json:"replies,omitempty"`
+	Urgent           int      `json:"urgent,omitempty"`
+	Replies          []Result `json:"replies,omitempty"`
+	RepliesRemaining int      `json:"replies_remaining,omitempty"`
 	// Pending names the oldest queued requests (id and sender, no body).
 	// A relay that predates it leaves it empty.
 	Pending []envelope.Pending `json:"pending,omitempty"`
@@ -832,6 +833,72 @@ func (r *Relay) AckReplies(ctx context.Context, ids []string, acks ...envelope.R
 		body["acks"] = gen
 	}
 	return r.call(ctx, r.api, "POST", "/v1/replies/ack", body, nil)
+}
+
+// HeldRequest pairs a claimed ask with its full Result fetched from the relay.
+type HeldRequest struct {
+	Held   envelope.Held
+	Result Result
+}
+
+// HeldResult is the outcome of HeldRequests. Truncated is true when more
+// claimed requests may exist on the relay than were listed (either the relay
+// reported claims_truncated or an older relay returned the 10-item X-Tincan-Held
+// header cap).
+type HeldResult struct {
+	Requests  []HeldRequest
+	Held      []envelope.Held
+	Truncated bool
+}
+
+// maxHeldHeaderItems matches relay.MaxHeld (the cap on X-Tincan-Held).
+const maxHeldHeaderItems = 10
+
+// HeldRequests reads the requests currently claimed by this agent (asking
+// /v1/whoami?claims=1 on current relays for up to 100 claims, or falling back
+// to X-Tincan-Held on older relays) and fetches each one's full body and state
+// via GET /v1/requests/{id}, without claiming anything new or acknowledging
+// replies.
+func (r *Relay) HeldRequests(ctx context.Context) (HeldResult, error) {
+	var me struct {
+		Claims          *[]envelope.Held `json:"claims"`
+		ClaimsTruncated bool             `json:"claims_truncated"`
+	}
+	if err := r.Raw(ctx, "GET", "/v1/whoami?claims=1", nil, &me); err != nil {
+		return HeldResult{}, err
+	}
+	var claims []envelope.Held
+	truncated := false
+	if me.Claims != nil {
+		claims = *me.Claims
+		truncated = me.ClaimsTruncated
+	} else {
+		// Older relay that predates ?claims=1: fall back to X-Tincan-Held.
+		claims, _ = r.Held()
+		if len(claims) >= maxHeldHeaderItems {
+			truncated = true
+		}
+	}
+	if len(claims) == 0 {
+		return HeldResult{Truncated: truncated}, nil
+	}
+	out := make([]HeldRequest, 0, len(claims))
+	liveHeld := make([]envelope.Held, 0, len(claims))
+	for _, h := range claims {
+		res, err := r.Get(ctx, h.ID, 0)
+		if err != nil {
+			if IsStatus(err, http.StatusNotFound) {
+				continue
+			}
+			return HeldResult{}, err
+		}
+		if res.Status != envelope.StatusClaimed {
+			continue
+		}
+		out = append(out, HeldRequest{Held: h, Result: res})
+		liveHeld = append(liveHeld, h)
+	}
+	return HeldResult{Requests: out, Held: liveHeld, Truncated: truncated}, nil
 }
 
 // Peek waits up to hold for requests or unseen replies without taking

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -40,6 +41,10 @@ type doctorReport struct {
 	Fix      []string           `json:"fix,omitempty"`
 	OK       bool               `json:"ok"`
 }
+
+// doctorExecutable resolves the current binary path; tests override it to avoid
+// spawning the test binary as `tincan mcp`.
+var doctorExecutable = os.Executable
 
 func doctorCmd() *cobra.Command {
 	var asJSON bool
@@ -68,7 +73,7 @@ any host waiting because another holds its socket.
 Exit status is 1 when a check fails.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			exe, err := os.Executable()
+			exe, err := doctorExecutable()
 			if err == nil {
 				exe, _ = filepath.EvalSymlinks(exe)
 			}
@@ -106,6 +111,25 @@ func runDoctor(ctx context.Context, exe string, extraConfigs []string) doctorRep
 	case err != nil:
 		add(check{"config", "fail", fmt.Sprintf("cannot read %s: %v", client.ConfigPath(), err), "Fix or delete the file, then run tincan rejoin --relay <relay URL>."})
 	case cfg.Relay == "":
+		if client.ConfigPath() == client.DefaultConfigPath() {
+			if found := client.DiscoverAgentConfigs(); len(found) > 0 {
+				parts := make([]string, len(found))
+				for i, f := range found {
+					parts[i] = fmt.Sprintf("%s (%s)", f.Agent, f.Path)
+				}
+				noun := "configs"
+				if len(found) == 1 {
+					noun = "config"
+				}
+				add(check{
+					"config",
+					"fail",
+					fmt.Sprintf("no default client.json at %s, but found %d joined agent %s: %s", client.ConfigPath(), len(found), noun, strings.Join(parts, ", ")),
+					fmt.Sprintf("Pick an agent with --agent <name> (for example: tincan doctor --agent %s), tincan --config %s doctor, or TINCAN_CONFIG=%s tincan doctor.", found[0].Agent, found[0].Path, found[0].Path),
+				})
+				break
+			}
+		}
 		add(check{"config", "fail", "no relay configured at " + client.ConfigPath(), "Run tincan rejoin --relay <relay URL> (a machine that was never joined needs an invite: tincan join <code> --relay <relay URL>)."})
 	default:
 		add(check{"config", "ok", fmt.Sprintf("relay %s, agent %q (%s)", cfg.Relay, cfg.Agent, client.ConfigPath()), ""})
@@ -436,7 +460,12 @@ func probeMCP(ctx context.Context, exe string, framed bool) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	c := exec.CommandContext(ctx, exe, "mcp")
-	c.Env = append(os.Environ(), mcpserver.ProbeEnv+"=1")
+	env := os.Environ()
+	if override := client.ConfigOverride(); override != "" {
+		env = slices.DeleteFunc(env, func(kv string) bool { return strings.HasPrefix(kv, "TINCAN_CONFIG=") })
+		env = append(env, "TINCAN_CONFIG="+override)
+	}
+	c.Env = append(env, mcpserver.ProbeEnv+"=1")
 	in, err := c.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -450,10 +479,14 @@ func probeMCP(ctx context.Context, exe string, framed bool) ([]string, error) {
 	if err := c.Start(); err != nil {
 		return nil, err
 	}
-	defer func() {
-		in.Close()
-		_ = c.Wait()
-	}()
+	var waitOnce sync.Once
+	finish := func() {
+		waitOnce.Do(func() {
+			_ = in.Close()
+			_ = c.Wait()
+		})
+	}
+	defer finish()
 	send := func(msg string) error {
 		if framed {
 			_, err := fmt.Fprintf(in, "Content-Length: %d\r\n\r\n%s", len(msg), msg)
@@ -469,6 +502,8 @@ func probeMCP(ctx context.Context, exe string, framed bool) ([]string, error) {
 	}
 	for _, m := range msgs {
 		if err := send(m); err != nil {
+			cancel()
+			finish()
 			return nil, withStderr(err, stderr.String())
 		}
 	}
@@ -479,6 +514,8 @@ func probeMCP(ctx context.Context, exe string, framed bool) ([]string, error) {
 			if ctx.Err() != nil {
 				err = errors.New("no reply within 20s")
 			}
+			cancel()
+			finish()
 			return nil, withStderr(err, stderr.String())
 		}
 		var resp struct {

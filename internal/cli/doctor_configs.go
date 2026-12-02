@@ -72,6 +72,7 @@ func mcpConfigFiles(extra []string) []string {
 		filepath.Join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json"),
 		filepath.Join(home, ".config", "Claude", "claude_desktop_config.json"),
 		filepath.Join(home, ".config", "opencode", "opencode.json"),
+		filepath.Join(home, ".pi", "agent", "mcp.json"),
 		filepath.Join(cwd, ".mcp.json"),
 		filepath.Join(cwd, ".cursor", "mcp.json"),
 		"/workspace/.mcp.json",
