@@ -438,7 +438,7 @@ func TestExternalForwardNotResentWhenOnlySaveIsLeft(t *testing.T) {
 	if err := fx.routes.MarkUndeliverable(fx.reqID, "runtime_mode_escalation_denied", true); err != nil {
 		t.Fatal(err)
 	}
-	fx.br.delivery.markForwarded(fx.reqID)
+	fx.br.delivery.markForwarded(fx.reqID, 1)
 	ctx := context.Background()
 	fx.br.pollExternalRouteReplies(ctx)
 	in, err := fx.asker.Poll(ctx, 50*time.Millisecond)
@@ -451,7 +451,7 @@ func TestExternalForwardNotResentWhenOnlySaveIsLeft(t *testing.T) {
 	if rt, _, _ := fx.routes.Lookup(fx.reqID); rt.ForwardPending {
 		t.Fatalf("ForwardPending not cleared: %+v", rt)
 	}
-	if fx.br.delivery.wasForwarded(fx.reqID) {
+	if fx.br.delivery.wasForwarded(fx.reqID, 1) {
 		t.Fatal("forwarded marker kept after the save succeeded")
 	}
 }
@@ -464,4 +464,38 @@ func countForwards(reqs []envelope.Request, body string) int {
 		}
 	}
 	return n
+}
+
+func TestDeliveryRetryForwardedTracksGeneration(t *testing.T) {
+	d := newDeliveryRetry()
+	d.markForwarded("r1", 1)
+	if !d.wasForwarded("r1", 1) {
+		t.Fatal("generation 1 should count as forwarded")
+	}
+	if d.wasForwarded("r1", 2) {
+		t.Fatal("a newer generation must not count as forwarded")
+	}
+	d.markForwarded("r1", 2)
+	if !d.wasForwarded("r1", 1) || !d.wasForwarded("r1", 2) {
+		t.Fatal("generation 2 forward covers 1 and 2")
+	}
+}
+
+func TestExternalForwardSendsNewerGenerationWhenOnlySaveWasLeft(t *testing.T) {
+	// Generation 1 was forwarded but the save failed; a newer reply arrived
+	// before the retry. It must be forwarded too, not swallowed.
+	fx := newExternalRouteFixture(t, "thr-full")
+	if err := fx.routes.MarkUndeliverable(fx.reqID, "runtime_mode_escalation_denied", true); err != nil {
+		t.Fatal(err)
+	}
+	fx.br.delivery.markForwarded(fx.reqID, 0) // an older generation than the stored reply
+	ctx := context.Background()
+	fx.br.pollExternalRouteReplies(ctx)
+	in, err := fx.asker.Poll(ctx, 50*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := countForwards(in.Requests, "All metrics green."); n != 1 {
+		t.Fatalf("newer generation forwards = %d, want 1", n)
+	}
 }

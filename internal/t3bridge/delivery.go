@@ -94,10 +94,10 @@ type deliveryRetry struct {
 }
 
 type deliveryRetryState struct {
-	failures  int
-	next      time.Time
-	lastLog   time.Time
-	forwarded bool // fallback notify sent; only the route save is left
+	failures     int
+	next         time.Time
+	lastLog      time.Time
+	forwardedGen int64 // reply generation whose fallback notify was sent
 }
 
 func newDeliveryRetry() *deliveryRetry {
@@ -133,9 +133,9 @@ func (d *deliveryRetry) failure(key string, now time.Time) (int, time.Duration, 
 	return st.failures, delay, logIt
 }
 
-// markForwarded records that key's fallback notify went out, so a retry
-// after a failed route save does not send it again.
-func (d *deliveryRetry) markForwarded(key string) {
+// markForwarded records that the fallback notify for reply generation gen of
+// key went out, so a retry after a failed route save does not send it again.
+func (d *deliveryRetry) markForwarded(key string, gen int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	st, ok := d.state[key]
@@ -143,16 +143,16 @@ func (d *deliveryRetry) markForwarded(key string) {
 		st = &deliveryRetryState{}
 		d.state[key] = st
 	}
-	st.forwarded = true
+	st.forwardedGen = max(st.forwardedGen, gen)
 }
 
-// wasForwarded reports whether markForwarded was called for key since its
-// last clear.
-func (d *deliveryRetry) wasForwarded(key string) bool {
+// wasForwarded reports whether reply generation gen of key (or a later one)
+// was forwarded since key's last clear. A newer generation is not covered.
+func (d *deliveryRetry) wasForwarded(key string, gen int64) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	st, ok := d.state[key]
-	return ok && st.forwarded
+	return ok && st.forwardedGen >= gen
 }
 
 // clear forgets key after a success or a give-up.
@@ -253,12 +253,16 @@ func (b *Bridge) giveUpExternalReply(ctx context.Context, ext ExternalReplyClien
 			return
 		}
 	}
-	if !b.delivery.wasForwarded(id) {
+	gen := res.Reply.Generation
+	if gen <= 0 {
+		gen = 1
+	}
+	if !b.delivery.wasForwarded(id, gen) {
 		if err := b.forwardUndeliverableReply(ctx, to, res, rt, code); err != nil {
 			retry("forward to "+to, err)
 			return
 		}
-		b.delivery.markForwarded(id)
+		b.delivery.markForwarded(id, gen)
 		b.cfg.Logger.Printf("t3 bridge: giving up on external late reply %s to thread %s (%s: %s); forwarded it to %s's Tincan inbox: %v",
 			id, rt.ThreadID, code, permanentDeliveryHint(code), to, nonNilErr(cause))
 	}
