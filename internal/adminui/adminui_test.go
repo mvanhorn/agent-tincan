@@ -3,6 +3,7 @@ package adminui
 import (
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -172,7 +173,164 @@ func TestPageWebhookFormatGuard(t *testing.T) {
 			t.Errorf("app.js lacks %q", want)
 		}
 	}
-	if strings.Contains(body, "--format openclaw") || strings.Contains(body, "--format \" + signedWebhookFormat") {
-		t.Error("app.js suggests an unsupported --format flag")
+	if strings.Contains(body, "--format openclaw") || strings.Contains(body, "signedWebhookFormat") {
+		t.Error("app.js suggests an unsupported --format flag or references removed signedWebhookFormat")
+	}
+}
+
+// Execute app.js in a minimal DOM harness under Node to catch ReferenceErrors
+// and verify agent list rendering across wake formats (none, generic webhook,
+// openclaw, and standard-webhooks).
+func TestPageRendersAgentList(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	script := get(t, Prefix+"app.js").Body.String()
+	harness := `
+const fs = require("fs");
+const vm = require("vm");
+const script = fs.readFileSync(0, "utf8");
+
+function makeEl(tag, id) {
+  const attrs = {};
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    id: id || "",
+    className: "",
+    textContent: "",
+    value: "",
+    type: "",
+    htmlFor: "",
+    checked: false,
+    disabled: false,
+    hidden: false,
+    open: false,
+    dataset: {},
+    children: [],
+    listeners: {},
+    setAttribute(k, v) { attrs[k] = String(v); if (k === "id") this.id = String(v); },
+    getAttribute(k) { return attrs[k]; },
+    addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
+    append(...items) {
+      for (const it of items) {
+        if (it !== null && it !== undefined) this.children.push(it);
+      }
+    },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    focus() {},
+  };
+  return node;
+}
+
+const byId = new Map();
+const document = {
+  hidden: false,
+  getElementById(id) {
+    if (!byId.has(id)) byId.set(id, makeEl("div", id));
+    return byId.get(id);
+  },
+  createElement(tag) { return makeEl(tag, ""); },
+  addEventListener() {},
+};
+
+const agentsPayload = {
+  relay_version: "0.36.0",
+  admin_tag: "tag:tincan-admin",
+  agents: [
+    { name: "plain", kind: "claude", wake: "none" },
+    { name: "generic", kind: "generic", wake: "webhook", wake_format: "" },
+    { name: "claw", kind: "openclaw", wake: "webhook", wake_format: "openclaw" },
+    { name: "signed", kind: "generic", wake: "webhook", wake_format: "standard-webhooks" },
+  ],
+};
+
+function findAll(node, pred, out = []) {
+  if (!node || typeof node !== "object") return out;
+  if (pred(node)) out.push(node);
+  for (const ch of (node.children || [])) findAll(ch, pred, out);
+  return out;
+}
+
+function collectText(node) {
+  if (!node) return "";
+  if (typeof node === "string") return node;
+  return [node.textContent || "", ...(node.children || []).map(collectText)].join("\n");
+}
+
+const sandbox = {
+  document,
+  window: { confirm: () => true, location: { origin: "http://relay.test" } },
+  navigator: { clipboard: { writeText: async () => {} } },
+  AbortController,
+  URL,
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  fetch: async (path) => {
+    const body = path === "/v1/agents" ? agentsPayload
+      : path === "/v1/admin/urls" ? { relay_urls: ["http://relay.test"] }
+      : path === "/v1/admin/kinds" ? { kinds: ["claude", "generic", "openclaw"] }
+      : {};
+    return { status: 200, ok: true, json: async () => body, text: async () => JSON.stringify(body) };
+  },
+  console,
+};
+
+vm.runInNewContext(script, sandbox, { filename: "app.js" });
+
+setImmediate(async () => {
+  await new Promise((r) => setTimeout(r, 20));
+  const conn = document.getElementById("conn").textContent;
+  const banner = document.getElementById("banner");
+  if (conn !== "Connected" || !banner.hidden) {
+    console.error("render failed:", { conn, bannerHidden: banner.hidden, bannerText: banner.textContent });
+    process.exit(1);
+  }
+  const list = document.getElementById("agents-list");
+  const detailsByAgent = new Map();
+  for (const d of findAll(list, (n) => n.tagName === "LI" && n.dataset && n.dataset.agent)) {
+    detailsByAgent.set(d.dataset.agent, d);
+  }
+  for (const name of ["plain", "generic", "claw", "signed"]) {
+    if (!detailsByAgent.has(name)) {
+      console.error("missing rendered agent:", name);
+      process.exit(1);
+    }
+  }
+  for (const name of ["plain", "generic", "claw"]) {
+    const inputs = findAll(detailsByAgent.get(name), (n) => n.id === "webhook-" + name);
+    if (inputs.length !== 1) {
+      console.error("expected editable webhook input for", name);
+      process.exit(1);
+    }
+  }
+  const genericText = collectText(detailsByAgent.get("generic"));
+  if (!genericText.includes("Clear saved bearer token")) {
+    console.error("generic webhook missing clear option");
+    process.exit(1);
+  }
+  const clawText = collectText(detailsByAgent.get("claw"));
+  if (clawText.includes("Clear saved bearer token") || clawText.includes("--format openclaw")) {
+    console.error("openclaw webhook rendered forbidden clear/format text:", clawText);
+    process.exit(1);
+  }
+  const signedDetails = detailsByAgent.get("signed");
+  if (findAll(signedDetails, (n) => n.id === "webhook-signed").length !== 0) {
+    console.error("standard-webhooks should not render bearer webhook input");
+    process.exit(1);
+  }
+  const signedText = collectText(signedDetails);
+  if (!signedText.includes("--format standard-webhooks")) {
+    console.error("standard-webhooks missing CLI hint:", signedText);
+    process.exit(1);
+  }
+});
+`
+	cmd := exec.Command(nodePath, "-e", harness)
+	cmd.Stdin = strings.NewReader(script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("app.js renderer test failed: %v\n%s", err, out)
 	}
 }

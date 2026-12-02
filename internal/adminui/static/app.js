@@ -665,7 +665,7 @@ function configDetails(a, draft) {
   wrap.append(kindLabel, kindSel, goodLabel, goodIn, saveMeta, saveBtn, saveErr);
   wrap.append(el("h3", "", "Wake"));
   wrap.append(wakeCurrent);
-  if (signedWebhookFormat) {
+  if (unsupportedWakeFormat) {
     wrap.append(wakeMeta);
   } else {
     wrap.append(wakeLabel, wakeIn);
