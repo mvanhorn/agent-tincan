@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -44,12 +45,16 @@ func TestApprovalCheckOffline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approval check offline: %v", err)
 	}
+	wantMode := "mode 0644"
+	if runtime.GOOS == "windows" {
+		wantMode = "mode 0666"
+	}
 	for _, want := range []string{
 		"valid",
 		"offline",
 		"hold_ttl: 2h0m0s -> 30m0s",
 		"notify:   grokbot -> instinct",
-		"mode 0644",
+		wantMode,
 		"chmod 600",
 		"council:",
 		"restores its default kind hold",

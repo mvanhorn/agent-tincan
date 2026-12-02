@@ -28,7 +28,9 @@ func TestConfigOverridePrecedence(t *testing.T) {
 func TestDiscoverAndResolveAgentConfigs(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("AppData", filepath.Join(home, "AppData", "Roaming"))
 	t.Setenv("TINCAN_CONFIG", "")
 	t.Setenv("TINCAN_RELAY", "http://env-relay") // must not make unrelated JSON files look joined
 
