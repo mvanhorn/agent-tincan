@@ -959,6 +959,19 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 	if v := s.upgradeFor(r); v != "" {
 		out["upgrade_available"] = v
 	}
+	if r.URL.Query().Get("claims") == "1" && !a.Guest.Set() {
+		const maxWhoAmIClaims = 100
+		claims, err := s.store.HeldClaims(r.Context(), name, maxWhoAmIClaims+1)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		if len(claims) > maxWhoAmIClaims {
+			claims = claims[:maxWhoAmIClaims]
+			out["claims_truncated"] = true
+		}
+		out["claims"] = emptyIfNil(claims)
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 

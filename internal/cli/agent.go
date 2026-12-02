@@ -901,6 +901,7 @@ type inboxJSON struct {
 	Replies           []client.Result    `json:"replies"`
 	RepliesRemaining  int                `json:"replies_remaining,omitempty"`
 	Held              []envelope.Held    `json:"held,omitempty"`
+	HeldTruncated     bool               `json:"held_truncated,omitempty"`
 }
 
 // peekInboxJSON is what inbox --peek --json prints. The lists are never null.
@@ -967,13 +968,13 @@ func peekInbox(ctx context.Context, r *client.Relay, wait time.Duration, asJSON 
 // heldInbox reads requests currently claimed by this agent and prints them
 // without claiming anything new or waiting for claim leases to lapse.
 func heldInbox(ctx context.Context, r *client.Relay, asJSON bool, out io.Writer) error {
-	items, held, err := r.HeldRequests(ctx)
+	hr, err := r.HeldRequests(ctx)
 	if err != nil {
 		return err
 	}
 	if asJSON {
-		reqs := make([]inboxRequestJSON, 0, len(items))
-		for _, it := range items {
+		reqs := make([]inboxRequestJSON, 0, len(hr.Requests))
+		for _, it := range hr.Requests {
 			req := it.Result.Request
 			if len(req.Exchanges) == 0 && len(it.Result.Exchanges) > 0 {
 				req.Exchanges = it.Result.Exchanges
@@ -986,22 +987,26 @@ func heldInbox(ctx context.Context, r *client.Relay, asJSON bool, out io.Writer)
 			})
 		}
 		return writeJSON(out, inboxJSON{
-			Requests: reqs,
-			Replies:  []client.Result{},
-			Held:     held,
+			Requests:      reqs,
+			Replies:       []client.Result{},
+			Held:          hr.Held,
+			HeldTruncated: hr.Truncated,
 		})
 	}
-	if len(items) == 0 {
+	if len(hr.Requests) == 0 {
 		_, err = io.WriteString(out, "No claimed requests held.\n")
 		return err
 	}
 	now := time.Now()
 	var b strings.Builder
-	for i, it := range items {
+	for i, it := range hr.Requests {
 		if i > 0 {
 			b.WriteString("\n")
 		}
 		b.WriteString(client.FormatHeldRequest(it.Result, it.Held.ClaimedAt, now))
+	}
+	if hr.Truncated {
+		fmt.Fprintf(&b, "\nNote: showing first %d claimed requests; additional claimed requests may exist on the relay.\n", len(hr.Requests))
 	}
 	_, err = io.WriteString(out, forTerminal(out, b.String()))
 	return err

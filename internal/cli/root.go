@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/spf13/cobra"
 
@@ -102,7 +103,9 @@ func withRejoinHints(cmd *cobra.Command) {
 }
 
 // withConfigFlags applies the root --config / --agent flags to client.ConfigPath
-// for the duration of the command, including withRejoinHints error handling.
+// and TINCAN_CONFIG (so child processes such as listen --exec, hooks, and doctor
+// probes inherit the selected agent config) for the duration of the command,
+// including withRejoinHints error handling.
 func withConfigFlags(cmd *cobra.Command, flagConfig, flagAgent *string) {
 	for _, c := range cmd.Commands() {
 		withConfigFlags(c, flagConfig, flagAgent)
@@ -117,14 +120,31 @@ func withConfigFlags(cmd *cobra.Command, flagConfig, flagAgent *string) {
 		if cfgFlag != "" && agentFlag != "" {
 			return errors.New("cannot use both --config and --agent")
 		}
+		var chosen string
 		if cfgFlag != "" {
-			defer client.SetConfigOverride(cfgFlag)()
+			chosen = client.ExpandHome(cfgFlag)
 		} else if agentFlag != "" {
 			p, err := client.ResolveAgentConfig(agentFlag)
 			if err != nil {
 				return err
 			}
-			defer client.SetConfigOverride(p)()
+			chosen = p
+		}
+		if chosen != "" {
+			if abs, err := filepath.Abs(chosen); err == nil {
+				chosen = abs
+			}
+			restoreOverride := client.SetConfigOverride(chosen)
+			prevEnv, hadEnv := os.LookupEnv("TINCAN_CONFIG")
+			_ = os.Setenv("TINCAN_CONFIG", chosen)
+			defer func() {
+				if hadEnv {
+					_ = os.Setenv("TINCAN_CONFIG", prevEnv)
+				} else {
+					_ = os.Unsetenv("TINCAN_CONFIG")
+				}
+				restoreOverride()
+			}()
 		}
 		return run(c, args)
 	}

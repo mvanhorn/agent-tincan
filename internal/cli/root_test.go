@@ -7,7 +7,9 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -163,4 +165,64 @@ func TestRootConfigAndAgentFlags(t *testing.T) {
 	if err := cmd.ParseFlags([]string{"--config", museCfg}); err != nil {
 		t.Fatalf("t3 doctor ParseFlags --config: %v", err)
 	}
+}
+
+// Root --agent and --config propagate the resolved absolute TINCAN_CONFIG to
+// spawned child processes and restore the parent's environment afterward.
+func TestRootConfigAndAgentFlagsPropagateEnvToChildren(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sh child check is unix-only")
+	}
+	home := t.TempDir()
+	setHome(t, home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("TINCAN_CONFIG", "/prior/config.json")
+
+	cfgDir := filepath.Join(home, ".config", "tincan")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	piCfg := filepath.Join(cfgDir, "pi.json")
+	if err := client.SaveConfigTo(piCfg, client.Config{Relay: "http://tincan-relay", Agent: "pi"}); err != nil {
+		t.Fatal(err)
+	}
+
+	checkChild := func(args []string, wantPath string) {
+		t.Helper()
+		var childEnv string
+		probe := &cobra.Command{
+			Use: "probe-child",
+			RunE: func(*cobra.Command, []string) error {
+				out, err := exec.Command("sh", "-c", `printf %s "$TINCAN_CONFIG"`).Output()
+				if err != nil {
+					return err
+				}
+				childEnv = string(out)
+				return nil
+			},
+		}
+		var fc, fa string
+		wrapped := &cobra.Command{Use: "tincan", SilenceUsage: true, SilenceErrors: true, TraverseChildren: true}
+		wrapped.PersistentFlags().StringVar(&fc, "config", "", "")
+		wrapped.PersistentFlags().StringVar(&fa, "agent", "", "")
+		wrapped.AddCommand(probe)
+		withConfigFlags(wrapped, &fc, &fa)
+
+		if _, _, err := runSplit(t, wrapped, args...); err != nil {
+			t.Fatalf("args %v: %v", args, err)
+		}
+		if childEnv != wantPath {
+			t.Fatalf("args %v: child saw TINCAN_CONFIG=%q, want %q", args, childEnv, wantPath)
+		}
+		if got := os.Getenv("TINCAN_CONFIG"); got != "/prior/config.json" {
+			t.Fatalf("TINCAN_CONFIG after command = %q, want restored /prior/config.json", got)
+		}
+	}
+
+	absPi, err := filepath.Abs(piCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkChild([]string{"--agent", "pi", "probe-child"}, absPi)
+	checkChild([]string{"--config", piCfg, "probe-child"}, absPi)
 }

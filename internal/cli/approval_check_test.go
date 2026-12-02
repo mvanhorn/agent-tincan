@@ -184,3 +184,118 @@ func TestApprovalCheckOnlineWithRosterRoomsAndTaskHost(t *testing.T) {
 		t.Fatalf("approval check mutated rooms: %+v %v", rms, err)
 	}
 }
+
+// A remote --relay check without --current must NOT silently diff against a
+// local approval.json in this machine's default relay state dir.
+func TestApprovalCheckRemoteRelayDoesNotReadLocalStateDir(t *testing.T) {
+	m := testrelay.New(t, relay.Config{})
+	home := t.TempDir()
+	setHome(t, home)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+
+	// Plant a decoy approval.json in the local machine's default state dir.
+	localState := defaultStateDir()
+	if err := os.MkdirAll(localState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localState, "approval.json"), []byte(`{
+		"gate": {"local-decoy-target": {"from": "*"}},
+		"notify": "local-decoy-notify",
+		"hold_ttl": "9h"
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	candidate := filepath.Join(t.TempDir(), "candidate.json")
+	if err := os.WriteFile(candidate, []byte(`{"gate":{"muse":{"from":["grokbot"]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout, _, err := runSplit(t, approvalGroupCmd(), "check", candidate, "--relay", m.URL("admin"))
+	if err != nil {
+		t.Fatalf("approval check --relay: %v", err)
+	}
+	if strings.Contains(stdout, "local-decoy-target") || strings.Contains(stdout, "local-decoy-notify") || strings.Contains(stdout, "9h") {
+		t.Fatalf("remote --relay check read local state dir approval.json:\n%s", stdout)
+	}
+	if !strings.Contains(stdout, "pass --current <file>") {
+		t.Fatalf("remote --relay check without --current should advise --current:\n%s", stdout)
+	}
+
+	jsonOut, _, err := runSplit(t, approvalGroupCmd(), "check", candidate, "--relay", m.URL("admin"), "--json")
+	if err != nil {
+		t.Fatalf("approval check --relay --json: %v", err)
+	}
+	var rep approvalCheckReport
+	if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, jsonOut)
+	}
+	if rep.CurrentKnown || rep.CurrentPath != "" {
+		t.Fatalf("expected CurrentKnown=false and empty CurrentPath, got %+v", rep)
+	}
+	if len(rep.Targets) != 1 || rep.Targets[0].Name != "muse" {
+		t.Fatalf("expected only candidate target muse, got %+v", rep.Targets)
+	}
+}
+
+// Room eligibility and task-host eligibility follow different relay rules:
+// phone and web chat agents can join rooms (so gating removes/restores room
+// eligibility) while already being ineligible for task hosting by kind.
+func TestApprovalCheckSeparatesRoomAndTaskHostEligibility(t *testing.T) {
+	m := testrelay.New(t, relay.Config{})
+	ctx := context.Background()
+	admin := m.Client(t, "admin")
+
+	addAgent := func(name, kind string) {
+		t.Helper()
+		m.AddMachine(t, name, identity.Node{ID: "n-" + name, Name: name})
+		code, err := admin.InviteKind(ctx, name, kind)
+		if err != nil {
+			t.Fatalf("invite %s: %v", name, err)
+		}
+		if _, err := m.Client(t, name).Join(ctx, code); err != nil {
+			t.Fatalf("join %s: %v", name, err)
+		}
+	}
+	addAgent("my-phone", "phone")
+	addAgent("web-chat", "chatgpt-web")
+	addAgent("web-chat-ungate", "claude-web")
+
+	dir := t.TempDir()
+	current := filepath.Join(dir, "current.json")
+	candidate := filepath.Join(dir, "candidate.json")
+	if err := os.WriteFile(current, []byte(`{
+		"gate": {
+			"web-chat-ungate": {"from": ["grokbot"]}
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(candidate, []byte(`{
+		"gate": {
+			"my-phone": {"from": []},
+			"web-chat": {"from": ["grokbot"]}
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout, _, err := runSplit(t, approvalGroupCmd(), "check", candidate, "--current", current, "--relay", m.URL("admin"))
+	if err != nil {
+		t.Fatalf("approval check: %v", err)
+	}
+	for _, want := range []string{
+		"my-phone (phone):",
+		"loses room eligibility",
+		"already ineligible for task hosting (a phone agent asks and takes no requests)",
+		"web-chat (chatgpt-web):",
+		"already ineligible for task hosting (a chatgpt-web agent is driven through a web chat page and has no task tools)",
+		"web-chat-ungate (claude-web):",
+		"regains room eligibility (still ineligible for task hosting: a claude-web agent is driven through a web chat page and has no task tools)",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("eligibility output missing %q:\n%s", want, stdout)
+		}
+	}
+}

@@ -3,6 +3,9 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -310,5 +313,94 @@ func TestInboxMutuallyExclusiveFlags(t *testing.T) {
 	}
 	if _, _, err := runSplit(t, inboxCmd(), "--held", "--wait", "1s"); err == nil {
 		t.Fatal("expected error for --held --wait")
+	}
+}
+
+// inbox --held recovers more than 10 claimed requests (past the 10-item
+// X-Tincan-Held header cap) via GET /v1/whoami?claims=1.
+func TestInboxHeldRecoversMoreThanTenClaims(t *testing.T) {
+	m := testrelay.New(t, relay.Config{})
+	ctx := context.Background()
+	grok, muse := m.Client(t, "grokbot"), m.Client(t, "muse")
+
+	const total = 12
+	for i := range total {
+		req, err := grok.Send(ctx, "muse", fmt.Sprintf("task %d", i), envelope.KindAsk, "", false)
+		if err != nil {
+			t.Fatalf("send %d: %v", i, err)
+		}
+		if _, err := muse.Claim(ctx, req.ID); err != nil {
+			t.Fatalf("claim %d: %v", i, err)
+		}
+	}
+
+	useConfig(t, client.Config{Relay: m.URL("muse"), Agent: "muse"})
+	stdout, stderr, err := runSplit(t, inboxCmd(), "--held", "--json")
+	if err != nil || stderr != "" {
+		t.Fatalf("inbox --held --json: err=%v stderr=%q", err, stderr)
+	}
+	var doc inboxJSON
+	if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, stdout)
+	}
+	if len(doc.Requests) != total || len(doc.Held) != total {
+		t.Fatalf("got %d requests / %d held, want %d", len(doc.Requests), len(doc.Held), total)
+	}
+	if doc.HeldTruncated {
+		t.Fatalf("expected held_truncated=false for %d claims", total)
+	}
+}
+
+// Against an older relay that omits the "claims" field on /v1/whoami and caps
+// X-Tincan-Held at 10 items, inbox --held surfaces held_truncated cleanly.
+func TestInboxHeldOlderRelaySignalsTruncation(t *testing.T) {
+	now := time.Now().UTC()
+	headerItems := make([]envelope.Held, 10)
+	for i := range headerItems {
+		headerItems[i] = envelope.Held{ID: fmt.Sprintf("r%02d", i), From: "grokbot", ClaimedAt: now}
+	}
+	headerJSON, err := json.Marshal(headerItems)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(client.HeldHeader, string(headerJSON))
+		switch {
+		case r.URL.Path == "/v1/whoami":
+			// Simulate an older relay that ignores ?claims=1 and omits "claims".
+			_, _ = w.Write([]byte(`{"name":"muse","kind":"generic"}`))
+		case strings.HasPrefix(r.URL.Path, "/v1/requests/"):
+			id := strings.TrimPrefix(r.URL.Path, "/v1/requests/")
+			_ = json.NewEncoder(w).Encode(client.Result{
+				Request: envelope.Request{ID: id, From: "grokbot", To: "muse", Kind: envelope.KindAsk, Body: "body " + id},
+				Status:  envelope.StatusClaimed,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	useConfig(t, client.Config{Relay: srv.URL, Agent: "muse"})
+	stdout, stderr, err := runSplit(t, inboxCmd(), "--held", "--json")
+	if err != nil || stderr != "" {
+		t.Fatalf("older relay --held --json: err=%v stderr=%q", err, stderr)
+	}
+	var doc inboxJSON
+	if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, stdout)
+	}
+	if len(doc.Requests) != 10 || !doc.HeldTruncated {
+		t.Fatalf("expected 10 requests with held_truncated=true, got %d truncated=%v", len(doc.Requests), doc.HeldTruncated)
+	}
+
+	textOut, _, err := runSplit(t, inboxCmd(), "--held")
+	if err != nil {
+		t.Fatalf("older relay --held text: %v", err)
+	}
+	if !strings.Contains(textOut, "showing first 10 claimed requests") {
+		t.Fatalf("plain-text --held missing truncation note:\n%s", textOut)
 	}
 }

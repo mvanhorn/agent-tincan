@@ -39,18 +39,28 @@ const taskHostEvent = "task-host"
 // owner's approval.json change after a host is named. So every use of the
 // mark calls this again, and an agent it refuses is a suspended host that
 // gets nothing a host gets.
-func (s *Server) taskHostRefusal(a identity.Agent) string {
+// TaskHostKindRefusal returns the reason an agent with the given kind or guest
+// status cannot be a task host regardless of approval.json, or "" when its
+// kind is eligible.
+func TaskHostKindRefusal(kind string, guest bool) string {
 	switch {
-	case a.Guest.Set():
+	case guest:
 		return "it is a guest"
-	case a.Kind == onboard.KindPhone:
+	case kind == onboard.KindPhone:
 		return "a phone agent asks and takes no requests"
-	case roomServiceKinds[a.Kind]:
-		return a.Kind + " is a service agent"
-	case a.Kind == onboard.KindCouncil:
+	case roomServiceKinds[kind]:
+		return kind + " is a service agent"
+	case kind == onboard.KindCouncil:
 		return "asks to a council agent are held for the owner's approval"
-	case onboard.IsWebChatKind(a.Kind) || onboard.IsHeldWebKind(a.Kind):
-		return "a " + a.Kind + " agent is driven through a web chat page and has no task tools"
+	case onboard.IsWebChatKind(kind) || onboard.IsHeldWebKind(kind):
+		return "a " + kind + " agent is driven through a web chat page and has no task tools"
+	}
+	return ""
+}
+
+func (s *Server) taskHostRefusal(a identity.Agent) string {
+	if reason := TaskHostKindRefusal(a.Kind, a.Guest.Set()); reason != "" {
+		return reason
 	}
 	rp, ok := s.preparer().(RoomPolicy)
 	if !ok {
