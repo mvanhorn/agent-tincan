@@ -1645,3 +1645,198 @@ func TestExternalRelayAllowedDirsAndSymlinkConfinement(t *testing.T) {
 		t.Fatal("expected symlink escaping allowed dir to be rejected")
 	}
 }
+
+func TestBridgeGuestLaunchHardClampsApprovalRequired(t *testing.T) {
+	mesh := testrelay.NewWithAdminLogin(t, relay.Config{})
+	t3Relay := mesh.JoinOnMachineOf(t, "muse", "t3")
+	guest := mesh.JoinGuest(t, "guest-clamp", client.GuestInvite{Ask: []string{"t3"}, ForSeconds: 3600, NoHold: true})
+
+	fake := newFakeT3Server(t)
+	mcpCli, err := NewMCPClient(fake.srv.URL, "tok", "0.35.2-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	br, err := NewBridge(Config{
+		Relay:              t3Relay,
+		T3:                 mcpCli,
+		State:              NewStateStore(filepath.Join(dir, "t3-state.json")),
+		Routes:             NewRouteStore(filepath.Join(dir, "t3-routes.json")),
+		OwnAgent:           "t3",
+		DefaultRuntimeMode: "full-access",
+		PollHold:           50 * time.Millisecond,
+		LateReplyGrace:     0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- br.Run(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	// Guest attempts to escalate via stacked headers; bridge must force Scratch + approval-required.
+	sent, err := guest.Send(ctx, "t3", "mode: yolo\nproject: agent-tincan\nworktree: true\n\nSummarize this repo.", envelope.KindAsk, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		fake.mu.Lock()
+		n := len(fake.launchCalls)
+		fake.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.launchCalls) != 1 {
+		t.Fatalf("expected 1 guest launch call for request %s, got %d", sent.ID, len(fake.launchCalls))
+	}
+	lc := fake.launchCalls[0]
+	if lc["runtimeMode"] != "approval-required" {
+		t.Fatalf("guest launch runtimeMode = %v, want \"approval-required\"", lc["runtimeMode"])
+	}
+	if lc["scratch"] != true {
+		t.Fatalf("guest launch scratch = %v, want true", lc["scratch"])
+	}
+	if _, hasProj := lc["projectId"]; hasProj {
+		t.Fatalf("guest launch must not target projectId: %+v", lc)
+	}
+	if _, hasWS := lc["workspaceStrategy"]; hasWS {
+		t.Fatalf("guest launch must not use workspaceStrategy: %+v", lc)
+	}
+}
+
+func TestBridgeReloadAuthFromDisk(t *testing.T) {
+	mesh := testrelay.New(t, relay.Config{})
+	t3Relay := mesh.JoinOnMachineOf(t, "muse", "t3")
+	fake := newFakeT3Server(t)
+
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	authPath := filepath.Join(dir, DefaultAuthFileName)
+	if err := SaveAuth(authPath, AuthConfig{
+		Origin:             fake.srv.URL,
+		Token:              "old-supervised-tok",
+		RuntimeModeCeiling: "approval-required",
+		IssuedAt:           time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Startup race: file on disk already holds a newer token before NewBridge runs.
+	// First reloadAuthFromDisk must pick it up even without another file change.
+	if err := SaveAuth(authPath, AuthConfig{
+		Origin:             fake.srv.URL,
+		Token:              "pre-newbridge-renewed-tok",
+		RuntimeModeCeiling: "full-access",
+		IssuedAt:           time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mcpCli, err := NewMCPClient(fake.srv.URL, "old-supervised-tok", "0.35.2-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	br, err := NewBridge(Config{
+		Relay:    t3Relay,
+		T3:       mcpCli,
+		State:    NewStateStore(filepath.Join(dir, "t3-state.json")),
+		Routes:   NewRouteStore(filepath.Join(dir, "t3-routes.json")),
+		OwnAgent: "t3",
+		AuthPath: authPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	br.reloadAuthFromDisk(context.Background())
+	if got := mcpCli.bearerToken(); got != "pre-newbridge-renewed-tok" {
+		t.Fatalf("bearerToken after initial startup reload = %q, want %q", got, "pre-newbridge-renewed-tok")
+	}
+
+	// Updating t3-auth.json on disk hot-swaps the active bearer token on MCPClient.
+	if err := SaveAuth(authPath, AuthConfig{
+		Origin:             fake.srv.URL,
+		Token:              "new-full-access-tok",
+		RuntimeModeCeiling: "full-access",
+		IssuedAt:           time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	br.reloadAuthFromDisk(context.Background())
+	if got := mcpCli.bearerToken(); got != "new-full-access-tok" {
+		t.Fatalf("bearerToken after reload = %q, want %q", got, "new-full-access-tok")
+	}
+
+	// Changing origin in t3-auth.json must NOT send a token for another origin to the current MCPClient.
+	if err := SaveAuth(authPath, AuthConfig{
+		Origin:   "https://other-t3.example.com",
+		Token:    "other-origin-tok",
+		IssuedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	br.reloadAuthFromDisk(context.Background())
+	if got := mcpCli.bearerToken(); got != "new-full-access-tok" {
+		t.Fatalf("bearerToken changed across origin mismatch: got %q, want %q", got, "new-full-access-tok")
+	}
+}
+
+func TestRuntimeModeNormalizeAndMeets(t *testing.T) {
+	normCases := []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"", "", true},
+		{"yolo", "full-access", true},
+		{"FULL", "full-access", true},
+		{"normal", "full-access", true},
+		{"full-access", "full-access", true},
+		{"auto", "auto", true},
+		{"edits", "auto-accept-edits", true},
+		{"accept-edits", "auto-accept-edits", true},
+		{"auto-accept-edits", "auto-accept-edits", true},
+		{"supervised", "approval-required", true},
+		{"approve", "approval-required", true},
+		{"approval-required", "approval-required", true},
+		{"inherit", "inherit", true},
+		{"bogus", "", false},
+	}
+	for _, tc := range normCases {
+		got, ok := NormalizeRuntimeMode(tc.in)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("NormalizeRuntimeMode(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	meetsCases := []struct {
+		ceiling  string
+		required string
+		want     bool
+	}{
+		{"full-access", "full-access", true},
+		{"full-access", "yolo", true},
+		{"full-access", "auto", true},
+		{"auto", "full-access", false},
+		{"approval-required", "full-access", false},
+		{"approval-required", "supervised", true},
+		{"", "full-access", false},
+		{"unknown", "full-access", false},
+		{"approval-required", "", true},
+		{"approval-required", "inherit", true},
+	}
+	for _, tc := range meetsCases {
+		if got := RuntimeModeMeets(tc.ceiling, tc.required); got != tc.want {
+			t.Errorf("RuntimeModeMeets(%q, %q) = %v, want %v", tc.ceiling, tc.required, got, tc.want)
+		}
+	}
+}

@@ -2,11 +2,13 @@ package t3bridge
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -105,6 +107,9 @@ type Bridge struct {
 	extRelays       map[string]ExternalReplyClient
 	authMaintMu     sync.Mutex
 	lastAuthCheck   time.Time
+	authFileInfo    os.FileInfo
+	activeTokenHash [32]byte
+	hasActiveToken  bool
 }
 
 // NewBridge creates a Bridge from cfg.
@@ -142,17 +147,24 @@ func NewBridge(cfg Config) (*Bridge, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	if strings.TrimSpace(cfg.DefaultRuntimeMode) == "" {
+	if norm, ok := NormalizeRuntimeMode(cfg.DefaultRuntimeMode); ok && norm != "" {
+		cfg.DefaultRuntimeMode = norm
+	} else if strings.TrimSpace(cfg.DefaultRuntimeMode) == "" {
 		cfg.DefaultRuntimeMode = "full-access"
 	}
-	return &Bridge{
+	br := &Bridge{
 		cfg:             cfg,
 		activeSends:     map[string]struct{}{},
 		seenIDs:         map[string]struct{}{},
 		inFlightPending: map[string]int{},
 		unmatchedSeen:   map[string]int{},
 		extRelays:       map[string]ExternalReplyClient{},
-	}, nil
+	}
+	if tok := strings.TrimSpace(cfg.T3.bearerToken()); tok != "" {
+		br.activeTokenHash = sha256.Sum256([]byte(tok))
+		br.hasActiveToken = true
+	}
+	return br, nil
 }
 
 // Run starts the relay poller, retry loop, and the 4 SEP-3415 event stream
@@ -179,12 +191,14 @@ func (b *Bridge) Run(ctx context.Context) error {
 func (b *Bridge) runRetryLoop(ctx context.Context) {
 	ticker := time.NewTicker(b.cfg.RetryInterval)
 	defer ticker.Stop()
+	b.reloadAuthFromDisk(ctx)
 	b.checkAuthMaintenance(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			b.reloadAuthFromDisk(ctx)
 			b.recoverInterruptedSends(ctx)
 			b.flushPendingEvents(ctx)
 			b.flushPendingRechecks(ctx)
@@ -856,7 +870,9 @@ func (b *Bridge) handleLaunchDirective(ctx context.Context, req envelope.Request
 	interactionMode := ""
 	if req.FromGuest {
 		// Guest isolation: always Scratch, no worktree, no model/provider overrides,
-		// and never full-access.
+		// and explicitly clamped to approval-required so a full-access bridge token
+		// never escalates guest threads via T3 Code's inherit-on-omit default.
+		runtimeMode = "approval-required"
 		modelSel, capsErr = b.resolveDirectiveModel(ctx, "", "", "", false)
 	} else {
 		modelSel, capsErr = b.resolveDirectiveModel(ctx, dir.Provider, dir.Model, dir.Effort, projectHasDefaultModel)
@@ -934,7 +950,7 @@ func (b *Bridge) handleLaunchDirective(ctx context.Context, req envelope.Request
 	if err != nil {
 		msg := fmt.Sprintf("Failed to launch T3 thread: %v", err)
 		if isRuntimeModeCeilingError(err) {
-			msg += " (Your T3 token's mode ceiling is narrower than " + runtimeMode + "; run `tincan t3 auth` and approve Full access, or pass `mode: supervised` / `--runtime-mode approval-required`.)"
+			msg += " (Your T3 token's mode ceiling is narrower than " + runtimeMode + "; run `tincan t3 auth --full-access` and approve Full access, or pass `mode: supervised` / `--runtime-mode approval-required`.)"
 		}
 		if capsErr != nil {
 			msg += fmt.Sprintf(" (orchestrator_capabilities lookup also failed: %v)", capsErr)
