@@ -599,6 +599,9 @@ func (b *Bridge) pollExternalRouteReplies(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		if !b.delivery.ready(rt.RequestID, now) {
+			continue
+		}
 		ext, err := b.externalRelayFor(rt.FromConfig)
 		if err != nil {
 			continue
@@ -631,15 +634,46 @@ func (b *Bridge) pollExternalRouteReplies(ctx context.Context) {
 		msg := formatLateReplyWithRoute(res, latest)
 		clientReqID := fmt.Sprintf("tincan-reply-%s-g%d", rt.RequestID, gen)
 		if err := b.cfg.T3.SendThreadMessage(ctx, latest.ThreadID, msg, clientReqID); err != nil {
-			if isThreadGoneError(err) {
+			switch classifyDeliveryError(err) {
+			case deliveryThreadGone:
+				b.delivery.clear(rt.RequestID)
 				b.cfg.Logger.Printf("t3 bridge: originating thread %s gone for external reply %s; acking", latest.ThreadID, rt.RequestID)
 				_ = b.cfg.Routes.MarkInlineDone(rt.RequestID)
 				_ = ext.AckReplies(ctx, nil, envelope.ReplyAck{ID: rt.RequestID, Generation: res.Reply.Generation})
-				continue
+			case deliveryPermanent:
+				// Stop for good. Reading the reply with Get already marked it
+				// seen in the asker's inbox, so forward it there as a notify
+				// instead of losing it.
+				code := nonEmpty(t3FailureCode(err), "permanent")
+				to := latest.FromAgent
+				if to == "" {
+					b.delivery.clear(rt.RequestID)
+					_ = b.cfg.Routes.MarkUndeliverable(rt.RequestID, code)
+					b.cfg.Logger.Printf("t3 bridge: giving up on external late reply %s to thread %s (%s: %s); no asking agent recorded, read it with `tincan get %s`: %v",
+						rt.RequestID, latest.ThreadID, code, permanentDeliveryHint(code), rt.RequestID, err)
+					continue
+				}
+				if fErr := b.forwardUndeliverableReply(ctx, to, res, latest, code); fErr != nil {
+					n, delay, logIt := b.delivery.failure(rt.RequestID, b.cfg.Now())
+					if logIt {
+						b.cfg.Logger.Printf("t3 bridge: forward undeliverable reply %s to %s failed (attempt %d, next retry in %s): %v", rt.RequestID, to, n, delay, fErr)
+					}
+					continue
+				}
+				b.delivery.clear(rt.RequestID)
+				_ = b.cfg.Routes.MarkUndeliverable(rt.RequestID, code)
+				_ = ext.AckReplies(ctx, nil, envelope.ReplyAck{ID: rt.RequestID, Generation: res.Reply.Generation})
+				b.cfg.Logger.Printf("t3 bridge: giving up on external late reply %s to thread %s (%s: %s); forwarded it to %s's Tincan inbox: %v",
+					rt.RequestID, latest.ThreadID, code, permanentDeliveryHint(code), to, err)
+			default:
+				n, delay, logIt := b.delivery.failure(rt.RequestID, b.cfg.Now())
+				if logIt {
+					b.cfg.Logger.Printf("t3 bridge: deliver external late reply %s to thread %s failed (attempt %d, next retry in %s): %v", rt.RequestID, latest.ThreadID, n, delay, err)
+				}
 			}
-			b.cfg.Logger.Printf("t3 bridge: deliver external late reply %s to thread %s failed: %v", rt.RequestID, latest.ThreadID, err)
 			continue
 		}
+		b.delivery.clear(rt.RequestID)
 		_ = b.cfg.Routes.MarkDelivered(rt.RequestID, gen)
 		if isTerminalExternalStatus(res.Status) {
 			_ = b.cfg.Routes.MarkInlineDone(rt.RequestID)

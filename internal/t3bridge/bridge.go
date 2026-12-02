@@ -105,6 +105,7 @@ type Bridge struct {
 	extRelays       map[string]ExternalReplyClient
 	authMaintMu     sync.Mutex
 	lastAuthCheck   time.Time
+	delivery        *deliveryRetry
 }
 
 // NewBridge creates a Bridge from cfg.
@@ -152,6 +153,7 @@ func NewBridge(cfg Config) (*Bridge, error) {
 		inFlightPending: map[string]int{},
 		unmatchedSeen:   map[string]int{},
 		extRelays:       map[string]ExternalReplyClient{},
+		delivery:        newDeliveryRetry(),
 	}, nil
 }
 
@@ -1397,8 +1399,8 @@ func (b *Bridge) handleUnseenReplies(ctx context.Context, replies []client.Resul
 			deferred++
 			continue
 		}
-		if !ok || rt.Notice || rt.InlineDone {
-			if ok && (rt.Notice || rt.InlineDone) {
+		if !ok || rt.Notice || rt.InlineDone || rt.Undeliverable {
+			if ok && (rt.Notice || rt.InlineDone || rt.Undeliverable) {
 				_ = b.cfg.Relay.AckReplies(ctx, nil, envelope.ReplyAck{ID: res.Request.ID, Generation: res.Reply.Generation})
 				b.clearUnmatched(unmatchedKey)
 				continue
@@ -1433,18 +1435,40 @@ func (b *Bridge) handleUnseenReplies(ctx context.Context, replies []client.Resul
 			continue
 		}
 
-		msg := formatLateReplyWithRoute(res, rt)
-		clientReqID := fmt.Sprintf("tincan-reply-%s-g%d", res.Request.ID, gen)
-		if err := b.cfg.T3.SendThreadMessage(ctx, rt.ThreadID, msg, clientReqID); err != nil {
-			if isThreadGoneError(err) {
-				b.cfg.Logger.Printf("t3 bridge: originating thread %s gone for reply %s; acking", rt.ThreadID, res.Request.ID)
-				_ = b.cfg.Relay.AckReplies(ctx, nil, envelope.ReplyAck{ID: res.Request.ID, Generation: res.Reply.Generation})
-				continue
-			}
-			b.cfg.Logger.Printf("t3 bridge: deliver late reply %s to thread %s failed: %v", res.Request.ID, rt.ThreadID, err)
+		if !b.delivery.ready(res.Request.ID, now) {
 			deferred++
 			continue
 		}
+
+		msg := formatLateReplyWithRoute(res, rt)
+		clientReqID := fmt.Sprintf("tincan-reply-%s-g%d", res.Request.ID, gen)
+		if err := b.cfg.T3.SendThreadMessage(ctx, rt.ThreadID, msg, clientReqID); err != nil {
+			switch classifyDeliveryError(err) {
+			case deliveryThreadGone:
+				b.delivery.clear(res.Request.ID)
+				b.cfg.Logger.Printf("t3 bridge: originating thread %s gone for reply %s; acking", rt.ThreadID, res.Request.ID)
+				_ = b.cfg.Relay.AckReplies(ctx, nil, envelope.ReplyAck{ID: res.Request.ID, Generation: res.Reply.Generation})
+			case deliveryPermanent:
+				// The bridge's own inbox is the asker's inbox here; leaving the
+				// reply unacked would make every Poll return it again. Record the
+				// give-up, ack, and name the request so it can be read with
+				// tincan get.
+				b.delivery.clear(res.Request.ID)
+				code := nonEmpty(t3FailureCode(err), "permanent")
+				_ = b.cfg.Routes.MarkUndeliverable(res.Request.ID, code)
+				b.cfg.Logger.Printf("t3 bridge: giving up on late reply %s to thread %s (%s: %s); acked, read it with `tincan get %s`: %v",
+					res.Request.ID, rt.ThreadID, code, permanentDeliveryHint(code), res.Request.ID, err)
+				_ = b.cfg.Relay.AckReplies(ctx, nil, envelope.ReplyAck{ID: res.Request.ID, Generation: res.Reply.Generation})
+			default:
+				n, delay, logIt := b.delivery.failure(res.Request.ID, now)
+				if logIt {
+					b.cfg.Logger.Printf("t3 bridge: deliver late reply %s to thread %s failed (attempt %d, next retry in %s): %v", res.Request.ID, rt.ThreadID, n, delay, err)
+				}
+				deferred++
+			}
+			continue
+		}
+		b.delivery.clear(res.Request.ID)
 		_ = b.cfg.Routes.MarkDelivered(res.Request.ID, gen)
 		if err := b.cfg.Relay.AckReplies(ctx, nil, envelope.ReplyAck{ID: res.Request.ID, Generation: res.Reply.Generation}); err != nil {
 			b.cfg.Logger.Printf("t3 bridge: ack reply %s failed (marked delivered so retry will not double-send): %v", res.Request.ID, err)

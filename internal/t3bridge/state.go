@@ -174,17 +174,21 @@ func (s *StateStore) prune(st *StateData) {
 // OutboundRoute maps an outbound Tincan request sent from a T3 thread back to
 // that originating T3 thread for late-reply delivery.
 type OutboundRoute struct {
-	RequestID     string    `json:"request_id"`
-	ThreadID      string    `json:"thread_id,omitempty"`
-	ToAgent       string    `json:"to_agent,omitempty"`
-	FromAgent     string    `json:"from_agent,omitempty"`
-	FromConfig    string    `json:"from_config,omitempty"`
-	PromptSnippet string    `json:"prompt_snippet,omitempty"`
-	DeliveredGen  int64     `json:"delivered_gen,omitempty"`
-	InlineDone    bool      `json:"inline_done,omitempty"`
-	Notice        bool      `json:"notice,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	RequestID     string `json:"request_id"`
+	ThreadID      string `json:"thread_id,omitempty"`
+	ToAgent       string `json:"to_agent,omitempty"`
+	FromAgent     string `json:"from_agent,omitempty"`
+	FromConfig    string `json:"from_config,omitempty"`
+	PromptSnippet string `json:"prompt_snippet,omitempty"`
+	DeliveredGen  int64  `json:"delivered_gen,omitempty"`
+	InlineDone    bool   `json:"inline_done,omitempty"`
+	Notice        bool   `json:"notice,omitempty"`
+	// Undeliverable is set when T3 Code permanently refused delivering a
+	// reply into ThreadID; the reply is left for the asker's Tincan inbox.
+	Undeliverable       bool      `json:"undeliverable,omitempty"`
+	UndeliverableReason string    `json:"undeliverable_reason,omitempty"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
 }
 
 // RouteData is the persisted JSON body of t3-routes.json.
@@ -246,7 +250,7 @@ func (r *RouteStore) PendingExternalRoutes(ownAgent string) ([]OutboundRoute, er
 			return err
 		}
 		for _, rt := range d.Routes {
-			if rt.Notice || rt.InlineDone || rt.ThreadID == "" || rt.FromConfig == "" {
+			if rt.Notice || rt.InlineDone || rt.Undeliverable || rt.ThreadID == "" || rt.FromConfig == "" {
 				continue
 			}
 			if ownAgent != "" && rt.FromAgent == ownAgent {
@@ -286,6 +290,22 @@ func (r *RouteStore) MarkInlineDone(requestID string) error {
 	return r.Update(func(d *RouteData) {
 		if rt, ok := d.Routes[requestID]; ok {
 			rt.InlineDone = true
+			rt.UpdatedAt = r.now().UTC()
+			d.Routes[requestID] = rt
+		}
+	})
+}
+
+// MarkUndeliverable records that T3 Code permanently refused delivering
+// replies for requestID into its thread, so retries stop.
+func (r *RouteStore) MarkUndeliverable(requestID, reason string) error {
+	if requestID == "" {
+		return nil
+	}
+	return r.Update(func(d *RouteData) {
+		if rt, ok := d.Routes[requestID]; ok {
+			rt.Undeliverable = true
+			rt.UndeliverableReason = reason
 			rt.UpdatedAt = r.now().UTC()
 			d.Routes[requestID] = rt
 		}

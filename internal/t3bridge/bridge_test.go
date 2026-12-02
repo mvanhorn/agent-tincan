@@ -39,6 +39,7 @@ type fakeT3Server struct {
 	organizeCalls  []map[string]any
 	threadConfigs  map[string]ThreadConfigResult
 	failConfigure  bool
+	sendErrText    map[string]string // threadId -> t3_thread_send error text
 	refreshHits    int
 	readCalls      []string
 	streamChans    map[string][]chan EventOccurrence
@@ -215,6 +216,13 @@ func (f *fakeT3Server) handleTool(w http.ResponseWriter, id int64, tool string, 
 			writeRPC(w, id, map[string]any{
 				"isError": true,
 				"content": []map[string]any{{"type": "text", "text": "thread not found"}},
+			})
+			return
+		}
+		if text := f.sendErrText[tid]; text != "" {
+			writeRPC(w, id, map[string]any{
+				"isError": true,
+				"content": []map[string]any{{"type": "text", "text": text}},
 			})
 			return
 		}

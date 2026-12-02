@@ -69,7 +69,17 @@ tincan t3 serve --config ~/.config/tincan/t3.json --default-provider codex --def
 tincan t3 doctor --config ~/.config/tincan/t3.json
 ```
 
-`tincan t3 doctor` checks the relay, `t3-auth.json` validity and expiry, the token's live `t3 mode ceiling` (warning loudly if clamped to `approval-required`), SEP-3415 `events/list` + `events/stream`, service status, saved bridge state, and every discovered T3 provider.
+`tincan t3 doctor` checks the relay, `t3-auth.json` validity and expiry, the token's `t3 mode ceiling`, SEP-3415 `events/list` + `events/stream`, service status, saved bridge state, and every discovered T3 provider.
+
+The mode ceiling check reads the live ceiling from `orchestrator_capabilities`, says whether `t3-auth.json` records it, and compares it with the mode the bridge's threads run in (the LaunchAgent's `--runtime-mode`, else `full-access`). When the ceiling is lower, T3 Code refuses every send into those threads with `runtime_mode_escalation_denied`, and doctor warns with the fix: run `tincan t3 auth --config <t3.json>` again and choose Full access on T3 Code's approval page. Tokens issued before v0.35 never saved `runtime_mode_ceiling`; `tincan t3 serve` now records it on start and logs a warning when it is too low.
+
+### Late-reply delivery failures
+
+When T3 Code rejects a late reply, the bridge sorts the error:
+
+- Permanent (`runtime_mode_escalation_denied`, `permission_denied`, and other refusals a retry cannot fix): the bridge stops trying that route, logs one line with the fix, and forwards the reply to the asking teammate's Tincan inbox as a notify so it is not lost. A reply to the bridge's own ask is acked and logged with its request id (`tincan get <id>`).
+- Thread gone: the reply is acked and dropped, as before.
+- Anything else: retried with exponential backoff from 5 seconds up to 10 minutes. The failure line logs on the first failure and then at most once every 10 minutes per reply.
 
 6. On the relay host, set `t3` to `{"method": "wait"}` in `wake.json` (no secret fields).
 
