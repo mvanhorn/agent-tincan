@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/mvanhorn/agent-tincan/internal/identity"
+	"github.com/mvanhorn/agent-tincan/internal/webhooksign"
 )
 
 // SetConfigPath enables admin updates to this relay's private wake file.
@@ -35,7 +36,7 @@ func (w *Waker) WakeMethods() map[string]string {
 
 // ConfigureWebhook persists before publishing a fresh immutable config snapshot.
 // Other agents and the target's authentication, fallback and rate options survive.
-func (w *Waker) ConfigureWebhook(agent, endpoint, token string, setToken bool) error {
+func (w *Waker) ConfigureWebhook(agent, endpoint, token string, setToken bool, format, signingSecret string, setSigningSecret, replaceAuth bool) error {
 	if !identity.ValidName(agent) {
 		return errors.New("invalid agent name")
 	}
@@ -45,6 +46,17 @@ func (w *Waker) ConfigureWebhook(agent, endpoint, token string, setToken bool) e
 	}
 	if strings.ContainsAny(token, "\r\n\x00") || len(token) > 8192 {
 		return errors.New("invalid bearer token")
+	}
+	if format != "" && format != FormatStandardWebhooks {
+		return errors.New("unsupported webhook format")
+	}
+	if replaceAuth && format == "" {
+		return errors.New("--replace-auth needs --format standard-webhooks")
+	}
+	if setSigningSecret {
+		if _, err := webhooksign.ParseSecret(signingSecret); err != nil {
+			return errors.New("invalid Standard Webhooks signing secret")
+		}
 	}
 	w.cfgMu.Lock()
 	defer w.cfgMu.Unlock()
@@ -59,10 +71,22 @@ func (w *Waker) ConfigureWebhook(agent, endpoint, token string, setToken bool) e
 		cfg = Config{}
 	}
 	t := cfg[agent]
+	if format != "" && !replaceAuth && (t.BearerToken != "" || t.HMACSecret != "") {
+		return errors.New("existing webhook authentication must be replaced explicitly with --replace-auth")
+	}
 	if t.Method == Email || w.cfg[agent].Method == Email {
 		return errors.New("changing an email wake needs a relay restart; edit wake.json to change its method")
 	}
 	t.Method, t.URL = Webhook, endpoint
+	if format != "" {
+		t.Format = format
+	}
+	if replaceAuth {
+		t.BearerToken, t.HMACSecret = "", ""
+	}
+	if setSigningSecret {
+		t.SigningSecret = signingSecret
+	}
 	if setToken {
 		t.BearerToken = token
 	}
@@ -74,7 +98,19 @@ func (w *Waker) ConfigureWebhook(agent, endpoint, token string, setToken bool) e
 		live = Config{}
 	}
 	target := live[agent]
+	if format != "" && !replaceAuth && (target.BearerToken != "" || target.HMACSecret != "") {
+		return errors.New("existing webhook authentication must be replaced explicitly with --replace-auth")
+	}
 	target.Method, target.URL = Webhook, endpoint
+	if format != "" {
+		target.Format = format
+	}
+	if replaceAuth {
+		target.BearerToken, target.HMACSecret = "", ""
+	}
+	if setSigningSecret {
+		target.SigningSecret = signingSecret
+	}
 	if setToken {
 		target.BearerToken = token
 	}

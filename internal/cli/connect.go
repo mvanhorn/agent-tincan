@@ -13,7 +13,7 @@ import (
 
 // connectSteps are the steps tincan connect prints around the gateway URL
 // and the one-time code, by the product the agent's name is. Only the
-// product names themselves (chatgpt, sesame) get product steps; any other
+// product names themselves (chatgpt, sesame, openbot) get product steps; any other
 // name gets neutral steps, whatever kind it has or is later given, because
 // the name alone does not say which app will add the URL.
 var connectSteps = map[string]string{
@@ -30,6 +30,15 @@ var connectSteps = map[string]string{
 2. Choose Continue to authorization. When the login page opens, enter this one-time code (valid 10 minutes):
      %s
 `,
+	onboard.KindOpenBot: `%q is ready to connect.
+1. In OpenBot: Marketplace > Apps > Add custom. Name the app Agent Tincan, choose Streamable HTTP and enter this URL:
+     %s
+2. Choose Sign in and enter this one-time code on the Connect page (valid 10 minutes):
+     %s
+3. Save the app and call list_agents from an OpenBot chat. Check that this Tincan name is marked you.
+The Tincan name and the OpenBot bot's display name are separate. To use two identities on this gateway, add a separate custom app for each bot and set its Agents access (OpenBot 0.81.0+ gives new entries on the same URL separate sign-ins). For a custom Tincan name, run tincan kind <name> openbot.
+See docs/adapters/openbot.md for signed wake setup.
+`,
 }
 
 const neutralConnectSteps = `%q is ready to connect.
@@ -45,7 +54,7 @@ func connectCmd() *cobra.Command {
 	var guestAsk []string
 	cmd := &cobra.Command{
 		Use:   "connect <name>",
-		Short: "Connect a cloud agent that cannot join the tailnet (ChatGPT, Sesame) through the gateway, or with --guest an A2A client (admin)",
+		Short: "Connect an agent (ChatGPT, Sesame, OpenBot) through the OAuth gateway, or with --guest an A2A client (admin)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !guest && (len(guestAsk) > 0 || guestFor != "") {

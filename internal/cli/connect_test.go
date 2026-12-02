@@ -72,6 +72,23 @@ func TestConnectChatGPTKeepsChatGPTSteps(t *testing.T) {
 	}
 }
 
+func TestConnectOpenBotPrintsOAuthSetup(t *testing.T) {
+	m := gatewayMesh(t)
+	out := connectOut(t, m, "openbot")
+	for _, want := range []string{"OpenBot", "Marketplace > Apps > Add custom", "Streamable HTTP", "Sign in", "Agent Tincan", "list_agents", "Agents access", "0.81.0+", "tincan kind <name> openbot"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("connect openbot missing %q:\n%s", want, out)
+		}
+	}
+	agents, err := run(t, agentsCmd(), "--relay", m.URL("admin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if line := agentLine(agents, "openbot"); !strings.Contains(line, "kind=openbot") {
+		t.Errorf("openbot after connect: %q", line)
+	}
+}
+
 // Any other name gets steps that name no product, whatever kind it has.
 func TestConnectOtherNamePrintsNeutralSteps(t *testing.T) {
 	m := gatewayMesh(t)

@@ -40,7 +40,8 @@ func wakeCmd() *cobra.Command {
 		return nil
 	}}
 	var endpoint string
-	var stdin bool
+	var stdin, signingStdin, replaceAuth bool
+	var format string
 	set := &cobra.Command{Use: "set <agent> --webhook <url>", Short: "Save a webhook wake and apply it without restarting the relay", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		if !identity.ValidName(args[0]) {
 			return errors.New("invalid agent name")
@@ -48,10 +49,27 @@ func wakeCmd() *cobra.Command {
 		if endpoint == "" {
 			return errors.New("--webhook is required")
 		}
+		if stdin && signingStdin {
+			return errors.New("use only one of --bearer-token-stdin or --signing-secret-stdin")
+		}
 		in := struct {
-			Webhook     string  `json:"webhook"`
-			BearerToken *string `json:"bearer_token,omitempty"`
-		}{Webhook: endpoint}
+			Webhook       string  `json:"webhook"`
+			BearerToken   *string `json:"bearer_token,omitempty"`
+			Format        string  `json:"format,omitempty"`
+			SigningSecret *string `json:"signing_secret,omitempty"`
+			ReplaceAuth   bool    `json:"replace_auth,omitempty"`
+		}{Webhook: endpoint, Format: format, ReplaceAuth: replaceAuth}
+		if signingStdin {
+			b, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), 8194))
+			if err != nil {
+				return errors.New("could not read Standard Webhooks signing secret from stdin")
+			}
+			secret := strings.TrimSuffix(strings.TrimSuffix(string(b), "\n"), "\r")
+			if secret == "" {
+				return errors.New("signing secret is required on stdin")
+			}
+			in.SigningSecret = &secret
+		}
 		if stdin {
 			b, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), 8194))
 			if err != nil {
@@ -75,6 +93,9 @@ func wakeCmd() *cobra.Command {
 	}}
 	set.Flags().StringVar(&endpoint, "webhook", "", "webhook URL (kept only in the relay's private wake.json)")
 	set.Flags().BoolVar(&stdin, "bearer-token-stdin", false, "read bearer token from stdin; omitted preserves the existing token, empty input clears it")
+	set.Flags().StringVar(&format, "format", "", `webhook body format, e.g. "standard-webhooks" for OpenBot routines; omitted preserves the existing format`)
+	set.Flags().BoolVar(&signingStdin, "signing-secret-stdin", false, "read the Standard Webhooks signing secret from stdin; omitted preserves the existing secret")
+	set.Flags().BoolVar(&replaceAuth, "replace-auth", false, "explicitly clear existing bearer or HMAC authentication when converting to standard-webhooks")
 	cmd.AddCommand(list, set)
 	return cmd
 }

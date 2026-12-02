@@ -9,6 +9,50 @@ import (
 	"testing"
 )
 
+func TestWakeSetConfiguresOpenBotSecretFromStdin(t *testing.T) {
+	var got map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "PUT" {
+			t.Fatal(r.Method)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Error(err)
+		}
+		json.NewEncoder(w).Encode(map[string]string{"method": "webhook"})
+	}))
+	defer srv.Close()
+	root := Root()
+	root.SetIn(bytes.NewBufferString("whsec_M2FzY29tbWVudG9yeS1wYXNzd29yZA==\n"))
+	out, err := run(t, root, "wake", "set", "openbot", "--webhook", "https://signal.openbot.run/v1/webhooks/test", "--format", "standard-webhooks", "--signing-secret-stdin", "--relay", srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["format"] != "standard-webhooks" || got["signing_secret"] == "" || got["webhook"] == "" {
+		t.Fatalf("wrong input: %#v", got)
+	}
+	if strings.Contains(out, "whsec_") || !strings.Contains(out, "saved and applied") {
+		t.Fatal(out)
+	}
+}
+
+func TestWakeSetRejectsTwoSecretsFromOneStdin(t *testing.T) {
+	root := Root()
+	root.SetIn(bytes.NewBufferString("one-secret"))
+	out, err := run(t, root, "wake", "set", "openbot", "--webhook", "https://example.com/hook", "--bearer-token-stdin", "--signing-secret-stdin")
+	if err == nil || !strings.Contains(err.Error(), "only one") || strings.Contains(out, "one-secret") {
+		t.Fatalf("%q %v", out, err)
+	}
+}
+
+func TestWakeSetRejectsEmptySigningStdin(t *testing.T) {
+	root := Root()
+	root.SetIn(strings.NewReader("\n"))
+	out, err := run(t, root, "wake", "set", "openbot", "--webhook", "https://example.com/hook", "--signing-secret-stdin")
+	if err == nil || !strings.Contains(err.Error(), "signing secret is required") || strings.Contains(out, "saved and applied") {
+		t.Fatalf("%q %v", out, err)
+	}
+}
+
 func TestWakeCommandsRedactAndUseStdin(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

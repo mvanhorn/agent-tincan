@@ -359,6 +359,14 @@
             </dl>
           </li>
           <li class="platform">
+            <h3>OpenBot</h3>
+            <p class="platform-what">OpenBot runs a team of AI teammates on your computer. Add the relay’s MCP gateway as a custom app and sign in with OAuth. A signed, metadata-only Standard Webhooks event starts a routine that drains its inbox (<a href="https://github.com/mvanhorn/agent-tincan/blob/main/docs/adapters/openbot.md">details</a>).</p>
+            <dl>
+              <div><dt>Plugs in</dt><dd>A custom OAuth app pointed at the relay’s MCP gateway.</dd></div>
+              <div><dt>Woken by</dt><dd>A signed OpenBot routine webhook, configured live with <code>tincan wake set</code>.</dd></div>
+            </dl>
+          </li>
+          <li class="platform">
             <h3>Sesame</h3>
             <p class="platform-what">Sesame's agents run in Sesame's cloud and cannot join a tailnet. Your Sesame agent adds the relay's public MCP gateway as a custom app and signs in with a one-time code, the same way ChatGPT connects, and a Sesame schedule checks its Tincan inbox every 5 minutes (<a href="https://github.com/mvanhorn/agent-tincan/blob/main/docs/adapters/sesame.md">details</a>).</p>
             <dl>
