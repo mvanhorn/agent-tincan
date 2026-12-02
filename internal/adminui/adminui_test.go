@@ -155,3 +155,24 @@ func TestPageNoUnsafeHTMLSinks(t *testing.T) {
 		}
 	}
 }
+
+// Generic and OpenClaw webhooks stay editable in the console; signed
+// standard-webhooks are guarded with a valid CLI command, and no advice
+// ever suggests the unsupported --format openclaw flag.
+func TestPageWebhookFormatGuard(t *testing.T) {
+	body := get(t, Prefix+"app.js").Body.String()
+	for _, want := range []string{
+		`wakeFormat === "openclaw"`,
+		`wakeFormat === "standard-webhooks"`,
+		`unsupportedWakeFormat = wakeFormat !== "" && !isOpenClaw`,
+		"--webhook <url> --format standard-webhooks --signing-secret-stdin",
+		"--webhook <url> --bearer-token-stdin",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("app.js lacks %q", want)
+		}
+	}
+	if strings.Contains(body, "--format openclaw") || strings.Contains(body, "--format \" + signedWebhookFormat") {
+		t.Error("app.js suggests an unsupported --format flag")
+	}
+}

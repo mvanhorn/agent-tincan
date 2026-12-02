@@ -242,3 +242,55 @@ func TestConfigureWebhookDoesNotActivateUnrelatedDiskEdits(t *testing.T) {
 		t.Fatal("explicit token did not update both settings")
 	}
 }
+
+// WakeFormat reports each target's configured webhook format ("", "openclaw",
+// or "standard-webhooks"), and updating an OpenClaw target without passing
+// --format keeps its openclaw format while updating URL and bearer token.
+func TestWakeFormat(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wake.json")
+	initial := Config{
+		"generic": {Method: Webhook, URL: "https://generic.example/wake", BearerToken: "gen-tok"},
+		"claw":    {Method: Webhook, Format: FormatOpenClaw, URL: "https://claw.example/hooks/agent", BearerToken: "claw-tok"},
+		"signed":  {Method: Webhook, Format: FormatStandardWebhooks, URL: "https://signed.example/hook", SigningSecret: "whsec_M2FzY29tbWVudG9yeS1wYXNzd29yZA=="},
+		"waiter":  {Method: Wait},
+	}
+	raw, err := json.Marshal(initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := New(initial, nil, Options{})
+	defer w.Stop()
+	w.SetConfigPath(path)
+
+	for agent, want := range map[string]string{
+		"generic": FormatGeneric,
+		"claw":    FormatOpenClaw,
+		"signed":  FormatStandardWebhooks,
+		"waiter":  "",
+		"unknown": "",
+	} {
+		if got := w.WakeFormat(agent); got != want {
+			t.Errorf("WakeFormat(%q) = %q, want %q", agent, got, want)
+		}
+	}
+
+	// OpenClaw uses a bearer token: updating URL and token with format=""
+	// succeeds and keeps FormatOpenClaw intact.
+	if err := w.ConfigureWebhook("claw", "https://claw-new.example/hooks/agent", "claw-tok-2", true, "", "", false, false); err != nil {
+		t.Fatalf("updating openclaw webhook failed: %v", err)
+	}
+	if got := w.WakeFormat("claw"); got != FormatOpenClaw {
+		t.Fatalf("WakeFormat(claw) after update = %q, want %q", got, FormatOpenClaw)
+	}
+	if got := w.target("claw"); got.URL != "https://claw-new.example/hooks/agent" || got.BearerToken != "claw-tok-2" {
+		t.Fatalf("updated openclaw target = %+v", got)
+	}
+	// Passing format="openclaw" explicitly is rejected by ConfigureWebhook,
+	// so UI/CLI guidance must not suggest --format openclaw.
+	if err := w.ConfigureWebhook("claw", "https://claw-new.example/hooks/agent", "claw-tok-2", true, FormatOpenClaw, "", false, false); err == nil {
+		t.Fatal("ConfigureWebhook accepted format=openclaw, want unsupported error")
+	}
+}

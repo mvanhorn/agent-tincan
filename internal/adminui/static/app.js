@@ -475,8 +475,11 @@ function configDetails(a, draft) {
   });
 
   const hasWebhook = a.wake === "webhook";
-  const signedWebhookFormat = hasWebhook && a.wake_format ? a.wake_format : "";
-  const wakeCurrent = el("p", "meta", "Current wake: " + (a.wake && a.wake !== "none" ? a.wake : "none") + (signedWebhookFormat ? " (" + signedWebhookFormat + ")" : "") + ". The console never shows the current URL or saved credentials.");
+  const wakeFormat = hasWebhook && a.wake_format ? a.wake_format : "";
+  const isOpenClaw = wakeFormat === "openclaw";
+  const isStandardWebhooks = wakeFormat === "standard-webhooks";
+  const unsupportedWakeFormat = wakeFormat !== "" && !isOpenClaw;
+  const wakeCurrent = el("p", "meta", "Current wake: " + (a.wake && a.wake !== "none" ? a.wake : "none") + (wakeFormat ? " (" + wakeFormat + ")" : "") + ". The console never shows the current URL or saved credentials.");
 
   let wakeLabel = null;
   let wakeIn = null;
@@ -490,12 +493,14 @@ function configDetails(a, draft) {
   let wakeBtn = null;
   let wakeErr = null;
 
-  if (signedWebhookFormat) {
+  if (unsupportedWakeFormat) {
     // ConfigureWebhook preserves signing secrets for signed formats like
     // standard-webhooks and rejects bearer tokens on them. Disable editing in
     // this bearer-token form so the console never fails or silently reuses a
     // receiver's signing key against a different URL.
-    wakeMeta = el("p", "meta", "This agent uses signed webhooks (" + signedWebhookFormat + "), which this form cannot edit. Update its URL or signing secret from the CLI with `tincan wake set " + a.name + " --format " + signedWebhookFormat + " ...`.");
+    wakeMeta = el("p", "meta", isStandardWebhooks
+      ? "This agent uses signed webhooks (standard-webhooks), which this form cannot edit. Update its URL or signing secret from the CLI with `tincan wake set " + a.name + " --webhook <url> --format standard-webhooks --signing-secret-stdin`."
+      : "This agent uses webhook format " + wakeFormat + ", which this form cannot edit. Update its wake entry in wake.json on the relay.");
   } else {
     wakeLabel = el("label", "", "Webhook URL");
     wakeLabel.htmlFor = "webhook-" + a.name;
@@ -527,18 +532,26 @@ function configDetails(a, draft) {
       tokenAction = document.createElement("select");
       tokenAction.id = "token-action-" + a.name;
       tokenAction.className = "field";
-      const opts = [
-        ["", "Choose whether to keep, replace, or clear..."],
-        ["replace", "Replace with a new bearer token"],
-        ["clear", "Clear saved bearer token (send no token)"],
-        ["keep", "Keep saved bearer token for this URL"],
-      ];
+      const opts = isOpenClaw
+        ? [
+            ["", "Choose whether to keep or replace..."],
+            ["replace", "Replace with a new bearer token"],
+            ["keep", "Keep saved bearer token for this URL"],
+          ]
+        : [
+            ["", "Choose whether to keep, replace, or clear..."],
+            ["replace", "Replace with a new bearer token"],
+            ["clear", "Clear saved bearer token (send no token)"],
+            ["keep", "Keep saved bearer token for this URL"],
+          ];
       for (const [val, label] of opts) {
         const o = el("option", "", label);
         o.value = val;
         tokenAction.append(o);
       }
-      if (draft && draft.tokenAction) tokenAction.value = draft.tokenAction;
+      if (draft && draft.tokenAction && Array.from(tokenAction.options).some((o) => o.value === draft.tokenAction)) {
+        tokenAction.value = draft.tokenAction;
+      }
       const syncTokenInput = () => {
         const disable = tokenAction.value === "clear" || tokenAction.value === "keep";
         tokenIn.disabled = disable;
@@ -566,9 +579,11 @@ function configDetails(a, draft) {
       }
     }
 
-    wakeMeta = el("p", "meta", hasWebhook
-      ? "Re-enter the webhook URL to update it. Choose whether to replace, clear, or explicitly keep the saved bearer token so an old secret never follows a new URL."
-      : "Sets a webhook wake for this agent. Leave the token blank to send no bearer token.");
+    wakeMeta = el("p", "meta", isOpenClaw
+      ? "Re-enter the OpenClaw webhook URL to update it. OpenClaw requires a bearer token: choose whether to replace or explicitly keep the saved token so an old secret never follows a new URL (or use `tincan wake set " + a.name + " --webhook <url> --bearer-token-stdin`)."
+      : (hasWebhook
+        ? "Re-enter the webhook URL to update it. Choose whether to replace, clear, or explicitly keep the saved bearer token so an old secret never follows a new URL."
+        : "Sets a webhook wake for this agent. Leave the token blank to send no bearer token."));
     wakeBtn = el("button", "", "Save webhook");
     wakeBtn.type = "button";
     wakeErr = el("p", "error", "");
@@ -583,12 +598,14 @@ function configDetails(a, draft) {
         if (hasWebhook) {
           const action = tokenAction.value;
           if (!action) {
-            throw new Error("choose whether to keep, replace, or clear the saved bearer token before saving");
+            throw new Error(isOpenClaw
+              ? "choose whether to keep or replace the saved bearer token before saving"
+              : "choose whether to keep, replace, or clear the saved bearer token before saving");
           }
           if (action === "clear") {
             body.bearer_token = "";
           } else if (action === "replace") {
-            if (!tokenIn.value) throw new Error("enter a new bearer token, or choose clear or keep");
+            if (!tokenIn.value) throw new Error(isOpenClaw ? "enter a new bearer token, or choose keep" : "enter a new bearer token, or choose clear or keep");
             body.bearer_token = tokenIn.value;
           }
           // Only action === "keep" omits bearer_token so the relay retains it.

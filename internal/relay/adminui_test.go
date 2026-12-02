@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,6 +20,7 @@ import (
 	"github.com/mvanhorn/agent-tincan/internal/relay"
 	"github.com/mvanhorn/agent-tincan/internal/store"
 	"github.com/mvanhorn/agent-tincan/internal/testrelay"
+	"github.com/mvanhorn/agent-tincan/internal/wake"
 )
 
 // adminSetupRoutes are the page, its files, and the data the setup
@@ -387,5 +390,104 @@ func TestRosterFetchesPeersOnceWithoutStallingTraffic(t *testing.T) {
 	}
 	if got := who.calls.Load(); got != 1 {
 		t.Fatalf("Peers called %d times for 3 agents, want 1", got)
+	}
+}
+
+// An admin roster read includes each webhook agent's configured wake_format
+// (empty for generic webhooks, "openclaw" for OpenClaw, "standard-webhooks"
+// for signed webhooks), ordinary joined agents never receive wake_format,
+// and both generic and OpenClaw webhooks remain editable via the admin
+// wake-config endpoint.
+func TestRosterWakeFormatAdminOnly(t *testing.T) {
+	m := testrelay.New(t, relay.Config{})
+	cfgPath := filepath.Join(t.TempDir(), "wake.json")
+	cfg := wake.Config{
+		"grokbot":  {Method: wake.Webhook, URL: "https://generic.example/wake", BearerToken: "gen-tok"},
+		"instinct": {Method: wake.Webhook, Format: wake.FormatOpenClaw, URL: "https://claw.example/hooks/agent", BearerToken: "claw-tok"},
+		"muse":     {Method: wake.Webhook, Format: wake.FormatStandardWebhooks, URL: "https://signed.example/hook", SigningSecret: "whsec_M2FzY29tbWVudG9yeS1wYXNzd29yZA=="},
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := wake.New(cfg, nil, wake.Options{})
+	t.Cleanup(w.Stop)
+	w.SetConfigPath(cfgPath)
+	m.Server.SetWakeNamer(w)
+	m.Server.SetWakeSettings(w)
+
+	// Admin caller sees wake_format for each webhook agent.
+	admin := hardened(t, m, "admin")
+	code, body, _ := browserCall(t, "GET", admin, "/v1/agents", "127.0.0.1", "", sameSite)
+	if code != http.StatusOK {
+		t.Fatalf("admin agents: %d %s", code, body)
+	}
+	var adminOut struct {
+		Agents []client.AgentInfo `json:"agents"`
+	}
+	if err := json.Unmarshal([]byte(body), &adminOut); err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]client.AgentInfo{}
+	for _, a := range adminOut.Agents {
+		byName[a.Name] = a
+	}
+	for name, wantFmt := range map[string]string{
+		"grokbot":  wake.FormatGeneric,
+		"instinct": wake.FormatOpenClaw,
+		"muse":     wake.FormatStandardWebhooks,
+	} {
+		got := byName[name]
+		if got.Wake != wake.Webhook || got.WakeFormat != wantFmt {
+			t.Errorf("admin roster %s: wake=%q wake_format=%q, want webhook / %q", name, got.Wake, got.WakeFormat, wantFmt)
+		}
+	}
+
+	// Ordinary non-admin agent caller never receives wake_format.
+	agentBase := hardened(t, m, "grokbot")
+	code, body, _ = browserCall(t, "GET", agentBase, "/v1/agents", "127.0.0.1", "", sameSite)
+	if code != http.StatusOK {
+		t.Fatalf("agent roster: %d %s", code, body)
+	}
+	if strings.Contains(body, "wake_format") || strings.Contains(body, "standard-webhooks") || strings.Contains(body, "openclaw") {
+		t.Fatalf("non-admin roster leaked wake_format: %s", body)
+	}
+
+	// Both generic and OpenClaw webhooks remain editable via the admin
+	// bearer-token wake-config API without passing format.
+	for name, payload := range map[string]string{
+		"grokbot":  `{"webhook":"https://generic-new.example/wake","bearer_token":""}`,
+		"instinct": `{"webhook":"https://claw-new.example/hooks/agent","bearer_token":"new-claw-tok"}`,
+	} {
+		if code, respBody, _ := browserCall(t, "PUT", admin, "/v1/admin/wake-config/"+name, "127.0.0.1", payload, browserJSON); code != http.StatusOK {
+			t.Fatalf("updating %s webhook: %d %s, want 200", name, code, respBody)
+		}
+	}
+	if got := w.WakeFormat("grokbot"); got != wake.FormatGeneric {
+		t.Errorf("grokbot format after edit = %q, want empty", got)
+	}
+	if got := w.WakeFormat("instinct"); got != wake.FormatOpenClaw {
+		t.Errorf("instinct format after edit = %q, want %q", got, wake.FormatOpenClaw)
+	}
+
+	// Also verify fallback lookup via s.wake alone when wakeSettings is nil.
+	m.Server.SetWakeSettings(nil)
+	code, body, _ = browserCall(t, "GET", admin, "/v1/agents", "127.0.0.1", "", sameSite)
+	if code != http.StatusOK {
+		t.Fatalf("admin agents (wake-only): %d %s", code, body)
+	}
+	var fallbackOut struct {
+		Agents []client.AgentInfo `json:"agents"`
+	}
+	if err := json.Unmarshal([]byte(body), &fallbackOut); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range fallbackOut.Agents {
+		if a.Name == "muse" && a.WakeFormat != wake.FormatStandardWebhooks {
+			t.Errorf("wake-only fallback muse wake_format = %q, want %q", a.WakeFormat, wake.FormatStandardWebhooks)
+		}
 	}
 }
