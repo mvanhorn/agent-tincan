@@ -385,7 +385,11 @@ teammate, send it as your owner wrote it, slash commands and flags included,
 and add no limit your owner did not state. A follow-up, retry or resume of a
 job keeps that job's terms: an autonomous job stays autonomous. If you run on a box that is rebuilt (kind vm-webhook,
 such as Grok Bot) and ~/.local/bin/tincan-up.sh exists, run it at the start of
-every turn, before check_inbox, and tell your owner if it exits non-zero. Never ignore a request: every request you receive ends
+every turn, before check_inbox, and tell your owner if it exits non-zero. If
+tincan itself is gone after a rebuild (no file at ~/.local/bin/tincan, not just
+a command not found error), reinstall it with
+curl -fsSL https://agenttincan.com/install.sh | sh, run tincan doctor, and tell
+your owner. Never ignore a request: every request you receive ends
 with a reply (answered, failed, or needs_input), never silence. On any wake,
 run check_inbox first. Claimed work comes before anything else in a turn,
 including your owner's chat; if you can't do it now, reply failed right away
