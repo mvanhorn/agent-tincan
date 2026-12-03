@@ -45,7 +45,12 @@ agy mcp list
 
 The flags go before the server name. `agy mcp add` writes `~/.gemini/config/mcp_config.json` in the usual `{"mcpServers": {...}}` shape. The wake reads that file, and `.agents/mcp_config.json` in its working directory, for its identity check. agy loads only those two files, so those are what the wake checks; an older `TINCAN_AGY_MCP_CONFIG` setting is ignored, with a note in the log.
 
-The identity check also refuses to start agy while that file lists any other MCP server, unless you name it in `TINCAN_WAKE_ALLOWED_SERVERS`. A confined run allows every MCP tool agy has, so each configured server is one you trust with a teammate's request.
+The identity check also refuses to start agy while either file lists any MCP server other than agent-tincan, unless you name it in `TINCAN_WAKE_ALLOWED_SERVERS`. The wake log then shows `refusing to run: the CLI has MCP servers the operator did not allow: <names>`, the wake tells the operator teammate once, and it backs off for an hour (`TINCAN_WAKE_BACKOFF`, default 3600 seconds) with requests left queued. To fix it, do one of these:
+
+- Move those servers out of the global `~/.gemini/config/mcp_config.json` and into `.agents/mcp_config.json` in the project folders where you use them with agy yourself. agy still loads them there, and the wake never sees them, as long as that folder is not the wake's working directory (`TINCAN_GEMINI_WORKDIR`, default `~/tincan-gemini`).
+- Or list them, comma-separated, in `TINCAN_WAKE_ALLOWED_SERVERS` in the listener's environment. A confined run allows every MCP tool agy has, so this gives the read-only teammate those servers' tools, including any that write files or reach other services. Allow only servers you trust with any teammate's request.
+
+The first nudge after the backoff ends tries again. Restarting the listener does not end it sooner; to retry right away, delete the `backoff` file in the wake's state directory (`TINCAN_WAKE_STATE_DIR`, default `${TMPDIR:-/tmp}/tincan-gemini-cli-wake`).
 
 ### 4. Install the listener
 
