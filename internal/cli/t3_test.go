@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -289,19 +291,106 @@ func TestT3LateReplyRoutingDoesNotAffectNeighborConfigs(t *testing.T) {
 	}
 }
 
+// realT3PairingOutput is the shape `T3 Code (Nightly) ... auth pairing create`
+// printed on macOS, including the server's startup warnings.
+const realT3PairingOutput = `[16:03:16.896] WARN (#28): Database migration history diverges from this build. {
+  divergent: [
+    '103:IssueTrackerAdditionalScopes (unknown to this build)'
+  ]
+}
+Issued client pairing token 93b208d3-34d7-4ece-9bef-2edc8652a41b.
+Token: 3DJDQ7XK
+Expires at: 2026-12-03T00:06:52.051Z
+`
+
 func TestParseT3PairingCode(t *testing.T) {
+	realExpiry := time.Date(2026, 12, 3, 0, 6, 52, 51e6, time.UTC).Local().Format("2006-01-02 15:04 MST")
 	cases := []struct {
-		in, want string
+		in, wantCode, wantExpires string
 	}{
-		{"Created pairing code\nCode: ABCD-1234\nExpires in 10m", "ABCD-1234"},
-		{"Pairing code: 987654\n", "987654"},
-		{"XYZZY99\n", "XYZZY99"},
-		{"https://app.t3.codes/pair\n", ""},
+		{realT3PairingOutput, "3DJDQ7XK", realExpiry},
+		{"Created pairing code\nCode: ABCD-1234\nExpires in 10m", "ABCD-1234", ""},
+		{"Pairing code: 987654\n", "987654", ""},
+		{"XYZZY99\n", "XYZZY99", ""},
+		{"https://app.t3.codes/pair\n", "", ""},
+		{"Expires at: soon\n", "", ""},
 	}
 	for _, tc := range cases {
-		if got := parseT3PairingCode(tc.in); got != tc.want {
-			t.Errorf("parseT3PairingCode(%q) = %q, want %q", tc.in, got, tc.want)
+		got := parseT3PairingCode(tc.in)
+		if got.Code != tc.wantCode || got.Expires != tc.wantExpires {
+			t.Errorf("parseT3PairingCode(%q) = %+v, want code %q expires %q", tc.in, got, tc.wantCode, tc.wantExpires)
 		}
+	}
+	if s := parseT3PairingCode(realT3PairingOutput).String(); s != "3DJDQ7XK (expires "+realExpiry+")" {
+		t.Errorf("String() = %q", s)
+	}
+}
+
+func TestT3MacAppPairingCandidates(t *testing.T) {
+	apps := t.TempDir()
+	mkFile := func(p string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Nightly and Beta are complete bundles; app.asar is a plain file, as in a real install.
+	for _, app := range []string{"T3 Code (Nightly)", "T3 Code (Beta)"} {
+		mkFile(filepath.Join(apps, app+".app", "Contents", "MacOS", app))
+		mkFile(filepath.Join(apps, app+".app", "Contents", "Resources", "app.asar"))
+	}
+	// Stable has a binary but no app.asar, so it is skipped.
+	mkFile(filepath.Join(apps, "T3 Code.app", "Contents", "MacOS", "T3 Code"))
+
+	got := t3MacAppPairingCandidates(apps, t3MacAppNames)
+	if len(got) != 2 {
+		t.Fatalf("got %d candidates, want 2: %+v", len(got), got)
+	}
+	for i, app := range []string{"T3 Code (Nightly)", "T3 Code (Beta)"} {
+		c := got[i]
+		if want := filepath.Join(apps, app+".app", "Contents", "MacOS", app); c.bin != want {
+			t.Errorf("candidate %d bin = %q, want %q", i, c.bin, want)
+		}
+		wantEntry := filepath.Join(apps, app+".app", "Contents", "Resources", "app.asar", "apps", "server", "dist", "bin.mjs")
+		if len(c.args) != 4 || c.args[0] != wantEntry || strings.Join(c.args[1:], " ") != "auth pairing create" {
+			t.Errorf("candidate %d args = %q", i, c.args)
+		}
+		if !slices.Contains(c.env, "ELECTRON_RUN_AS_NODE=1") {
+			t.Errorf("candidate %d env lacks ELECTRON_RUN_AS_NODE=1", i)
+		}
+	}
+}
+
+func TestRunT3PairingCandidates(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script")
+	}
+	dir := t.TempDir()
+	script := func(name, body string) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	failing := script("fail.sh", "echo 'Token: NOPE1234'\nexit 1\n")
+	empty := script("empty.sh", "echo 'nothing here'\n")
+	good := script("good.sh", "cat <<'OUT'\n"+realT3PairingOutput+"OUT\n")
+	got := runT3PairingCandidates(context.Background(), []t3PairingCmd{
+		{bin: filepath.Join(dir, "missing")},
+		{bin: failing},
+		{bin: empty},
+		{bin: good},
+	}, 5*time.Second)
+	if got.Code != "3DJDQ7XK" || got.Expires == "" {
+		t.Fatalf("runT3PairingCandidates = %+v, want code 3DJDQ7XK with expiry", got)
+	}
+	if got := runT3PairingCandidates(context.Background(), nil, time.Second); got.String() != "" {
+		t.Fatalf("no candidates = %q, want empty", got.String())
 	}
 }
 
