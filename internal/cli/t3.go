@@ -1141,36 +1141,74 @@ func detectTailscaleIPv4(ctx context.Context) (string, error) {
 	return "", errors.New("no 100.64.0.0/10 Tailscale interface found")
 }
 
-func tryCreateLocalT3PairingCode(ctx context.Context) string {
-	type cmdSpec struct {
-		bin  string
-		args []string
-		env  []string
+// t3PairingCandidateTimeout bounds one `auth pairing create` attempt. A cold
+// Electron start of the bundled server can take several seconds on a busy Mac.
+const t3PairingCandidateTimeout = 15 * time.Second
+
+// t3MacAppNames lists the macOS T3 Code app bundles tried for a pairing code,
+// in preference order.
+var t3MacAppNames = []string{"T3 Code (Nightly)", "T3 Code (Beta)", "T3 Code"}
+
+type t3PairingCmd struct {
+	bin  string
+	args []string
+	env  []string
+}
+
+type t3PairingCode struct {
+	Code    string
+	Expires string
+}
+
+func (p t3PairingCode) String() string {
+	if p.Expires == "" {
+		return p.Code
 	}
-	var candidates []cmdSpec
+	return fmt.Sprintf("%s (expires %s)", p.Code, p.Expires)
+}
+
+func tryCreateLocalT3PairingCode(ctx context.Context) string {
+	var candidates []t3PairingCmd
 	if nodeBin, entry := strings.TrimSpace(os.Getenv("T3_ACP_MCP_NODE")), strings.TrimSpace(os.Getenv("T3_ACP_MCP_ENTRYPOINT")); nodeBin != "" && entry != "" {
-		candidates = append(candidates, cmdSpec{bin: nodeBin, args: []string{entry, "auth", "pairing", "create"}})
+		candidates = append(candidates, t3PairingCmd{bin: nodeBin, args: []string{entry, "auth", "pairing", "create"}})
 	}
 	if t3Bin, err := exec.LookPath("t3"); err == nil {
-		candidates = append(candidates, cmdSpec{bin: t3Bin, args: []string{"auth", "pairing", "create"}})
+		candidates = append(candidates, t3PairingCmd{bin: t3Bin, args: []string{"auth", "pairing", "create"}})
 	}
 	if runtime.GOOS == "darwin" {
-		for _, app := range []string{"T3 Code (Nightly)", "T3 Code"} {
-			bin := filepath.Join("/Applications", app+".app", "Contents", "MacOS", app)
-			entry := filepath.Join("/Applications", app+".app", "Contents", "Resources", "app.asar", "apps", "server", "dist", "bin.mjs")
-			if _, err := os.Stat(bin); err == nil {
-				if _, err := os.Stat(entry); err == nil {
-					candidates = append(candidates, cmdSpec{
-						bin:  bin,
-						args: []string{entry, "auth", "pairing", "create"},
-						env:  append(os.Environ(), "ELECTRON_RUN_AS_NODE=1"),
-					})
-				}
-			}
-		}
+		candidates = append(candidates, t3MacAppPairingCandidates("/Applications", t3MacAppNames)...)
 	}
+	return runT3PairingCandidates(ctx, candidates, t3PairingCandidateTimeout).String()
+}
+
+// t3MacAppPairingCandidates returns one candidate per installed app bundle.
+// The server entry lives inside app.asar, a single archive file that Electron
+// reads as a directory but the OS does not, so we stat the archive itself
+// rather than a path inside it.
+func t3MacAppPairingCandidates(appsDir string, apps []string) []t3PairingCmd {
+	var out []t3PairingCmd
+	for _, app := range apps {
+		bundle := filepath.Join(appsDir, app+".app")
+		bin := filepath.Join(bundle, "Contents", "MacOS", app)
+		asar := filepath.Join(bundle, "Contents", "Resources", "app.asar")
+		if fi, err := os.Stat(bin); err != nil || fi.IsDir() {
+			continue
+		}
+		if fi, err := os.Stat(asar); err != nil || fi.IsDir() {
+			continue
+		}
+		out = append(out, t3PairingCmd{
+			bin:  bin,
+			args: []string{filepath.Join(asar, "apps", "server", "dist", "bin.mjs"), "auth", "pairing", "create"},
+			env:  append(os.Environ(), "ELECTRON_RUN_AS_NODE=1"),
+		})
+	}
+	return out
+}
+
+func runT3PairingCandidates(ctx context.Context, candidates []t3PairingCmd, timeout time.Duration) t3PairingCode {
 	for _, c := range candidates {
-		tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		tctx, cancel := context.WithTimeout(ctx, timeout)
 		cmd := exec.CommandContext(tctx, c.bin, c.args...)
 		if len(c.env) > 0 {
 			cmd.Env = c.env
@@ -1180,14 +1218,23 @@ func tryCreateLocalT3PairingCode(ctx context.Context) string {
 		if err != nil {
 			continue
 		}
-		if code := parseT3PairingCode(string(out)); code != "" {
+		if code := parseT3PairingCode(string(out)); code.Code != "" {
 			return code
 		}
 	}
-	return ""
+	return t3PairingCode{}
 }
 
-func parseT3PairingCode(out string) string {
+// parseT3PairingCode reads the output of `t3 auth pairing create`, e.g.
+//
+//	Issued client pairing token <uuid>.
+//	Token: 3DJD...
+//	Expires at: 2026-12-03T00:06:52.051Z
+//
+// A line labeled "Token:" or "...code:" carries the code; "Expires...:" the
+// expiry, shown in local time when it parses as RFC 3339.
+func parseT3PairingCode(out string) t3PairingCode {
+	var res t3PairingCode
 	var fallback string
 	for line := range strings.SplitSeq(out, "\n") {
 		line = strings.TrimSpace(line)
@@ -1198,20 +1245,40 @@ func parseT3PairingCode(out string) string {
 		if strings.Contains(low, "://") {
 			continue
 		}
-		if strings.Contains(low, "code") {
-			if _, after, ok := strings.Cut(line, ":"); ok {
-				fields := strings.Fields(strings.TrimSpace(after))
-				if len(fields) > 0 && len(fields[0]) >= 4 {
-					return fields[0]
+		if label, after, ok := strings.Cut(line, ":"); ok {
+			label = strings.ToLower(strings.TrimSpace(label))
+			value := strings.TrimSpace(after)
+			switch {
+			case strings.HasPrefix(label, "expires"):
+				if res.Expires == "" && value != "" {
+					res.Expires = formatT3PairingExpiry(value)
 				}
+				continue
+			case res.Code == "" && (label == "token" || strings.HasSuffix(label, " token") || label == "code" || strings.HasSuffix(label, " code")):
+				if fields := strings.Fields(value); len(fields) > 0 && len(fields[0]) >= 4 {
+					res.Code = fields[0]
+				}
+				continue
 			}
 		}
-		fields := strings.Fields(line)
-		if len(fields) == 1 && len(fields[0]) >= 6 {
+		if fields := strings.Fields(line); len(fields) == 1 && len(fields[0]) >= 6 {
 			fallback = fields[0]
 		}
 	}
-	return fallback
+	if res.Code == "" {
+		res.Code = fallback
+	}
+	if res.Code == "" {
+		return t3PairingCode{}
+	}
+	return res
+}
+
+func formatT3PairingExpiry(v string) string {
+	if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
+		return t.Local().Format("2006-01-02 15:04 MST")
+	}
+	return v
 }
 
 func nonEmptyStr(s, fallback string) string {
