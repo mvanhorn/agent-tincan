@@ -8,8 +8,20 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/mvanhorn/agent-tincan/internal/adminui"
 	"github.com/mvanhorn/agent-tincan/internal/phone"
 )
+
+// directOpen reports whether path is a page a browser may open directly,
+// from outside the relay's own pages. Both user-facing pages qualify; the
+// bare prefix without its trailing slash is let through too, so the mux
+// can redirect it to the page.
+func directOpen(path string) bool {
+	if path == phone.Prefix || path == strings.TrimSuffix(phone.Prefix, "/") {
+		return true
+	}
+	return path == adminui.Prefix || path == strings.TrimSuffix(adminui.Prefix, "/")
+}
 
 // Refusals from HardenForBrowsers. They name no header value, so a refused
 // page learns nothing it did not send.
@@ -29,8 +41,8 @@ var (
 //   - must name one of hosts in Host (any port), which defeats DNS
 //     rebinding, whose requests carry the attacker's name and no Origin;
 //   - when it carries Origin or Sec-Fetch-Site, must be same-origin, except
-//     Sec-Fetch-Site: none on GET /phone/ (and GET /phone, which redirects
-//     there);
+//     Sec-Fetch-Site: none on GET /phone/ (and GET /phone) and GET /admin/
+//     (and GET /admin), which redirect to the trailing-slash page;
 //   - when a browser marks it (Origin or any Sec-Fetch-* header) and its
 //     method changes state, must be Content-Type: application/json, which
 //     no form or no-preflight fetch can send.
@@ -80,11 +92,11 @@ func sameOrigin(r *http.Request) bool {
 	switch site := r.Header.Get("Sec-Fetch-Site"); site {
 	case "", "same-origin":
 	case "none":
-		// The phone page is the one page a browser may open from outside
-		// the relay's own pages: a typed address, a bookmark or a
-		// home-screen icon. /phone itself is let through too, so the mux
-		// can redirect it to /phone/.
-		if r.Method != http.MethodGet || (r.URL.Path != phone.Prefix && r.URL.Path != strings.TrimSuffix(phone.Prefix, "/")) {
+		// The phone page and the setup console are the pages a browser
+		// may open from outside the relay's own pages: a typed address,
+		// a bookmark or a home-screen icon. The bare prefixes are let
+		// through too, so the mux can redirect them to the pages.
+		if r.Method != http.MethodGet || !directOpen(r.URL.Path) {
 			return false
 		}
 	default:

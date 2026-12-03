@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mvanhorn/agent-tincan/internal/adminui"
 	"github.com/mvanhorn/agent-tincan/internal/client"
 	"github.com/mvanhorn/agent-tincan/internal/envelope"
 	"github.com/mvanhorn/agent-tincan/internal/identity"
@@ -553,6 +554,8 @@ func (s *Server) adminRoutes(mux interface {
 }) {
 	mux.HandleFunc("GET /v1/admin/wake-config", s.handleWakeSettings)
 	mux.HandleFunc("PUT /v1/admin/wake-config/{agent}", s.handleWakeSettings)
+	mux.HandleFunc("GET /v1/admin/kinds", s.handleKinds)
+	mux.HandleFunc("GET /v1/admin/peers", s.handlePeers)
 	mux.HandleFunc("GET /v1/admin/held", s.handleHeld)
 	mux.HandleFunc("POST /v1/admin/requests/{id}/approve", s.handleApprove)
 	mux.HandleFunc("POST /v1/admin/requests/{id}/deny", s.handleDeny)
@@ -584,6 +587,7 @@ func (s *Server) adminRoutes(mux interface {
 	mux.HandleFunc("GET /v1/attachments/{id}", s.handleApprovalFetch)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
 	mux.HandleFunc("GET "+phone.Prefix, s.handlePhone)
+	mux.HandleFunc("GET "+adminui.Prefix, s.handleAdminUI)
 	mux.HandleFunc("GET /v1/admin/push/key", s.handlePushKey)
 	mux.HandleFunc("PUT /v1/admin/push/subscription", s.handlePushSubscribe)
 	mux.HandleFunc("DELETE /v1/admin/push/subscription", s.handlePushUnsubscribe)
@@ -2215,7 +2219,8 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 	}
 	var out []client.AgentInfo
 	var err error
-	if g, guest := guestOf(r.Context()); guest {
+	g, isGuest := guestOf(r.Context())
+	if isGuest {
 		out, err = s.guestRoster(r.Context(), g)
 	} else {
 		out, err = s.roster(r.Context(), admin)
@@ -2239,6 +2244,12 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.cfg.Version != "" {
 		res["relay_version"] = s.cfg.Version
+	}
+	// The configured --admin-tag rides alongside the roster for every
+	// caller but guests, so doctor and the setup console can name the
+	// tag that grants admin without an admin-only read.
+	if tag := s.dir.AdminTag(); tag != "" && !isGuest {
+		res["admin_tag"] = tag
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -2312,6 +2323,20 @@ func (s *Server) rosterWith(ctx context.Context, admin, needQueue bool) ([]clien
 		}
 	}
 	quietUntil := s.started.Add(s.cfg.ClaimLease)
+	// Fetch the live Tailscale peer list ONCE before taking s.mu, build a
+	// map by node id, and look up each agent's machine inside the lock so
+	// slow Tailscale status queries never stall unrelated agent traffic.
+	var verdicts map[string]identity.MachineFacts
+	if admin {
+		nodeIDs := make([]string, 0, len(agents))
+		for _, a := range agents {
+			if strings.HasPrefix(a.NodeID, identity.VirtualPrefix) {
+				continue
+			}
+			nodeIDs = append(nodeIDs, a.NodeID)
+		}
+		verdicts = s.dir.MachineFactsByNode(ctx, nodeIDs)
+	}
 	out := make([]client.AgentInfo, 0, len(agents))
 	s.mu.Lock()
 	for _, a := range agents {
@@ -2332,11 +2357,33 @@ func (s *Server) rosterWith(ctx context.Context, admin, needQueue bool) ([]clien
 		// agent has none to show.
 		if admin && !strings.HasPrefix(a.NodeID, identity.VirtualPrefix) {
 			info.NodeID, info.NodeName, info.NodeUser = a.NodeID, a.NodeName, a.NodeUser
+			if v, ok := verdicts[a.NodeID]; ok {
+				isAdmin := v.Admin
+				info.NodeAdmin, info.NodeTags = &isAdmin, v.Tags
+				// Names and owners saved at join go stale after a rename or
+				// tagged-key re-auth: carry the live values whenever they
+				// differ, so the console shows live values and labels saved
+				// ones as last known.
+				if v.Name != "" && v.Name != a.NodeName {
+					info.NodeLiveName = v.Name
+				}
+				if v.User != a.NodeUser {
+					liveUser := v.User
+					info.NodeLiveUser = &liveUser
+				}
+			}
 		}
 		stat := stats[a.Name]
 		info.Queued, info.OldestQueued, info.Claimed = stat.Queued, stat.OldestQueued, stat.Claimed
 		if s.wake != nil {
 			info.Wake = s.effectiveWakeMethod(a.Name, a.Kind)
+			if admin {
+				if wf, ok := s.wakeSettings.(interface{ WakeFormat(string) string }); ok {
+					info.WakeFormat = wf.WakeFormat(a.Name)
+				} else if wf, ok := s.wake.(interface{ WakeFormat(string) string }); ok {
+					info.WakeFormat = wf.WakeFormat(a.Name)
+				}
+			}
 			if t := s.scheduleTarget(s.checkEvery(a.Name), last, a.JoinedAt, now); t != nil {
 				info.Target = *t
 			}
@@ -2397,6 +2444,9 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 		// NewOnly refuses a name bound to another machine instead of
 		// minting a code that would move that agent (the phone page).
 		NewOnly bool `json:"new_only"`
+		// StrictNew refuses every already-joined name, even one bound to
+		// the calling admin device (the setup console's new-only box).
+		StrictNew bool `json:"strict_new,omitempty"`
 		// Guest makes it a guest invite. An older relay ignores it, so a
 		// client sends it only after the guests capability.
 		Guest *client.GuestInvite `json:"guest"`
@@ -2414,7 +2464,10 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	invite := s.dir.InviteKind
-	if in.NewOnly {
+	switch {
+	case in.StrictNew:
+		invite = s.dir.InviteStrictNew
+	case in.NewOnly:
 		invite = s.dir.InviteNew
 	}
 	code, err := invite(r.Context(), s.remote(r), in.Name, in.Kind)

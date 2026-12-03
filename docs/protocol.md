@@ -317,7 +317,10 @@ when the code is redeemed, under the same lock as the join: if by then an
 agent bound to another machine holds the name, the join is refused with the
 same 409 and the code is spent. The caller's own agent
 (bound to the calling device) may be invited again, and from the local admin
-socket any existing name is refused. Without `new_only`, as `tincan invite`
+socket any existing name is refused. `strict_new` on `POST /v1/admin/invite`
+is `new_only` with no machine excused (used by the setup console at `/admin/`):
+it refuses with 409 for any already-joined name, even one bound to the calling
+device, both at mint and when redeemed. Without `new_only` or `strict_new`, as `tincan invite`
 sends it, an invite for an existing name still moves that agent on join.
 An invite with `guest` is new-only whatever else it says; see [Guests](#guests).
 

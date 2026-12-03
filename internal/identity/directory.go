@@ -217,6 +217,12 @@ type Config struct {
 	// login to be listed. Every node on a single-user tailnet shares one login,
 	// so this narrows admin rights but cannot replace the machine list.
 	AdminLogins []string
+	// AdminTag, when set (e.g. tag:tincan-admin), grants admin commands to
+	// every node carrying that Tailscale tag, without naming each machine
+	// and without restarting the relay: tag changes apply on the next call.
+	// A tagged node still needs a listed login when AdminLogins is set, and
+	// a node carrying a guest is still never admin (see adminCaller).
+	AdminTag string
 	// NoAutoRebind turns off re-admitting rebuilt machines (see ResolveAgent).
 	NoAutoRebind bool
 	// InvitePepper is the relay-local secret used to digest invite codes
@@ -535,6 +541,28 @@ func (d *Directory) InviteNew(ctx context.Context, remoteAddr, name, kind string
 	return d.mint(ctx, Invite{Name: name, Kind: kind, NewOnly: true, MintNode: mintNode})
 }
 
+// InviteStrictNew is InviteNew with no machine excused: any already-joined
+// agent under name refuses it with ErrNameTaken, even one bound to the
+// calling admin device. The code stores NewOnly with an empty MintNode, so
+// Join checks the name again under the join lock when redeemed. Used by the
+// setup console when "Only invite a name that has not joined yet" is checked.
+func (d *Directory) InviteStrictNew(ctx context.Context, remoteAddr, name, kind string) (string, error) {
+	if err := d.requireAdmin(ctx, remoteAddr); err != nil {
+		return "", err
+	}
+	a, ok, err := d.store.AgentByName(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	if ok && a.Guest.Set() {
+		return "", fmt.Errorf("%s: %w", name, ErrGuestTier)
+	}
+	if err := newOnlyRefusal(a, ok, ""); err != nil {
+		return "", err
+	}
+	return d.mint(ctx, Invite{Name: name, Kind: kind, NewOnly: true})
+}
+
 // InviteGuest mints a code that joins the next machine to use it as a guest
 // on terms. It is InviteNew with no machine excused: any agent already under
 // name refuses it, here and again at Join, so a guest code cannot take a
@@ -803,6 +831,25 @@ func (d *Directory) IsAdmin(ctx context.Context, remoteAddr string) bool {
 	return d.requireAdmin(ctx, remoteAddr) == nil
 }
 
+// AdminTag is the Tailscale tag granting admin commands, or empty when
+// none is configured. Callers that show the owner which tag to flip in
+// the Tailscale admin panel read it here.
+func (d *Directory) AdminTag() string { return d.cfg.AdminTag }
+
+// Peers lists every tailnet node for the setup console's device list.
+// Only admin callers reach it (see handlePeers).
+func (d *Directory) Peers(ctx context.Context) ([]Peer, error) {
+	who := d.who
+	if v, ok := who.(virtualResolver); ok {
+		who = v.Resolver
+	}
+	pl, ok := who.(PeerLister)
+	if !ok {
+		return nil, errors.New("resolver has no tailnet peer list")
+	}
+	return pl.Peers(ctx)
+}
+
 func (d *Directory) requireAdmin(ctx context.Context, remoteAddr string) error {
 	if remoteAddr == LocalAdmin {
 		return nil
@@ -888,7 +935,15 @@ func (d *Directory) IsAdminNode(ctx context.Context, id, name string) (bool, err
 // adminNode reports why n is not an admin device, nil when it is.
 func (d *Directory) adminNode(n Node) error {
 	// Admin = named in --admin, untagged (tagged nodes are services, never
-	// people), and, when --admin-login is set, owned by a listed login.
+	// people), and, when --admin-login is set, owned by a listed login —
+	// or carrying the admin tag, which the owner flips in the Tailscale
+	// admin panel instead of the relay's flags.
+	if d.cfg.AdminTag != "" && slices.Contains(n.Tags, d.cfg.AdminTag) {
+		if len(d.cfg.AdminLogins) > 0 && !slices.Contains(d.cfg.AdminLogins, n.User) {
+			return fmt.Errorf("%s is owned by %q: %w", n.Name, n.User, ErrNotAdmin)
+		}
+		return nil
+	}
 	if !slices.Contains(d.cfg.Admins, n.Name) {
 		return fmt.Errorf("%s: %w", n.Name, ErrNotAdmin)
 	}
@@ -899,6 +954,98 @@ func (d *Directory) adminNode(n Node) error {
 		return fmt.Errorf("%s is owned by %q: %w", n.Name, n.User, ErrNotAdmin)
 	}
 	return nil
+}
+
+// MachineFacts reports the live Tailscale facts the setup console shows
+// for an agent's machine: whether it may run admin commands now, its
+// current tags, and its live name and owning login, which may differ
+// from what the relay recorded at join after a rename. It uses the same
+// check as a live admin call, so the verdict matches enforcement. Nodes
+// the tailnet does not report, and resolvers without node lookup,
+// report nothing: ok is false.
+type MachineFacts struct {
+	// Admin is whether the machine may run admin commands now.
+	Admin bool
+	// Tags are the machine's current Tailscale tags.
+	Tags []string
+	// Name and User are the machine's live tailnet name and owning login.
+	Name, User string
+}
+
+func (d *Directory) MachineFacts(ctx context.Context, id string) (MachineFacts, bool) {
+	if id == LocalAdmin {
+		return MachineFacts{Admin: true}, true
+	}
+	who := d.who
+	if v, ok := who.(virtualResolver); ok {
+		who = v.Resolver
+	}
+	lk, ok := who.(NodeLookup)
+	if !ok {
+		return MachineFacts{}, false
+	}
+	n, found, err := lk.LookupNode(ctx, id)
+	if err != nil || !found {
+		return MachineFacts{}, false
+	}
+	return MachineFacts{Admin: d.adminCaller(ctx, n) == nil, Tags: n.Tags, Name: n.Name, User: n.User}, true
+}
+
+// MachineFactsByNode resolves live Tailscale facts for every node id in
+// nodeIDs in a single tailnet peer-list fetch (when the resolver implements
+// PeerLister), avoiding N Tailscale status calls per roster read. Resolvers
+// that only implement NodeLookup fall back to one lookup per unique node id.
+// Nodes the tailnet cannot report are omitted from the returned map.
+func (d *Directory) MachineFactsByNode(ctx context.Context, nodeIDs []string) map[string]MachineFacts {
+	out := make(map[string]MachineFacts, len(nodeIDs))
+	want := make([]string, 0, len(nodeIDs))
+	seen := make(map[string]bool, len(nodeIDs))
+	for _, id := range nodeIDs {
+		if id == "" || strings.HasPrefix(id, VirtualPrefix) || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if id == LocalAdmin {
+			out[id] = MachineFacts{Admin: true}
+			continue
+		}
+		want = append(want, id)
+	}
+	if len(want) == 0 {
+		return out
+	}
+	who := d.who
+	if v, ok := who.(virtualResolver); ok {
+		who = v.Resolver
+	}
+	if pl, ok := who.(PeerLister); ok {
+		peers, err := pl.Peers(ctx)
+		if err != nil {
+			return out
+		}
+		byID := make(map[string]Peer, len(peers))
+		for _, p := range peers {
+			byID[p.ID] = p
+		}
+		for _, id := range want {
+			if p, found := byID[id]; found {
+				out[id] = MachineFacts{Admin: d.adminCaller(ctx, p.Node) == nil, Tags: p.Tags, Name: p.Name, User: p.User}
+			}
+		}
+		return out
+	}
+	lk, ok := who.(NodeLookup)
+	if !ok {
+		return out
+	}
+	for _, id := range want {
+		n, found, err := lk.LookupNode(ctx, id)
+		if err != nil || !found {
+			continue
+		}
+		out[id] = MachineFacts{Admin: d.adminCaller(ctx, n) == nil, Tags: n.Tags, Name: n.Name, User: n.User}
+	}
+	return out
 }
 
 // codeAlphabet drops 0, 1, I, and O so codes read cleanly aloud.

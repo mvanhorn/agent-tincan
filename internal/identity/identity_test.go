@@ -322,6 +322,112 @@ func TestTaggedNodeWithAdminNameIsNotAdmin(t *testing.T) {
 	}
 }
 
+// A node carrying the admin tag is an admin without being named in
+// --admin. The tag means nothing when no tag is configured, and never
+// overrides the login list.
+func TestAdminTagGrantsTaggedNode(t *testing.T) {
+	ctx := context.Background()
+	newDir := func(cfg identity.Config) *identity.Directory {
+		who := identitytest.New(map[string]identity.Node{
+			"100.0.2.1:1": {ID: "nT", Name: "tablet", User: "mvanhorn@gmail.com", Tags: []string{"tag:tincan-admin"}},
+			"100.0.2.2:1": {ID: "nP", Name: "printer", User: "mvanhorn@gmail.com", Tags: []string{"tag:agent"}},
+			"100.0.2.3:1": {ID: "nO", Name: "other", User: "someone-else@example.com", Tags: []string{"tag:tincan-admin"}},
+		})
+		return identity.NewDirectory(identity.NewMemoryStore(), who, cfg)
+	}
+	dir := newDir(identity.Config{Admins: []string{"macbook-pro-44"}, AdminTag: "tag:tincan-admin"})
+	if !dir.IsAdmin(ctx, "100.0.2.1:1") {
+		t.Fatal("tagged node with the admin tag should be admin")
+	}
+	if _, err := dir.Invite(ctx, "100.0.2.1:1", "newguy"); err != nil {
+		t.Fatalf("invite from tagged admin: want nil, got %v", err)
+	}
+	if dir.IsAdmin(ctx, "100.0.2.2:1") {
+		t.Fatal("node with another tag must not be admin")
+	}
+	// Without the tag configured, the same node has no rights.
+	plain := newDir(identity.Config{Admins: []string{"macbook-pro-44"}})
+	if plain.IsAdmin(ctx, "100.0.2.1:1") {
+		t.Fatal("admin tag means nothing when no tag is configured")
+	}
+	// The login list still applies to tag-granted admins.
+	gated := newDir(identity.Config{Admins: []string{"macbook-pro-44"}, AdminTag: "tag:tincan-admin", AdminLogins: []string{"mvanhorn@gmail.com"}})
+	if !gated.IsAdmin(ctx, "100.0.2.1:1") {
+		t.Fatal("tagged node owned by a listed login should be admin")
+	}
+	if gated.IsAdmin(ctx, "100.0.2.3:1") {
+		t.Fatal("tagged node owned by another login must not be admin")
+	}
+}
+
+// A node that joined with a tagged auth key has no owning user: Tailscale
+// reports its tags and no login. With --admin-login set, the tag path
+// still needs a listed login, so such a node is denied until the owner
+// lists whatever login its tagged admin nodes report (check with
+// `tailscale whois`).
+func TestAdminTagNeedsListedLogin(t *testing.T) {
+	ctx := context.Background()
+	who := identitytest.New(map[string]identity.Node{
+		"100.0.2.9:1": {ID: "nK", Name: "kiosk", Tags: []string{"tag:tincan-admin"}},
+	})
+	dir := identity.NewDirectory(identity.NewMemoryStore(), who, identity.Config{Admins: []string{"macbook-pro-44"}, AdminTag: "tag:tincan-admin", AdminLogins: []string{"mvanhorn@gmail.com"}})
+	if dir.IsAdmin(ctx, "100.0.2.9:1") {
+		t.Fatal("tagged node with no login must not pass a login list")
+	}
+	open := identity.NewDirectory(identity.NewMemoryStore(), who, identity.Config{Admins: []string{"macbook-pro-44"}, AdminTag: "tag:tincan-admin"})
+	if !open.IsAdmin(ctx, "100.0.2.9:1") {
+		t.Fatal("tagged node with no login is admin when no login list is set")
+	}
+}
+
+// MachineFacts reports the verdict enforcement uses, with the node's live
+// tags, and nothing for nodes the tailnet does not report.
+func TestMachineFacts(t *testing.T) {
+	ctx := context.Background()
+	who := identitytest.New(map[string]identity.Node{
+		"100.0.2.1:1": {ID: "nT", Name: "tablet", User: "mvanhorn@gmail.com", Tags: []string{"tag:tincan-admin"}},
+	})
+	dir := identity.NewDirectory(identity.NewMemoryStore(), who, identity.Config{AdminTag: "tag:tincan-admin"})
+	facts, ok := dir.MachineFacts(ctx, "nT")
+	if !ok || !facts.Admin {
+		t.Fatalf("facts: %+v %v, want admin with tags", facts, ok)
+	}
+	if len(facts.Tags) != 1 || facts.Tags[0] != "tag:tincan-admin" {
+		t.Fatalf("facts tags: %q, want the admin tag", facts.Tags)
+	}
+	if facts.Name != "tablet" || facts.User != "mvanhorn@gmail.com" {
+		t.Fatalf("facts identity: %+v, want the live name and login", facts)
+	}
+	if _, ok := dir.MachineFacts(ctx, "nGONE"); ok {
+		t.Fatal("unknown node should report nothing")
+	}
+}
+
+// Peers lists every mapped node by machine name, with live tags and the
+// online marks SetOnline recorded.
+func TestPeersListsNodesByName(t *testing.T) {
+	ctx := context.Background()
+	who := identitytest.New(map[string]identity.Node{
+		"100.0.3.1:1": {ID: "nB", Name: "bravo", User: "u@example.com", Tags: []string{"tag:agent"}},
+		"100.0.3.2:1": {ID: "nA", Name: "alpha", User: "u@example.com"},
+	})
+	who.SetOnline("nA", true)
+	dir := identity.NewDirectory(identity.NewMemoryStore(), who, identity.Config{})
+	peers, err := dir.Peers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(peers) != 2 || peers[0].Name != "alpha" || peers[1].Name != "bravo" {
+		t.Fatalf("peers: %+v, want alpha then bravo", peers)
+	}
+	if !peers[0].Online || peers[1].Online {
+		t.Errorf("online: alpha=%v bravo=%v, want true false", peers[0].Online, peers[1].Online)
+	}
+	if len(peers[1].Tags) != 1 || peers[1].Tags[0] != "tag:agent" {
+		t.Errorf("bravo tags: %q, want the agent tag", peers[1].Tags)
+	}
+}
+
 // With --admin-login set, the node's owning login must also match.
 func TestAdminLoginRestrictsOwner(t *testing.T) {
 	dir := adminFixture(t, []string{"mvanhorn@gmail.com"})
@@ -613,4 +719,103 @@ func TestIsAdminNode(t *testing.T) {
 	renamed.Name = "old-mac"
 	who.Set("100.0.0.1:1", renamed)
 	check("nMAC", "macbook-pro-44", false)
+}
+
+// InviteStrictNew refuses every already-joined name, even one bound to the
+// calling admin device, while InviteNew continues to excuse the calling
+// device. Removing the agent frees the name for InviteStrictNew.
+func TestInviteStrictNewRejectsOwnMachineAndAllowsFreedName(t *testing.T) {
+	ctx := context.Background()
+	st := identity.NewMemoryStore()
+	who := identitytest.New(map[string]identity.Node{
+		"100.0.0.1:1": macNode,
+		"100.0.0.2:1": grokNode,
+	})
+	dir := identity.NewDirectory(st, who, identity.Config{Admins: []string{"macbook-pro-44"}})
+
+	// Join "local-agent" on the admin's own machine.
+	code, err := dir.Invite(ctx, "100.0.0.1:1", "local-agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dir.Join(ctx, "100.0.0.1:1", code); err != nil {
+		t.Fatal(err)
+	}
+
+	// InviteNew still excuses the minting machine (phone page / CLI behavior).
+	if _, err := dir.InviteNew(ctx, "100.0.0.1:1", "local-agent", ""); err != nil {
+		t.Fatalf("InviteNew on own machine failed: %v", err)
+	}
+
+	// InviteStrictNew refuses the name even though it is on the admin's own machine.
+	if _, err := dir.InviteStrictNew(ctx, "100.0.0.1:1", "local-agent", ""); !errors.Is(err, identity.ErrNameTaken) {
+		t.Fatalf("InviteStrictNew on own machine = %v, want ErrNameTaken", err)
+	}
+
+	// Removing the agent frees the name immediately.
+	if err := dir.Remove(ctx, "100.0.0.1:1", "local-agent"); err != nil {
+		t.Fatal(err)
+	}
+	strictCode, err := dir.InviteStrictNew(ctx, "100.0.0.1:1", "local-agent", "codex")
+	if err != nil {
+		t.Fatalf("InviteStrictNew after remove = %v", err)
+	}
+
+	// Keep strictCode live while another path binds the same name, then verify
+	// redeeming strictCode rejects with ErrNameTaken without replacing the binding.
+	if err := dir.BindVirtual(ctx, "local-agent", false); err != nil {
+		t.Fatalf("BindVirtual failed: %v", err)
+	}
+	if _, err := dir.Join(ctx, "100.0.0.1:1", strictCode); !errors.Is(err, identity.ErrNameTaken) {
+		t.Fatalf("Join with strictCode after name taken = %v, want ErrNameTaken", err)
+	}
+	bound, ok, err := dir.Agent(ctx, "local-agent")
+	if err != nil || !ok || !strings.HasPrefix(bound.NodeID, identity.VirtualPrefix) {
+		t.Fatalf("existing binding altered after rejected strict redemption: %+v, ok=%v, err=%v", bound, ok, err)
+	}
+}
+
+type countingPeerResolver struct {
+	*identitytest.Resolver
+	peerCalls int
+	peerErr   error
+}
+
+func (c *countingPeerResolver) Peers(ctx context.Context) ([]identity.Peer, error) {
+	c.peerCalls++
+	if c.peerErr != nil {
+		return nil, c.peerErr
+	}
+	return c.Resolver.Peers(ctx)
+}
+
+// MachineFactsByNode fetches the tailnet peer list at most once regardless of
+// how many nodes are queried, and omits results when the peer lookup fails.
+func TestMachineFactsByNodeFetchesPeersOnce(t *testing.T) {
+	ctx := context.Background()
+	base := identitytest.New(map[string]identity.Node{
+		"100.0.0.1:1": macNode,
+		"100.0.0.2:1": grokNode,
+		"100.0.0.3:1": instinctNode,
+	})
+	who := &countingPeerResolver{Resolver: base}
+	dir := identity.NewDirectory(identity.NewMemoryStore(), identity.WithVirtual(who), identity.Config{Admins: []string{"macbook-pro-44"}})
+
+	got := dir.MachineFactsByNode(ctx, []string{"nMAC", "nGROK", "nINST", "nGROK", identity.VirtualAddr("chatgpt"), identity.LocalAdmin})
+	if who.peerCalls != 1 {
+		t.Fatalf("Peers called %d times, want 1", who.peerCalls)
+	}
+	if !got["nMAC"].Admin || got["nGROK"].Admin || got["nINST"].Admin || !got[identity.LocalAdmin].Admin {
+		t.Fatalf("unexpected verdicts: %+v", got)
+	}
+	if _, virtualPresent := got[identity.VirtualAddr("chatgpt")]; virtualPresent {
+		t.Fatalf("virtual node should not appear in verdicts: %+v", got)
+	}
+
+	// Peer lookup failure omits tailnet nodes so callers render unknown.
+	who.peerErr = errors.New("tailscaled down")
+	got = dir.MachineFactsByNode(ctx, []string{"nMAC", "nGROK"})
+	if len(got) != 0 {
+		t.Fatalf("on peer error, got %+v, want empty", got)
+	}
 }
