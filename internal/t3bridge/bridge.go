@@ -1694,11 +1694,16 @@ func unwrapGuestText(body string) string {
 	return strings.TrimSpace(content)
 }
 
+// truncateText cuts s to at most maxChars characters and says so. The budget
+// is characters, not bytes: a reply in Chinese, Japanese or emoji keeps the
+// length it is promised, and the cut lands on a rune boundary instead of
+// leaving half a character in the reply body.
 func truncateText(s string, maxChars int) string {
-	if len(s) <= maxChars {
+	r := []rune(s)
+	if len(r) <= maxChars {
 		return s
 	}
-	return s[:maxChars] + "\n... (truncated)"
+	return string(r[:max(maxChars, 0)]) + "\n... (truncated)"
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) {
