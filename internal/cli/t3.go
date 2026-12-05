@@ -727,6 +727,19 @@ func runT3DoctorChecks(ctx context.Context, home, t3Home, cfgPath, t3URL string)
 		})
 	}
 
+	if warnings := t3bridge.CheckAntigravityWrapperSessions(home, t3Home, cfgPath); len(warnings) > 0 {
+		paths := make([]string, 0, len(warnings))
+		for _, w := range warnings {
+			paths = append(paths, w.SessionConfigPath)
+		}
+		checks = append(checks, check{
+			Name:   "t3 antigravity wrapper",
+			Status: "warn",
+			Detail: fmt.Sprintf("%d ccswap staged Antigravity session(s) missing agent-tincan in mcp_config.json (%s)", len(warnings), strings.Join(paths, ", ")),
+			Fix:    "Update and reinstall ccswap (`uv tool install --force ...`) so staged Antigravity sessions symlink config/ to the T3 profile, then restart affected Neon threads.",
+		})
+	}
+
 	return checks, providers
 }
 

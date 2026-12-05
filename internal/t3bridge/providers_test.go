@@ -369,3 +369,103 @@ func TestDiscoverAntigravityMatchesSHA256InstanceIDs(t *testing.T) {
 		t.Fatalf("expected fallback glob to still discover extra profile dir, got %+v", targets)
 	}
 }
+
+func TestCheckAntigravityWrapperSessions(t *testing.T) {
+	home := t.TempDir()
+	t3Home := filepath.Join(home, ".t3")
+	ud := filepath.Join(t3Home, "userdata")
+	if err := os.MkdirAll(ud, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tincanCfg := filepath.Join(home, ".config", "tincan", "t3.json")
+
+	writeSettings := func(binaryPath string) {
+		t.Helper()
+		settings := map[string]any{
+			"providerInstances": map[string]any{
+				"antigravity": map[string]any{
+					"driver":      "antigravity",
+					"displayName": "Antigravity (auto)",
+					"enabled":     true,
+					"config":      map[string]any{"binaryPath": binaryPath},
+				},
+			},
+		}
+		raw, err := json.Marshal(settings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ud, "settings.json"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Direct agy binary -> never warns even if stale staged dir exists.
+	directBin := filepath.Join(home, "bin", "agy")
+	if err := os.MkdirAll(filepath.Dir(directBin), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(directBin, []byte("#!/bin/sh\nexec /opt/homebrew/bin/agy \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeSettings(directBin)
+	if got := CheckAntigravityWrapperSessions(home, t3Home, tincanCfg); len(got) != 0 {
+		t.Fatalf("direct agy binary should emit 0 warnings, got %+v", got)
+	}
+
+	// 2. ccswap wrapper with no sessions dir yet -> 0 warnings.
+	wrapperBin := filepath.Join(home, ".local", "share", "agy-auto", "agy")
+	if err := os.MkdirAll(filepath.Dir(wrapperBin), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wrapperBin, []byte("#!/bin/sh\nexec /usr/local/bin/ccswap agy run --auto-pick -- \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeSettings(wrapperBin)
+	if got := CheckAntigravityWrapperSessions(home, t3Home, tincanCfg); len(got) != 0 {
+		t.Fatalf("missing sessions dir should emit 0 warnings, got %+v", got)
+	}
+
+	// 3. Symlinked staged session pointing to wired T3 profile config -> 0 warnings.
+	sum := sha256.Sum256([]byte("antigravity"))
+	profileCfgDir := filepath.Join(ud, "providers", "antigravity", hex.EncodeToString(sum[:]), "config")
+	if err := os.MkdirAll(profileCfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wiredMCP := `{"mcpServers":{"agent-tincan":{"command":"/usr/local/bin/tincan","args":["mcp"],"env":{"TINCAN_CONFIG":` + jsonQuote(tincanCfg) + `}}}}`
+	if err := os.WriteFile(filepath.Join(profileCfgDir, "mcp_config.json"), []byte(wiredMCP), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	okStage := filepath.Join(home, ".claude-swap-backup", "agy", "sessions", "1-ok_example.com")
+	if err := os.MkdirAll(okStage, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(profileCfgDir, filepath.Join(okStage, "config")); err != nil {
+		t.Fatal(err)
+	}
+	if got := CheckAntigravityWrapperSessions(home, t3Home, tincanCfg); len(got) != 0 {
+		t.Fatalf("symlinked wired session should emit 0 warnings, got %+v", got)
+	}
+
+	// 4. Unlinked 0-byte staged mcp_config.json -> emits warning naming exact path.
+	brokenCfgDir := filepath.Join(home, ".claude-swap-backup", "agy", "sessions", "2-broken_example.com", "config")
+	if err := os.MkdirAll(brokenCfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	brokenFile := filepath.Join(brokenCfgDir, "mcp_config.json")
+	if err := os.WriteFile(brokenFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	warnings := CheckAntigravityWrapperSessions(home, t3Home, tincanCfg)
+	if len(warnings) != 1 {
+		t.Fatalf("expected 1 warning for unlinked 0-byte staged session, got %+v", warnings)
+	}
+	if warnings[0].InstanceID != "antigravity" || filepath.Clean(warnings[0].SessionConfigPath) != filepath.Clean(brokenFile) {
+		t.Fatalf("unexpected warning: %+v", warnings[0])
+	}
+}
+
+func jsonQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}

@@ -922,3 +922,61 @@ func TestRecordT3RuntimeModeCeilingBackfillsAuth(t *testing.T) {
 		t.Fatalf("startup ceiling probe clobbered renewed auth: got ceiling=%q tokenMatched=%v", after.RuntimeModeCeiling, after.Token == "fresh-full-access-tok")
 	}
 }
+
+func TestT3DoctorWarnsOnUnlinkedCCSwapAntigravitySession(t *testing.T) {
+	home := t.TempDir()
+	t3Home := filepath.Join(home, ".t3")
+	ud := filepath.Join(t3Home, "userdata")
+	if err := os.MkdirAll(ud, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgDir := filepath.Join(home, ".config", "tincan")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(cfgDir, "t3.json")
+	if err := client.SaveConfigTo(cfgPath, client.Config{Agent: "t3", Relay: "http://127.0.0.1:1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	wrapper := filepath.Join(home, ".local", "share", "agy-auto", "agy")
+	if err := os.MkdirAll(filepath.Dir(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wrapper, []byte("#!/bin/sh\nexec ccswap agy run --auto-pick -- \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settingsRaw, _ := json.Marshal(map[string]any{
+		"providerInstances": map[string]any{
+			"antigravity": map[string]any{
+				"driver":      "antigravity",
+				"displayName": "Antigravity (auto)",
+				"enabled":     true,
+				"config":      map[string]any{"binaryPath": wrapper},
+			},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(ud, "settings.json"), settingsRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	brokenDir := filepath.Join(home, ".claude-swap-backup", "agy", "sessions", "1-broken", "config")
+	if err := os.MkdirAll(brokenDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	brokenFile := filepath.Join(brokenDir, "mcp_config.json")
+	if err := os.WriteFile(brokenFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	setHome(t, home)
+	checks, _ := runT3DoctorChecks(t.Context(), home, t3Home, cfgPath, "")
+	var got check
+	for _, c := range checks {
+		if c.Name == "t3 antigravity wrapper" {
+			got = c
+		}
+	}
+	if got.Status != "warn" || !strings.Contains(got.Detail, brokenFile) {
+		t.Fatalf("expected warn check naming %s, got %+v", brokenFile, got)
+	}
+}

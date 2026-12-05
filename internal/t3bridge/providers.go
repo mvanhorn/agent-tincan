@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -41,6 +42,15 @@ type ProviderStatus struct {
 	Detail         string        `json:"detail,omitempty"`
 }
 
+// ProviderWarning reports a non-fatal runtime shadowing hazard for a T3 provider
+// (for example, a wrapper binary whose staged session directory shadows mcp_config.json).
+type ProviderWarning struct {
+	InstanceID        string `json:"instance_id"`
+	BinaryPath        string `json:"binary_path"`
+	SessionConfigPath string `json:"session_config_path"`
+	Detail            string `json:"detail"`
+}
+
 // WireOptions configures WireProviders.
 type WireOptions struct {
 	Home           string
@@ -56,7 +66,8 @@ type t3SettingsFile struct {
 		DisplayName string `json:"displayName"`
 		Enabled     *bool  `json:"enabled"`
 		Config      struct {
-			HomePath string `json:"homePath"`
+			HomePath   string `json:"homePath"`
+			BinaryPath string `json:"binaryPath"`
 		} `json:"config"`
 	} `json:"providerInstances"`
 }
@@ -253,6 +264,110 @@ func InspectProviders(home, t3Home, tincanConfig string) ([]ProviderStatus, erro
 		out = append(out, inspectOneProvider(tgt, wantCfg))
 	}
 	return out, nil
+}
+
+// CheckAntigravityWrapperSessions inspects enabled Antigravity T3 providers
+// configured with a ccswap `agy run` wrapper binary and warns when any staged
+// session config under ~/.claude-swap-backup/agy/sessions/*/config/mcp_config.json
+// shadows the T3 profile without an agent-tincan entry. Read-only.
+func CheckAntigravityWrapperSessions(home, t3Home, tincanConfig string) []ProviderWarning {
+	if t3Home == "" {
+		t3Home = DefaultT3Home(home)
+	}
+	raw, err := os.ReadFile(filepath.Join(t3Home, "userdata", "settings.json"))
+	if err != nil {
+		return nil
+	}
+	var sf t3SettingsFile
+	if err := json.Unmarshal(raw, &sf); err != nil {
+		return nil
+	}
+	ids := make([]string, 0, len(sf.ProviderInstances))
+	for id := range sf.ProviderInstances {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+
+	var wrapperID, wrapperBin string
+	for _, id := range ids {
+		inst := sf.ProviderInstances[id]
+		if inst.Enabled != nil && !*inst.Enabled {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(inst.Driver)) != "antigravity" {
+			continue
+		}
+		bp := strings.TrimSpace(inst.Config.BinaryPath)
+		if bp == "" {
+			continue
+		}
+		if isCCSwapAgyWrapper(bp, home) {
+			wrapperID = id
+			wrapperBin = bp
+			break
+		}
+	}
+	if wrapperID == "" {
+		return nil
+	}
+
+	cfgDirs, err := filepath.Glob(filepath.Join(home, ".claude-swap-backup", "agy", "sessions", "*", "config"))
+	if err != nil || len(cfgDirs) == 0 {
+		return nil
+	}
+	slices.Sort(cfgDirs)
+
+	wantCfg := cleanAbs(tincanConfig)
+	var warnings []ProviderWarning
+	for _, cfgDir := range cfgDirs {
+		stDir, err := os.Stat(cfgDir)
+		if err != nil || !stDir.IsDir() {
+			continue
+		}
+		cfgFile := filepath.Clean(filepath.Join(cfgDir, "mcp_config.json"))
+		st := inspectOneProvider(ProviderTarget{
+			InstanceID: wrapperID,
+			Driver:     "antigravity",
+			ConfigPath: cfgFile,
+			Format:     "mcpServers",
+		}, wantCfg)
+		if st.State == ProviderMissing || st.State == ProviderError {
+			detail := "staged ccswap Antigravity session shadows T3 mcp_config.json without agent-tincan"
+			if st.Detail != "" {
+				detail += " (" + st.Detail + ")"
+			}
+			warnings = append(warnings, ProviderWarning{
+				InstanceID:        wrapperID,
+				BinaryPath:        wrapperBin,
+				SessionConfigPath: cfgFile,
+				Detail:            detail,
+			})
+		}
+	}
+	return warnings
+}
+
+func isCCSwapAgyWrapper(binaryPath, home string) bool {
+	resolved := expandHomeDir(binaryPath, home)
+	base := strings.ToLower(filepath.Base(resolved))
+	if strings.Contains(base, "agy-auto") {
+		return true
+	}
+	f, err := os.Open(resolved)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, 4096))
+	if err != nil {
+		return false
+	}
+	text := strings.ToLower(string(buf))
+	return strings.Contains(text, "ccswap") && (strings.Contains(text, "agy run") || strings.Contains(text, "agy-auto"))
 }
 
 // WireProviders adds agent-tincan (pinned to opts.TincanConfig) to each T3
