@@ -7,13 +7,15 @@
 # and TS_SOCKET: see docs/adapters/hark.md. Unset, every path is the Grok Bot layout below.
 #
 # TS_MODE=managed is for a host whose platform puts it on the tailnet itself, such as Grok Bot's
-# managed Tailscale connector. The script then installs, starts and logs in to nothing: it
-# checks tincan, starts the relay if asked, and checks that the relay answers. The default,
+# managed Tailscale connector. The script then installs, starts and logs in to no Tailscale: it
+# checks tincan (and fetches it from the relay if it is gone), starts the relay if asked, and
+# checks that the relay answers. The default,
 # TS_MODE=userspace, runs its own userspace tailscaled as below.
 # Exit codes: 0 healthy | 1 unhealthy | 2 device needs approval in the Tailscale admin
 #             3 auth key missing, wrong type, expired, used or rejected
 #             4 legacy layout: a relay with --listen or a system tailscaled is running
 #             5 managed mode: the relay did not answer
+#             6 tincan was missing and was reinstalled from the relay; restart the app's MCP server
 set -euo pipefail
 
 TS_MODE="${TS_MODE:-userspace}"              # userspace, or managed (the platform runs Tailscale)
@@ -40,6 +42,13 @@ CACHE="${TAILSCALE_CACHE:-$HOME/.cache/tailscale}"       # lock and log: local d
 SOCK="${TS_SOCKET:-$CACHE/tailscaled.sock}"              # the same TS_SOCKET tincan reads
 LOG="$CACHE/tailscaled.log"
 TINCAN="${TINCAN:-$BIN/tincan}"
+CONFIG="${TINCAN_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/tincan/client.json}"
+# config_value KEY prints a string value from the saved tincan config, or nothing.
+# Go writes &, < and > in a JSON string as \u0026, \u003c and \u003e.
+config_value() {
+  sed -n 's/.*"'"$1"'": *"\([^"]*\)".*/\1/p' "$CONFIG" 2>/dev/null | head -n1 |
+    sed 's/\\u0026/\&/g; s/\\u003c/</g; s/\\u003e/>/g' || true
+}
 
 if [ "$TS_MODE" = managed ]; then
   mkdir -p "$CACHE"; chmod 700 "$CACHE"
@@ -193,9 +202,70 @@ else
   fi
 fi
 
-# 4. Tincan must be installed for the box to be useful.
+# 4. Tincan must be installed for the box to be useful. A restore can bring the config back
+#    without the folder that held the binary, and tincan upgrade cannot run without tincan. So a
+#    missing tincan is fetched from the relay in the saved config: the build tincan upgrade
+#    would install, checked against the sha256 in the relay's manifest before it is put in place.
+#    The saved proxy can hold a password, so it goes to curl on stdin, never in argv or output.
+reinstall_tincan() {
+  local relay agent proxy os arch name code want got
+  relay="${TINCAN_RELAY:-$(config_value relay)}"; relay="${relay%/}"
+  agent=$(config_value agent)
+  proxy="${TINCAN_PROXY:-$(config_value proxy)}"
+  # A config that keeps the proxy password in the box's own proxy variables: leave the route to them.
+  if [ -z "${TINCAN_PROXY:-}" ] && grep -q '"proxy_credentials_from_env": *true' "$CONFIG" 2>/dev/null; then proxy=""; fi
+  case "$relay" in
+    http://*|https://*) ;;
+    "") echo "no relay saved in $CONFIG"; return 1;;
+    *) echo "the relay saved in $CONFIG is not an http or https URL"; return 1;;
+  esac
+  case "$(uname -s)" in Linux) os=linux;; Darwin) os=darwin;; *) echo "unsupported OS"; return 1;; esac
+  case "$(uname -m)" in x86_64|amd64) arch=amd64;; aarch64|arm64) arch=arm64;; *) echo "unsupported arch"; return 1;; esac
+  name="tincan_${os}_${arch}"
+  mkdir -p "$(dirname "$TINCAN")"
+  tmp=$(mktemp "$(dirname "$TINCAN")/.tincan-reinstall.XXXXXX") || { echo "could not write to $(dirname "$TINCAN")"; return 1; }
+  trap 'rm -f "$tmp"' EXIT   # tmp is not local: the trap runs after this function has returned
+  # dist PATH SECONDS: one GET under the relay's /v1/dist. The body goes to $tmp and the HTTP
+  # status to stdout (000 when nothing answered).
+  dist() {
+    { [ -z "$proxy" ] || printf 'proxy = "%s"\nnoproxy = ""\n' "$(printf '%s' "$proxy" | sed 's/[\\"]/\\&/g')"; } |
+      curl -sL -K - --max-time "$2" --max-filesize 536870912 ${agent:+-H "X-Tincan-Agent: $agent"} \
+        -o "$tmp" -w '%{http_code}' "$relay/v1/dist$1" || true
+  }
+  code=$(dist "" 30)
+  case "$code" in
+    200) ;;
+    403) echo "$relay does not know this machine as a joined agent: after installing by hand, run tincan rejoin"; return 1;;
+    404) echo "$relay does not serve builds (tincan relay --dist)"; return 1;;
+    000)
+      case "$proxy" in *"$PROXY_ADDR"*)
+        echo "$relay did not answer, and the tincan config still sends relay traffic through $PROXY_ADDR, the userspace proxy: after installing by hand, join again with --proxy= to clear it"; return 1;;
+      esac
+      echo "$relay did not answer"; return 1;;
+    *) echo "$relay answered HTTP $code"; return 1;;
+  esac
+  want=$(tr '{}' '\n\n' < "$tmp" | sed -n 's/.*"name": *"'"$name"'", *"sha256": *"\([0-9a-f]*\)".*/\1/p' | head -n1)
+  [ -n "$want" ] || { echo "$relay serves no $name"; return 1; }
+  code=$(dist "/$name" 600)
+  [ "$code" = 200 ] || { echo "downloading $name from $relay failed (HTTP $code)"; return 1; }
+  got=$( { sha256sum "$tmp" 2>/dev/null || shasum -a 256 "$tmp"; } | cut -d' ' -f1)
+  [ "$got" = "$want" ] || { echo "$name from $relay does not match its checksum"; return 1; }
+  if ! { chmod 755 "$tmp" && mv -f "$tmp" "$TINCAN"; }; then echo "could not write $TINCAN"; return 1; fi
+}
+reinstalled=0
+if [ ! -e "$TINCAN" ]; then
+  # Run in a subshell, so its EXIT trap removes the download when it is done.
+  if why=$(reinstall_tincan 2>&1); then
+    reinstalled=1
+    echo "tincan was missing at $TINCAN: reinstalled it from the relay. Restart the app's tincan MCP server"
+  else
+    echo "tincan not found at $TINCAN and the relay could not supply it (${why:-no reason given})"
+    echo "install it: curl -fsSL https://agenttincan.com/install.sh | TINCAN_INSTALL_DIR=$(dirname "$TINCAN") sh"
+    exit 1
+  fi
+fi
 if [ ! -x "$TINCAN" ]; then
-  echo "tincan not found or not executable at $TINCAN: install it (or set TINCAN to its path)"; exit 1
+  echo "tincan is not executable at $TINCAN: fix its mode (or set TINCAN to its path)"; exit 1
 fi
 
 # 5. Optional: the relay, if this host runs it, as its own tailnet node (tsnet, never --listen)
@@ -253,9 +323,7 @@ if [ "$state" = managed ]; then
   if ! report=$("$TINCAN" doctor --json 2>/dev/null); then
     if printf '%s\n' "$report" | awk '/"name": *"relay",/ { r = 1; next } r && /"status":/ { if ($0 ~ /"fail"/) f = 1; r = 0 } END { exit !f }'; then
       echo "the relay did not answer through the managed Tailscale connector: check that the connector is connected and that the relay URL uses the full MagicDNS name (name.tailnet.ts.net)"
-      config="${TINCAN_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/tincan/client.json}"
-      saved=$(sed -n 's/.*"proxy": *"\([^"]*\)".*/\1/p' "$config" 2>/dev/null | head -n1 || true)
-      case "$saved" in *"$PROXY_ADDR"*)
+      case "$(config_value proxy)" in *"$PROXY_ADDR"*)
         echo "the tincan config still sends relay traffic through $PROXY_ADDR, the userspace proxy: join again with --proxy= to clear it (docs/adapters/grokbot.md, section 4)";;
       esac
       exit 5
@@ -270,4 +338,6 @@ elif [ "$state" = Running ]; then
     echo "tincan doctor reported a problem: run tincan doctor"; [ "$rc" -eq 0 ] && rc=1
   fi
 fi
+# A reinstall on an otherwise healthy box still needs the owner: the app's MCP server is down.
+if [ "$rc" -eq 0 ] && [ "$reinstalled" = 1 ]; then rc=6; fi
 exit "$rc"
