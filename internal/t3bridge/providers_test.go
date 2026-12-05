@@ -400,20 +400,7 @@ func TestCheckAntigravityWrapperSessions(t *testing.T) {
 		}
 	}
 
-	// 1. Direct agy binary -> never warns even if stale staged dir exists.
-	directBin := filepath.Join(home, "bin", "agy")
-	if err := os.MkdirAll(filepath.Dir(directBin), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(directBin, []byte("#!/bin/sh\nexec /opt/homebrew/bin/agy \"$@\"\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	writeSettings(directBin)
-	if got := CheckAntigravityWrapperSessions(home, t3Home, tincanCfg); len(got) != 0 {
-		t.Fatalf("direct agy binary should emit 0 warnings, got %+v", got)
-	}
-
-	// 2. ccswap wrapper with no sessions dir yet -> 0 warnings.
+	// 1. ccswap wrapper with no sessions dir yet -> 0 warnings.
 	wrapperBin := filepath.Join(home, ".local", "share", "agy-auto", "agy")
 	if err := os.MkdirAll(filepath.Dir(wrapperBin), 0o700); err != nil {
 		t.Fatal(err)
@@ -426,7 +413,7 @@ func TestCheckAntigravityWrapperSessions(t *testing.T) {
 		t.Fatalf("missing sessions dir should emit 0 warnings, got %+v", got)
 	}
 
-	// 3. Symlinked staged session pointing to wired T3 profile config -> 0 warnings.
+	// 2. Symlinked staged session pointing to wired T3 profile config -> 0 warnings.
 	sum := sha256.Sum256([]byte("antigravity"))
 	profileCfgDir := filepath.Join(ud, "providers", "antigravity", hex.EncodeToString(sum[:]), "config")
 	if err := os.MkdirAll(profileCfgDir, 0o700); err != nil {
@@ -447,7 +434,7 @@ func TestCheckAntigravityWrapperSessions(t *testing.T) {
 		t.Fatalf("symlinked wired session should emit 0 warnings, got %+v", got)
 	}
 
-	// 4. Unlinked 0-byte staged mcp_config.json -> emits warning naming exact path.
+	// 3. Unlinked 0-byte staged mcp_config.json -> emits warning naming exact path.
 	brokenCfgDir := filepath.Join(home, ".claude-swap-backup", "agy", "sessions", "2-broken_example.com", "config")
 	if err := os.MkdirAll(brokenCfgDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -462,6 +449,19 @@ func TestCheckAntigravityWrapperSessions(t *testing.T) {
 	}
 	if warnings[0].InstanceID != "antigravity" || filepath.Clean(warnings[0].SessionConfigPath) != filepath.Clean(brokenFile) {
 		t.Fatalf("unexpected warning: %+v", warnings[0])
+	}
+
+	// 4. Direct agy binary -> never warns even when the broken staged dir exists on disk.
+	directBin := filepath.Join(home, "bin", "agy")
+	if err := os.MkdirAll(filepath.Dir(directBin), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(directBin, []byte("#!/bin/sh\nexec /opt/homebrew/bin/agy \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeSettings(directBin)
+	if got := CheckAntigravityWrapperSessions(home, t3Home, tincanCfg); len(got) != 0 {
+		t.Fatalf("direct agy binary should emit 0 warnings even with stale staged dir, got %+v", got)
 	}
 }
 

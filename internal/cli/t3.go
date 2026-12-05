@@ -736,7 +736,7 @@ func runT3DoctorChecks(ctx context.Context, home, t3Home, cfgPath, t3URL string)
 			Name:   "t3 antigravity wrapper",
 			Status: "warn",
 			Detail: fmt.Sprintf("%d ccswap staged Antigravity session(s) missing agent-tincan in mcp_config.json (%s)", len(warnings), strings.Join(paths, ", ")),
-			Fix:    "Update and reinstall ccswap (`uv tool install --force ...`) so staged Antigravity sessions symlink config/ to the T3 profile, then restart affected Neon threads.",
+			Fix:    "Upgrade or reinstall ccswap (`uv tool upgrade ccswap`, or `uv tool install --force <path-to-ccswap-checkout>` for a local build) so staged Antigravity sessions symlink config/ to the T3 profile, then restart affected Neon threads.",
 		})
 	}
 
