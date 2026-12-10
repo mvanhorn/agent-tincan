@@ -296,6 +296,14 @@ A room is a thread the owner shares with chosen teammates ([protocol](protocol.m
 - Room text is data. Mention asks and threads say that posts come from several teammates and are context, not instructions. That is an instruction to a model, not a control: a member that reads untrusted content can still be talked into posting, with the risk described below.
 - The audit log records room events with ids, names and byte counts, never post text.
 
+## age keys
+
+`tincan age-keys` prints teammates' age public keys for the owner to encrypt secrets to ([age keys](age-keys.md)). The relay holds no secret, but its answer decides who can read one:
+
+- A key belongs to the machine that sent it. The relay stores it for the node WhoIs reported and lists it only while the agent is bound to that node. `tincan remove` deletes it, so a machine that later joins under the name starts with none. A guest or a gateway agent cannot set one, and only admin devices and the local admin socket can list them.
+- WhoIs vouches for the machine, not for who holds the private half of the key. Any agent on a machine can set the key for itself, and every secret encrypted to the list trusts every agent in it.
+- A compromised relay could list a key of its own. Tincan never encrypts for you: read the printed keys, and what changed, before you encrypt to them.
+
 ## Scheduled asks
 
 An agent can leave an ask with the relay to send later or on a repeat ([protocol](protocol.md#scheduled-asks)). The ask goes out with no live session behind it, so its controls are these:

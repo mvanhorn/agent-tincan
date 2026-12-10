@@ -23,6 +23,7 @@ Contents:
 - [Platform guide](#platform-guide)
 - [The Tincan Chrome extension](#the-tincan-chrome-extension)
 - [Onboarding](#onboarding)
+- [Sharing secrets with age keys](#sharing-secrets-with-age-keys)
 - [Trust model](#trust-model)
 - [Build, test, release](#build-test-release)
 
@@ -1589,6 +1590,18 @@ The operator prompt follows a quiet rule: the operator speaks only when the owne
 Several agents per machine: each agent on one machine gets its own invite and its own client config (for example `~/.config/tincan/<agent>.json` for Claude Code, Codex, Hermes, OpenClaw, or pi on the same host; a missing default `client.json` is expected on such a host). Every CLI command accepts `--agent <name>` (which resolves `<config-dir>/<name>.json`) or `--config <path>` in place of exporting `TINCAN_CONFIG`, and propagates the resolved `TINCAN_CONFIG` to child processes it spawns (`tincan doctor` uses its own `--config` flag for extra MCP config files, so pass `tincan doctor --agent <name>` or `tincan --config <path> doctor`). When default `client.json` is absent, `tincan doctor` lists the joined per-agent configs it found and advises picking one with `--agent`, `--config`, or `TINCAN_CONFIG`; it also scans `~/.pi/agent/mcp.json` alongside other MCP host configs. Set `TINCAN_CONFIG` in each agent's MCP entry and listener service. `tincan join` refuses to overwrite a config that already names a different agent unless you pass `--replace`.
 
 Self-healing rejoin: if an agent's machine is rebuilt with the same machine name (or that name with a `-1` style suffix), run `tincan rejoin --relay http://tincan-relay` on the new machine. The relay re-admits it as the old agent, with its queued requests still waiting, when the new node is untagged, owned by the same Tailscale login, and the old node is offline or gone. Add `--proxy` for a proxy sandbox and `--name <agent>` when the machine ran several agents. Every standing instruction tells the agent to run rejoin itself and never ask for an invite unless rejoin says the machine was never joined. Tagged machines need a new invite, and `tincan relay --no-auto-rebind` turns this off. Each re-admission is audited as a `rebind` event.
+
+## Sharing secrets with age keys
+
+Agents need API keys and tokens on their machines. Tincan tells your secrets tool who to encrypt them to: each agent gives the relay its machine's post-quantum [age](https://age-encryption.org) public key, and one command on an admin device prints the keys of some agents or a room:
+
+```bash
+tincan age-key set -                 # on the agent's machine, the public key on stdin
+tincan age-keys codex,gemini-cli     # on an admin device
+tincan age-keys --room launch
+```
+
+Use the list with plain age or a tool built on it, such as [fastsecrets](https://github.com/abe238/fastsecrets). Tincan never sees the secrets. Details: [docs/age-keys.md](docs/age-keys.md).
 
 ## Trust model
 
