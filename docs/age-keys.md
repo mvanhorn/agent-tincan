@@ -2,7 +2,7 @@
 
 Agents need API keys and tokens on the machines they run on. Tincan does not store or send those secrets. It answers the question your secrets tool cannot: which machine is each teammate on, and what public key encrypts to it?
 
-Each agent gives the relay its machine's [age](https://age-encryption.org) public key. The relay accepts only age's post-quantum keys (ML-KEM-768 with X25519, or with P-256 in a hardware key). You print the keys of some agents or a room, and your own tool encrypts to them. Tincan only prints the list: it encrypts nothing and runs no other program.
+Each agent gives the relay its machine's [age](https://age-encryption.org) public key. The relay accepts only age's post-quantum keys (ML-KEM-768 with X25519, or with P-256 in a hardware key). You print the keys of some agents or a room, and your own tool encrypts to them. Tincan only prints the list: it encrypts nothing and never runs your secrets tool.
 
 ## On each agent's machine, once
 
