@@ -100,7 +100,7 @@ func (o orcaCLI) send(ctx context.Context, chat, notice string) (string, error) 
 		return "", err
 	}
 	if result.Status != "accepted" || result.Receipt.Session != chat || !orcaID.MatchString(result.Receipt.ID) {
-		return "", errors.New("Orca did not confirm admission for the requested chat")
+		return "", errors.New("no admission confirmation from Orca for the requested chat")
 	}
 	return result.Receipt.ID, nil
 }
