@@ -792,6 +792,8 @@ func (in Inbox) ReplyAcks() []envelope.ReplyAck {
 
 // Waiting is what a peek saw without taking anything.
 type Waiting struct {
+	Paged            bool   `json:"paged,omitempty"`
+	PendingMore      bool   `json:"pending_more,omitempty"`
 	Pings            int    `json:"pings,omitempty"`
 	UpgradeAvailable string `json:"upgrade_available,omitempty"`
 	Total            int    `json:"waiting"` // queued requests plus unseen replies
@@ -929,6 +931,15 @@ func (r *Relay) HeldRequests(ctx context.Context) (HeldResult, error) {
 func (r *Relay) Peek(ctx context.Context, hold time.Duration) (Waiting, error) {
 	var out Waiting
 	path := fmt.Sprintf("/v1/poll?peek=1&hold=%d&replies=%s", int(hold.Seconds()), RepliesKeep)
+	err := r.call(ctx, r.polls, "GET", path, nil, &out)
+	return out, err
+}
+
+// PeekPage reads one bridge page without delivering requests or acknowledging replies.
+// Older relays ignore the offsets and return an ordinary, unpaged peek.
+func (r *Relay) PeekPage(ctx context.Context, pendingOffset, replyOffset int) (Waiting, error) {
+	var out Waiting
+	path := fmt.Sprintf("/v1/poll?peek=1&hold=0&replies=keep&pending_offset=%d&reply_offset=%d", pendingOffset, replyOffset)
 	err := r.call(ctx, r.polls, "GET", path, nil, &out)
 	return out, err
 }

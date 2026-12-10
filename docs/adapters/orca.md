@@ -29,7 +29,7 @@ From a different teammate, send a plain `tincan ask orca-helper 'Reply with a sh
 
 ## Optional: route to linked chats on the Orca host
 
-Use a current local Orca CLI that supports `bot chats --all --json`, `agent send` and `agent wait`. Use `--orca-bin` if the executable is not available as `orca-ide` on the service path or in `ORCA_CLI_COMMAND`.
+Use a current relay and a local Orca CLI that supports `bot chats --all --json`, `agent send` and `agent wait`. The current relay lets the bridge scan past a full first page and detect when a claim returns to the queue. Use `--orca-bin` if the executable is not available as `orca-ide` on the service path or in `ORCA_CLI_COMMAND`.
 
 1. Give this teammate the relay wake `{"method":"wait"}` in `wake.json`, with no wake or agent fallback. Update its Orca tool command to add `--exact-claims`. Use one wake path for this profile: disable its fixed webhook and any event-triggered prompts before starting the bridge. Its chats claim a named request instead of draining a shared inbox.
 2. Find the stable local bot ID with `orca bot list --json`, and the desired existing chat IDs with `orca bot chats --bot "$bot" --json`. Run the bridge on that Orca host as the account that runs Orca:

@@ -1447,21 +1447,30 @@ func (s *Store) PendingRequests(ctx context.Context, agent string, limit int) ([
 
 // PendingRequestsFor is PendingRequests of what scope may take.
 func (s *Store) PendingRequestsFor(ctx context.Context, agent string, scope QueueScope, limit int) ([]envelope.Pending, error) {
-	out, err := s.pendingRequests(ctx, agent, scope, "kind = ?", limit)
+	out, err := s.pendingRequests(ctx, agent, scope, "kind = ?", limit, 0)
 	if err != nil {
 		return nil, err
 	}
-	rest, err := s.pendingRequests(ctx, agent, scope, "kind != ?", limit)
+	rest, err := s.pendingRequests(ctx, agent, scope, "kind != ?", limit, 0)
 	return append(out, rest...), err
 }
 
-func (s *Store) pendingRequests(ctx context.Context, agent string, scope QueueScope, kindCond string, limit int) ([]envelope.Pending, error) {
+func (s *Store) PendingPage(ctx context.Context, agent string, limit, offset int) ([]envelope.Pending, error) {
+	return s.pendingRequests(ctx, agent, QueueScope{}, "", limit, offset)
+}
+
+func (s *Store) pendingRequests(ctx context.Context, agent string, scope QueueScope, kindCond string, limit, offset int) ([]envelope.Pending, error) {
 	at := s.now()
 	now := at.UnixMilli()
 	filter, filterArgs := scope.filter(at)
-	args := append(append([]any{agent, string(envelope.StatusQueued), now, now, string(envelope.KindPing)}, filterArgs...), limit)
+	args := []any{agent, string(envelope.StatusQueued), now, now}
+	if kindCond != "" {
+		kindCond = " AND " + kindCond
+		args = append(args, string(envelope.KindPing))
+	}
+	args = append(append(args, filterArgs...), limit, offset)
 	rows, err := s.db.QueryContext(ctx, `SELECT id, from_agent, kind, urgent, updated_at, created_at FROM requests
-		WHERE to_agent = ? AND status = ? AND expires_at > ? AND deliver_after <= ? AND `+kindCond+filter+` ORDER BY urgent DESC, created_at, rowid LIMIT ?`, args...)
+		WHERE to_agent = ? AND status = ? AND expires_at > ? AND deliver_after <= ?`+kindCond+filter+` ORDER BY urgent DESC, created_at, rowid LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, err
 	}

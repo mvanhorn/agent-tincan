@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mvanhorn/agent-tincan/internal/client"
 	"github.com/mvanhorn/agent-tincan/internal/envelope"
@@ -24,6 +25,8 @@ func TestOrcaBridgeRoutesRealRelayRequests(t *testing.T) {
 		t.Skip("fixture uses a POSIX executable")
 	}
 	mesh := testrelay.New(t, relay.Config{})
+	now := time.Now()
+	mesh.Store.SetClock(func() time.Time { return now })
 	ctx := t.Context()
 	sender, bot := mesh.Client(t, "muse"), mesh.Client(t, "grokbot")
 	side, home := orcaChatA, orcaChatB
@@ -76,6 +79,13 @@ esac
 			}
 		}
 	}
+	for range relay.MaxPeekPending + 1 {
+		if _, err := mesh.Store.Enqueue(ctx, envelope.Request{
+			From: "muse", To: "grokbot", Kind: envelope.KindAsk, Project: "orca." + home, Body: "fixture text stale target",
+		}, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
 	ask, err := sender.Ask(client.WithProject(ctx, "orca."+side), "grokbot", "fixture text", "", 0, false)
 	if err != nil {
 		t.Fatal(err)
@@ -83,6 +93,16 @@ esac
 	tick()
 	tick()
 	checkSends(side)
+	if _, err := mesh.Store.Claim(ctx, ask.Request.ID, "grokbot", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Second)
+	if _, err := mesh.Store.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tick()
+	tick()
+	checkSends(side, side)
 	bot.SetProject("orca." + side)
 	if _, err := bot.Claim(ctx, ask.Request.ID); err != nil {
 		t.Fatal(err)
@@ -94,6 +114,18 @@ esac
 		t.Fatalf("ask settlement = %+v, %v", got, err)
 	}
 	bot.SetProject("")
+	for range 51 {
+		req, err := mesh.Store.Enqueue(ctx, envelope.Request{
+			From: "grokbot", To: "muse", Kind: envelope.KindAsk, Body: "fixture text unrelated reply",
+		}, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mesh.Store.Reply(ctx, req.ID, "muse", envelope.Reply{Status: envelope.StatusAnswered, Body: "fixture text unrelated answer"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now = now.Add(time.Second)
 
 	out, err := bot.Ask(ctx, "muse", "fixture text outbound", "", 0, false)
 	if err != nil {
@@ -113,17 +145,20 @@ esac
 		t.Fatal(err)
 	}
 	tick() // a captured peek of an inline reply is ignored
-	checkSends(side)
+	checkSends(side, side)
 	if err := bridge.state.record("origin:"+out.Request.ID, side+":-1"); err != nil {
 		t.Fatal(err)
 	}
 	writeChats(fmt.Sprintf(`{"id":%q,"closed":true},{"id":%q,"home":true}`, side, home))
 	tick()
-	checkSends(side) // no sibling fallback while the origin is closed
+	checkSends(side, side) // no sibling fallback while the origin is closed
 	writeChats(fmt.Sprintf(`{"id":%q},{"id":%q,"home":true}`, side, home))
 	tick()
 	tick()
-	checkSends(side, side)
+	checkSends(side, side, side)
+	if n, err := mesh.Store.CountUnseenReplies(ctx, "grokbot"); err != nil || n != 52 {
+		t.Fatalf("peeking changed unseen replies: count %d, error %v", n, err)
+	}
 	if got, err := bot.Get(ctx, out.Request.ID, 0); err != nil || got.Reply == nil || got.Reply.Body != "fixture text delayed reply" {
 		t.Fatalf("late reply was not retrievable: %+v, %v", got, err)
 	}
@@ -136,7 +171,7 @@ esac
 		t.Fatal(err)
 	}
 	tick()
-	checkSends(side, side, side)
+	checkSends(side, side, side, side)
 	if _, err := bridge.host.caller(ctx); err == nil {
 		t.Fatal("a shell without a self row must not acquire an origin")
 	}

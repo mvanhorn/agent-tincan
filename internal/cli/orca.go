@@ -175,13 +175,15 @@ type orcaBridge struct {
 	log   func(string, ...any)
 }
 
-func (b orcaBridge) wake(ctx context.Context, key, chat, message string) error {
+func (b orcaBridge) wake(ctx context.Context, key, route, chat, message string) error {
 	fresh, err := b.state.reserve(key)
 	if err != nil || !fresh {
 		return err
 	}
-	if err := b.state.record("target:"+key, chat); err != nil {
-		return err
+	if route != "" {
+		if err := b.state.record("target:"+route, chat); err != nil {
+			return err
+		}
 	}
 	receipt, err := b.host.send(ctx, chat, message)
 	if err != nil {
@@ -194,7 +196,7 @@ func (b orcaBridge) wake(ctx context.Context, key, chat, message string) error {
 	return nil
 }
 
-func (b orcaBridge) incoming(ctx context.Context, chats []orcaChat, id string) error {
+func (b orcaBridge) incoming(ctx context.Context, chats []orcaChat, id string, revision int64) error {
 	res, err := b.relay.Get(ctx, id, 0)
 	if err != nil {
 		return err
@@ -214,7 +216,12 @@ func (b orcaBridge) incoming(ctx context.Context, chats []orcaChat, id string) e
 		return nil
 	}
 	claimHint := fmt.Sprintf("Run tincan orca claim %s --bot %s with your bot's Tincan config, then reply on that same ID. Do not drain the inbox.", id, b.bot)
-	return b.wake(ctx, orcaAskKey(res), target, "Agent Tincan request. "+claimHint)
+	route := orcaAskKey(res)
+	key := route
+	if revision != 0 {
+		key += ":" + strconv.FormatInt(revision, 10)
+	}
+	return b.wake(ctx, key, route, target, "Agent Tincan request. "+claimHint)
 }
 
 func orcaAskKey(res client.Result) string {
@@ -240,7 +247,7 @@ func (b orcaBridge) lateReply(ctx context.Context, chats []orcaChat, res client.
 	}
 	for _, c := range chats {
 		if c.ID == origin && !c.Closed {
-			return b.wake(ctx, fmt.Sprintf("reply:%s:%d", id, res.Reply.Generation), origin,
+			return b.wake(ctx, fmt.Sprintf("reply:%s:%d", id, res.Reply.Generation), "", origin,
 				fmt.Sprintf("Agent Tincan has a delayed reply to request %s. Call get_reply for that ID to continue your work.", id))
 		}
 	}
@@ -274,7 +281,7 @@ func orcaRelayProfile(ctx context.Context, r *client.Relay, name string) (client
 }
 
 func (b orcaBridge) tick(ctx context.Context) error {
-	waiting, err := b.relay.Peek(ctx, 0)
+	waiting, err := b.relay.PeekPage(ctx, 0, 0)
 	if err != nil {
 		return err
 	}
@@ -286,22 +293,37 @@ func (b orcaBridge) tick(ctx context.Context) error {
 		return err
 	}
 	var first error
-	for _, p := range waiting.Pending {
-		if err := b.incoming(ctx, chats, p.ID); first == nil {
-			first = err
+	pendingOffset, replyOffset := 0, 0
+	for {
+		for _, p := range waiting.Pending {
+			revision := int64(0)
+			if waiting.Paged {
+				revision = p.Rev
+			}
+			if err := b.incoming(ctx, chats, p.ID, revision); first == nil {
+				first = err
+			}
+		}
+		for _, id := range waiting.HiddenIDs {
+			if err := b.incoming(ctx, chats, id, 0); first == nil {
+				first = err
+			}
+		}
+		for _, res := range waiting.Replies {
+			if err := b.lateReply(ctx, chats, res); first == nil {
+				first = err
+			}
+		}
+		if !waiting.Paged || (!waiting.PendingMore && waiting.RepliesRemaining == 0) {
+			return first
+		}
+		pendingOffset += len(waiting.Pending)
+		replyOffset += len(waiting.Replies)
+		waiting, err = b.relay.PeekPage(ctx, pendingOffset, replyOffset)
+		if err != nil {
+			return errors.Join(first, err)
 		}
 	}
-	for _, id := range waiting.HiddenIDs {
-		if err := b.incoming(ctx, chats, id); first == nil {
-			first = err
-		}
-	}
-	for _, res := range waiting.Replies {
-		if err := b.lateReply(ctx, chats, res); first == nil {
-			first = err
-		}
-	}
-	return first
 }
 
 func orcaCmd() *cobra.Command {

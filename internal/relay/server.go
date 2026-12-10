@@ -1394,6 +1394,10 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("replies must be %q, %q, or %q", client.RepliesTake, client.RepliesKeep, client.RepliesNone))
 		return
 	}
+	if peek && r.URL.Query().Has("pending_offset") && replies == client.RepliesKeep {
+		s.handlePeekPage(w, r, name, sess)
+		return
+	}
 	s.mu.Lock()
 	s.polling[name]++
 	s.mu.Unlock()
@@ -1552,7 +1556,11 @@ const MaxRepliesBytes = 1 << 20
 // MaxRepliesBytes, and how many more are waiting beyond them, as scope sees
 // them.
 func (s *Server) unseenReplies(ctx context.Context, agent string, scope store.ReplyScope) ([]envelope.Result, int, error) {
-	reps, err := s.store.UnseenRepliesFor(ctx, agent, scope)
+	return s.unseenReplyPage(ctx, agent, scope, 0)
+}
+
+func (s *Server) unseenReplyPage(ctx context.Context, agent string, scope store.ReplyScope, offset int) ([]envelope.Result, int, error) {
+	reps, err := s.store.UnseenReplyPage(ctx, agent, scope, offset)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1588,7 +1596,36 @@ func (s *Server) unseenReplies(ctx context.Context, agent string, scope store.Re
 	if err != nil {
 		return nil, 0, err
 	}
-	return reps, max(total-len(reps), 0), nil
+	return reps, max(total-offset-len(reps), 0), nil
+}
+
+func (s *Server) handlePeekPage(w http.ResponseWriter, r *http.Request, agent, session string) {
+	query := r.URL.Query()
+	pendingOffset, pendingErr := strconv.Atoi(query.Get("pending_offset"))
+	replyOffset, replyErr := strconv.Atoi(query.Get("reply_offset"))
+	if pendingErr != nil || replyErr != nil || pendingOffset < 0 || replyOffset < 0 {
+		writeErr(w, http.StatusBadRequest, errors.New("peek offsets must be non-negative integers"))
+		return
+	}
+	ctx := r.Context()
+	s.touch(ctx, agent, pendingOffset == 0 && replyOffset == 0)
+	pending, err := s.store.PendingPage(ctx, agent, MaxPeekPending+1, pendingOffset)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	hasMore := len(pending) > MaxPeekPending
+	if hasMore {
+		pending = pending[:MaxPeekPending]
+	}
+	replies, more, err := s.unseenReplyPage(ctx, agent, s.replyScope(agent, session), replyOffset)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, client.Waiting{
+		Paged: true, Pending: pending, PendingMore: hasMore, Replies: replies, RepliesRemaining: more,
+	})
 }
 
 // handleAckReplies marks replies the caller has handed to its agent as
