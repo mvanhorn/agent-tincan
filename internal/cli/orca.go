@@ -54,7 +54,7 @@ func (o orcaCLI) call(ctx context.Context, result any, args ...string) error {
 		Result json.RawMessage `json:"result"`
 	}
 	if json.Unmarshal(out, &response) != nil || !response.OK || json.Unmarshal(response.Result, result) != nil {
-		return fmt.Errorf("Orca %s %s did not return a usable receipt", args[0], args[1])
+		return fmt.Errorf("no usable receipt from Orca %s %s", args[0], args[1])
 	}
 	return err
 }
@@ -78,12 +78,12 @@ func (o orcaCLI) caller(ctx context.Context) (string, error) {
 			continue
 		}
 		if id != "" || c.Closed || !orcaID.MatchString(c.ID) {
-			return "", errors.New("Orca did not identify one open calling chat")
+			return "", errors.New("could not identify a unique open calling chat in Orca")
 		}
 		id = c.ID
 	}
 	if id == "" {
-		return "", errors.New("Orca did not identify the calling chat; use the normal Tincan ask and retrieve its reply by ID")
+		return "", errors.New("could not identify the calling chat in Orca; use the normal Tincan ask and retrieve its reply by ID")
 	}
 	return id, nil
 }
