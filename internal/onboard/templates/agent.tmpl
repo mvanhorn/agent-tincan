@@ -147,6 +147,11 @@ For every shell command, including tincan doctor and tincan rejoin, set TINCAN_C
 The sandbox can sleep between runs. If the relay is unreachable, verify Tailscale and the local SOCKS proxy first. Resume with the saved configuration on the same Tailscale node; ask the relay admin for a fresh invite only if enrollment is lost or a different tagged node needs to join.
 {{- end -}}
 
+{{- define "instructions.orca" -}}
+For a Home Chat webhook wake, call check_inbox, handle each claimed request, and reply on its request ID. If the wake names a single request and tells you to claim it, call claim for that ID before handling it. For a wake naming a reply, use get_reply for that ID. Do not drain the shared inbox for a request-specific wake.
+Run any fallback tincan commands with {{template "cfg" .}}and verify list_agents marks {{.Name}} as you before taking work.
+{{- end -}}
+
 {{- define "instructions.claude-code" -}}
 If Agent Tincan tools are deferred, load them with ToolSearch select:mcp__agent-tincan__check_inbox,mcp__agent-tincan__reply before draining the inbox.
 A channel message from source "agent-tincan" means teammate requests, or a reply to your own request, are waiting. It carries only a count and senders, and nothing is claimed yet: call check_inbox to take them, handle each request and call reply, and finish any work that was waiting on a reply. If check_inbox is empty, another session already took them. Without --channel, tincan mcp wakes an idle session through its own messaging socket instead: the same notice arrives as a user message, and you handle it the same way. If a listener opened this session for you, call check_inbox first.
@@ -341,6 +346,12 @@ If another teammate already uses this sandbox, use a separate TINCAN_CONFIG file
 Create a Manus Catch Hook that starts a run with the standing inbox instructions. Use the hook as a wake signal; do not interpolate webhook data into the prompt.
 On the relay host, in wake.json (chmod 600), set {{.Name}} to method "webhook", with the private Catch Hook URL and a max_per_hour budget. Restart the relay to apply the file edit. Do not paste the hook URL in chat. Verify webhook acceptance, inbox check-in, and a reply separately.
 See docs/adapters/manus-cue.md.
+{{- end -}}
+
+{{- define "setup.orca" -}}
+On the Orca host add a bot-specific stdio tool with orca bot tools add. Run tincan mcp --wake-socket=false --no-project with {{template "mcpenv" .}}; verify list_agents marks {{.Name}} as you in the bot chat.
+Paste the standing instructions. Set up an Orca webhook for the bot's Home Chat with a fixed inbox-check prompt, and configure {{.Name}} with method "webhook" on the relay. Keep the private webhook URL and secret out of chat and prompts.
+Test a real ask from another teammate; check webhook acceptance, the Home Chat turn, and Tincan's recorded reply separately. See docs/adapters/orca.md.
 {{- end -}}
 
 {{- define "setup.claude-code" -}}
@@ -606,6 +617,7 @@ Paste the standing instructions into {{.Name}}.
 {{- define "title.cursor-cli"}}Cursor CLI agent woken by tincan listen{{end -}}
 {{- define "title.history"}}History service for ChatGPT, claude.ai, Grok, Gemini, Copilot, Codex, Claude Code, Cursor, OpenCode and Gemini/Copilot/Grok CLI chats{{end -}}
 {{- define "title.t3-code"}}T3 Code two-way bridge (cross-model thread orchestration, worktrees, live babysitting, and universal outbound routing){{end -}}
+{{- define "title.orca"}}Orca bot with stdio MCP and Home Chat webhook wake{{end -}}
 {{- define "title.notes"}}Notes service for Agent Notes on the Mac{{end -}}
 {{- define "title.council"}}Council service that puts one question to every model on the team{{end -}}
 {{- define "title.pass"}}Pass service that moves one of the owner's chats to another web chat app{{end -}}
