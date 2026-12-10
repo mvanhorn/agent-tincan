@@ -19,7 +19,7 @@ With [fastsecrets](https://github.com/abe238/fastsecrets), a post-quantum secret
 fastsecrets key | tincan age-key set -
 ```
 
-Set it again if the machine or its key changes. `tincan age-key clear` removes it.
+If several agents share the machine, set it for each one with `--agent <name>`. Set it again if the machine or its key changes. `tincan age-key clear` removes it.
 
 ## On an admin device
 

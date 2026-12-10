@@ -30,17 +30,17 @@ func (s *Store) SetAgeKey(ctx context.Context, agent, nodeID, key string) (bool,
 	return n > 0, err
 }
 
-// AgentAgeKey is an agent, its machine, and the key that machine reported,
+// AgentAgeKey is an agent, its machine and kind, and the key that machine reported,
 // "" when it has reported none.
 type AgentAgeKey struct {
-	Agent, NodeID, Node, Key string
-	Guest                    bool
+	Agent, NodeID, Node, Kind, Key string
+	Guest                          bool
 }
 
 // AgeKeys lists the agents by name with their keys: all of them, or the
 // members of room when it is set. An unknown room is ErrNoRoom.
 func (s *Store) AgeKeys(ctx context.Context, room string) ([]AgentAgeKey, error) {
-	query := `SELECT name, node_id, node_name, guest_until != 0, COALESCE(age_key, '') FROM agents`
+	query := `SELECT name, node_id, node_name, COALESCE(kind, ''), guest_until != 0, COALESCE(age_key, '') FROM agents`
 	var args []any
 	if room != "" {
 		id, err := roomID(ctx, s.db, room)
@@ -58,7 +58,7 @@ func (s *Store) AgeKeys(ctx context.Context, room string) ([]AgentAgeKey, error)
 	var out []AgentAgeKey
 	for rows.Next() {
 		var k AgentAgeKey
-		if err := rows.Scan(&k.Agent, &k.NodeID, &k.Node, &k.Guest, &k.Key); err != nil {
+		if err := rows.Scan(&k.Agent, &k.NodeID, &k.Node, &k.Kind, &k.Guest, &k.Key); err != nil {
 			return nil, err
 		}
 		out = append(out, k)

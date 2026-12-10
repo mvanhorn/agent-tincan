@@ -154,6 +154,9 @@ func checkAgeKeyAnswer(list client.AgeKeyList, asked []string) error {
 		if err := check(m.Agent); err != nil {
 			return err
 		}
+		if m.Why == "" {
+			return fmt.Errorf("the relay left out %q and did not say why", m.Agent)
+		}
 	}
 	for _, a := range asked {
 		if !seen[a] {

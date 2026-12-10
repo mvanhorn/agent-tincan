@@ -106,11 +106,18 @@ func (s *Server) handleAdminAgeKeys(w http.ResponseWriter, r *http.Request) {
 		}
 		seen[name] = true
 		k, ok := byName[name]
+		// A member that rooms now shut out (see roomRefusal) gets no secrets.
+		var refusal error
+		if room != "" && !k.Guest {
+			refusal = s.roomRefusal(identity.Agent{Name: name, Kind: k.Kind})
+		}
 		switch {
 		case !ok:
 			out.Unknown = append(out.Unknown, name)
 		case k.Guest:
 			out.Missing = append(out.Missing, client.AgeKeyMissing{Agent: name, Why: "is a guest"})
+		case refusal != nil:
+			out.Missing = append(out.Missing, client.AgeKeyMissing{Agent: name, Why: "is not allowed in rooms: " + refusal.Error()})
 		case strings.HasPrefix(k.NodeID, identity.VirtualPrefix):
 			out.Missing = append(out.Missing, client.AgeKeyMissing{Agent: name, Why: "has no machine of its own"})
 		case k.Key == "":
