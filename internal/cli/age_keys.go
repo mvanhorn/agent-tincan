@@ -83,16 +83,17 @@ machine. Use it with age -R or any tool that takes age recipients.
 
 Each agent sets its machine's key once with tincan age-key set. An agent
 without one is named on stderr and left out. A name that is not on the team
-is an error and prints no keys. Tincan writes no file and encrypts nothing:
-read the keys before you encrypt to them.`,
+is an error and prints no keys. Tincan only prints the list: read the keys
+before you encrypt to them.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var agents []string
 			if len(args) == 1 {
 				for a := range strings.SplitSeq(args[0], ",") {
-					if a = strings.TrimSpace(a); a != "" {
-						agents = append(agents, a)
+					if a = strings.TrimSpace(a); a == "" {
+						return errors.New("the list of agents has an empty name")
 					}
+					agents = append(agents, a)
 				}
 			}
 			if (room == "") == (len(agents) == 0) {
@@ -117,7 +118,9 @@ read the keys before you encrypt to them.`,
 				return err
 			}
 			for _, m := range list.Missing {
-				fmt.Fprintf(cmd.ErrOrStderr(), "Left out: %q %q\n", m.Agent, m.Why)
+				if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "Left out: %q %q\n", m.Agent, m.Why); err != nil {
+					return err
+				}
 			}
 			if out == "" {
 				return errors.New("no age public keys to print")
@@ -136,7 +139,7 @@ read the keys before you encrypt to them.`,
 func checkAgeKeyAnswer(list client.AgeKeyList, asked []string) error {
 	seen := map[string]bool{}
 	check := func(agent string) error {
-		if seen[agent] || len(asked) > 0 && !slices.Contains(asked, agent) {
+		if agent == "" || seen[agent] || len(asked) > 0 && !slices.Contains(asked, agent) {
 			return fmt.Errorf("unexpected answer from the relay for %q", agent)
 		}
 		seen[agent] = true

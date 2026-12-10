@@ -2,6 +2,9 @@ package cli
 
 import (
 	"bytes"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -87,6 +90,34 @@ func TestAgeKeysAgentsAndRoom(t *testing.T) {
 	}
 }
 
+// tincan age-key set and clear work as the configured agent, and an older
+// relay is named as one.
+func TestAgeKeySetAndClear(t *testing.T) {
+	m := testrelay.New(t, relay.Config{})
+	useConfig(t, client.Config{Relay: m.URL("muse"), Agent: "muse"})
+	key := fakeAgeKey("age1pq1", 'p')
+	cmd := ageKeyCmd()
+	cmd.SetIn(strings.NewReader(key + "\n"))
+	if out, err := run(t, cmd, "set", "-"); err != nil {
+		t.Fatalf("set = %q, %v", out, err)
+	}
+	if out, _, err := ageKeys(t, "muse", "--relay", m.URL("admin")); err != nil || !strings.Contains(out, key) {
+		t.Fatalf("after set = %q, %v", out, err)
+	}
+	if out, err := run(t, ageKeyCmd(), "clear"); err != nil {
+		t.Fatalf("clear = %q, %v", out, err)
+	}
+	if out, stderr, err := ageKeys(t, "muse", "--relay", m.URL("admin")); err == nil || out != "" || !strings.Contains(stderr, "muse") {
+		t.Fatalf("after clear = %q, %q, %v", out, stderr, err)
+	}
+
+	old := httptest.NewServer(http.NotFoundHandler())
+	defer old.Close()
+	if _, _, err := ageKeys(t, "muse", "--relay", old.URL); !errors.Is(err, client.ErrAgeKeysUnsupported) {
+		t.Fatalf("older relay = %v", err)
+	}
+}
+
 func TestAgeKeysRefusals(t *testing.T) {
 	m := testrelay.New(t, relay.Config{})
 	useConfig(t, client.Config{})
@@ -94,7 +125,7 @@ func TestAgeKeysRefusals(t *testing.T) {
 	if _, _, err := ageKeys(t, "muse", "--relay", m.URL("muse")); !client.IsStatus(err, 403) {
 		t.Fatalf("an agent listed keys: %v", err)
 	}
-	for _, args := range [][]string{{}, {"muse", "--room", "launch"}, {" , "}} {
+	for _, args := range [][]string{{}, {"muse", "--room", "launch"}, {" , "}, {"muse,"}} {
 		if _, _, err := ageKeys(t, append(args, "--relay", m.URL("admin"))...); err == nil {
 			t.Fatalf("%q was accepted", args)
 		}
