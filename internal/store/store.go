@@ -229,6 +229,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate web status: %w", err)
 	}
+	if err := s.migrateAgeKeys(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate age keys: %w", err)
+	}
 	if err := s.migrateWakes(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate wakes: %w", err)
@@ -681,14 +685,18 @@ func (s *Store) PutAgent(ctx context.Context, a identity.Agent) error {
 	// each of those writes NULL. A row that claims a mark the stored row
 	// lacks gets none: only SetAgentTaskHost grants it.
 	var lastSeen, lastPoll sql.NullInt64
-	var version, features, pollFeatures, goodAt, fallback, node sql.NullString
+	var version, features, pollFeatures, goodAt, fallback, ageKey, node sql.NullString
 	var taskHost sql.NullInt64
-	err = tx.QueryRowContext(ctx, `SELECT last_seen_at, last_poll_at, version, features, poll_features, good_at, fallback, node_id, task_host FROM agents WHERE name = ?`, a.Name).Scan(&lastSeen, &lastPoll, &version, &features, &pollFeatures, &goodAt, &fallback, &node, &taskHost)
+	err = tx.QueryRowContext(ctx, `SELECT last_seen_at, last_poll_at, version, features, poll_features, good_at, fallback, age_key, node_id, task_host FROM agents WHERE name = ?`, a.Name).Scan(&lastSeen, &lastPoll, &version, &features, &pollFeatures, &goodAt, &fallback, &ageKey, &node, &taskHost)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM agents WHERE name = ?`, a.Name); err != nil {
 		return err
+	}
+	// An age key belongs to the machine that reported it.
+	if node.String != a.NodeID {
+		ageKey = sql.NullString{}
 	}
 	if !a.TaskHost || node.String != a.NodeID {
 		if taskHost.Valid {
@@ -702,8 +710,8 @@ func (s *Store) PutAgent(ctx context.Context, a identity.Agent) error {
 	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO agents(name, node_id, node_name, joined_at, kind, node_user, last_seen_at, last_poll_at, version, features, poll_features, good_at, fallback, task_host, guest_until, guest_asks, guest_no_hold, guest_ended) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		a.Name, a.NodeID, a.NodeName, a.JoinedAt.UnixMilli(), nullable(a.Kind), nullable(a.NodeUser), lastSeen, lastPoll, version, features, pollFeatures, goodAt, fallback, taskHost, until, asks, a.Guest.NoHold, a.Guest.Ended); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO agents(name, node_id, node_name, joined_at, kind, node_user, last_seen_at, last_poll_at, version, features, poll_features, good_at, fallback, age_key, task_host, guest_until, guest_asks, guest_no_hold, guest_ended) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.Name, a.NodeID, a.NodeName, a.JoinedAt.UnixMilli(), nullable(a.Kind), nullable(a.NodeUser), lastSeen, lastPoll, version, features, pollFeatures, goodAt, fallback, ageKey, taskHost, until, asks, a.Guest.NoHold, a.Guest.Ended); err != nil {
 		return err
 	}
 	return tx.Commit()
