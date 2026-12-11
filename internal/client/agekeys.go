@@ -137,6 +137,24 @@ func SyncAgeKey(ctx context.Context, r *Relay) error {
 	return ageKeyErr(r.callOnce(ctx, r.api, "PUT", ageKeyPath, map[string]string{"key": id.Recipient().String()}, nil))
 }
 
+// ageKeyEvery is how often a running client sends its age public key again.
+const ageKeyEvery = time.Hour
+
+// refreshAgeKey runs SyncAgeKey in the background when it is due. A command
+// is gone before then; a service, listener or MCP server, which checks its
+// relay info only at startup, gets its key this way.
+func (r *Relay) refreshAgeKey() {
+	at, now := r.ageKeyAt.Load(), time.Now().UnixNano()
+	if r.configFile == "" || now-at < int64(ageKeyEvery) || !r.ageKeyAt.CompareAndSwap(at, now) {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = SyncAgeKey(ctx, r)
+	}()
+}
+
 // AgeKeys lists the age public keys of agents, or of room's members (admin
 // devices only).
 func AgeKeys(ctx context.Context, c Rawer, agents []string, room string) (AgeKeyList, error) {

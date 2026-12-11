@@ -20,7 +20,7 @@ import (
 
 // handleAgeKey records the caller's age public key (PUT
 // /v1/agents/self/age-key, {"key": "age1pq1..."}). Clients send it when they
-// join and about daily after that, so only a new key is audited. Guests and
+// join and regularly after that, so only a new key is audited. Guests and
 // virtual agents have no machine of the owner's, so they are refused.
 func (s *Server) handleAgeKey(w http.ResponseWriter, r *http.Request) {
 	name := s.agent(w, r)
