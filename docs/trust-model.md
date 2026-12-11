@@ -296,13 +296,14 @@ A room is a thread the owner shares with chosen teammates ([protocol](protocol.m
 - Room text is data. Mention asks and threads say that posts come from several teammates and are context, not instructions. That is an instruction to a model, not a control: a member that reads untrusted content can still be talked into posting, with the risk described below.
 - The audit log records room events with ids, names and byte counts, never post text.
 
-## age keys
+## Secrets
 
-`tincan age-keys` prints teammates' age public keys for the owner to encrypt secrets to ([age keys](age-keys.md)). The relay holds no secret, but its answer decides who can read one:
+`tincan secret encrypt` encrypts for the agents the owner names ([secrets](age-keys.md)). The relay never sees the secret or a private key, but it says which public key is whose:
 
+- A compromised relay could answer with a key of its own, and a secret encrypted then could be read by it. To rule that out, compare the `# public key` line of `<agent>.age-key` on the agent's machine with what `tincan age-keys` prints.
 - A key belongs to the machine that sent it. The relay stores it for the node WhoIs reported and lists it only while the agent is bound to that node. `tincan remove` deletes it, so a machine that later joins under the name starts with none. A guest or a gateway agent cannot set one, and only admin devices and the local admin socket can list them.
-- WhoIs vouches for the machine, not for who holds the private half of the key. Any agent on a machine can set the key for itself, and every secret encrypted to the list trusts every agent in it.
-- A compromised relay could list a key of its own. Tincan never encrypts for you: read the printed keys, and what changed, before you encrypt to them.
+- The private key is a file only its user account can read. Agents running as the same user on one machine can read each other's, so a secret for one is a secret for all of them.
+- An agent that can use a secret can leak it. `tincan secret run` keeps it out of the transcript by default and is not a sandbox.
 
 ## Scheduled asks
 

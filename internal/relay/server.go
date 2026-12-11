@@ -519,7 +519,6 @@ func (s *Server) routes() *routeMux {
 	mux.HandleFunc("DELETE /v1/agents/self/working-on", s.handleWorkingOn)
 	mux.HandleFunc("PUT /v1/agents/self/status", s.handleHostStatus)
 	mux.HandleFunc("PUT /v1/agents/self/age-key", s.handleAgeKey)
-	mux.HandleFunc("DELETE /v1/agents/self/age-key", s.handleAgeKey)
 	mux.HandleFunc("POST /v1/watches", s.handleWatch)
 	mux.HandleFunc("POST /v1/leases", s.handleLeaseAcquire)
 	mux.HandleFunc("POST /v1/schedules", s.handleCreateSchedule)

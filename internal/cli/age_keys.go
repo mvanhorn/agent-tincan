@@ -1,70 +1,218 @@
 package cli
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
+	"filippo.io/age"
+	"filippo.io/age/armor"
 	"github.com/spf13/cobra"
 
 	"github.com/mvanhorn/agent-tincan/internal/client"
 )
 
-// ageKeyCmd is tincan age-key: this agent's machine's age public key.
-func ageKeyCmd() *cobra.Command {
+// secretCmd is tincan secret: files only the agents they are for can read.
+// The relay never sees one; the owner moves the file like any other.
+func secretCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "age-key",
-		Short: "Give the relay this machine's post-quantum age public key, so the owner can encrypt secrets to it",
+		Use:   "secret",
+		Short: "Encrypt a secret so only the agents you choose can read it",
+		Long: `Encrypt API keys and other secrets so only the agents you choose can read
+them. Every agent has its own post-quantum key, made when it joins.
+
+  tincan secret encrypt --to codex,muse < app.env > app.env.age   # an admin device
+  tincan secret run app.env.age -- ./deploy.sh                    # the agent's machine
+
+The encrypted file is safe to commit or copy. It is in age format, so age 1.3
+or later reads it too.`,
 	}
-	cmd.AddCommand(&cobra.Command{
-		Use:   "set <public key | ->",
-		Short: "Set this agent's age public key; - reads it from stdin",
-		Args:  cobra.ExactArgs(1),
+	cmd.AddCommand(secretEncryptCmd(), secretDecryptCmd(), secretRunCmd())
+	return cmd
+}
+
+func secretEncryptCmd() *cobra.Command {
+	var relayURL, socket, room string
+	var to []string
+	cmd := &cobra.Command{
+		Use:   "encrypt --to <agent,agent,...> | --room <room>",
+		Short: "Encrypt stdin for some agents or a room's members (admin devices only)",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			key := args[0]
-			if key == "-" {
-				b, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), 64<<10))
+			list, err := teamAgeKeys(cmd, relayURL, socket, to, room)
+			if err != nil {
+				return err
+			}
+			// An agent asked for by name must be able to read the result.
+			if room == "" && len(list.Missing) > 0 {
+				return fmt.Errorf("cannot encrypt to %q: %s", list.Missing[0].Agent, strconv.Quote(list.Missing[0].Why))
+			}
+			names, err := ageRecipients(list.Keys)
+			if err != nil {
+				return err
+			}
+			if names == "" {
+				return errors.New("no agent with a key to encrypt to")
+			}
+			var recipients []age.Recipient
+			for line := range strings.Lines(names) {
+				line = strings.TrimSpace(line)
+				if who, ok := strings.CutPrefix(line, "# "); ok {
+					if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Encrypting to", who); err != nil {
+						return err
+					}
+					continue
+				}
+				r, err := age.ParseHybridRecipient(line)
 				if err != nil {
 					return err
 				}
-				key = string(b)
+				recipients = append(recipients, r)
 			}
-			key = strings.TrimSpace(key)
-			// Checked here too, so a private key pasted by mistake never
-			// leaves this machine.
-			if err := client.CheckAgeKey(key); err != nil {
+			if err := printMissing(cmd, list); err != nil {
 				return err
 			}
-			r, _, err := connect()
+			a := armor.NewWriter(cmd.OutOrStdout())
+			w, err := age.Encrypt(a, recipients...)
 			if err != nil {
 				return err
 			}
-			if err := client.SetAgeKey(cmd.Context(), r, key); err != nil {
+			if _, err := io.Copy(w, cmd.InOrStdin()); err != nil {
 				return err
 			}
-			fmt.Fprintln(cmd.OutOrStdout(), "Set this machine's age public key.")
-			return nil
+			if err := w.Close(); err != nil {
+				return err
+			}
+			return a.Close()
 		},
-	}, &cobra.Command{
-		Use:   "clear",
-		Short: "Remove this agent's age public key from the relay",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			r, _, err := connect()
-			if err != nil {
-				return err
-			}
-			if err := client.ClearAgeKey(cmd.Context(), r); err != nil {
-				return err
-			}
-			fmt.Fprintln(cmd.OutOrStdout(), "The relay has no age public key for this agent.")
-			return nil
-		},
-	})
+	}
+	cmd.Flags().StringSliceVar(&to, "to", nil, "the agents that can read it")
+	cmd.Flags().StringVar(&room, "room", "", "the members of this room")
+	adminFlags(cmd, &relayURL, &socket)
 	return cmd
+}
+
+func secretDecryptCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "decrypt",
+		Short: "Decrypt stdin with this agent's key",
+		Long: `Decrypt stdin with this agent's key and print it. An agent should prefer
+tincan secret run, which keeps the secret out of its transcript.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			plain, err := decryptSecret(cmd.InOrStdin())
+			if err != nil {
+				return err
+			}
+			_, err = cmd.OutOrStdout().Write(plain)
+			return err
+		},
+	}
+}
+
+func secretRunCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "run <file> -- <command> [args...]",
+		Short: "Run a command with the NAME=value lines of an encrypted file in its environment",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if cmd.ArgsLenAtDash() != 1 || len(args) < 2 {
+				return errors.New("usage: tincan secret run <file> -- <command> [args...]")
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			f, err := os.Open(args[0])
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			plain, err := decryptSecret(f)
+			if err != nil {
+				return err
+			}
+			env, err := envLines(string(plain))
+			if err != nil {
+				return fmt.Errorf("%s: %w", args[0], err)
+			}
+			c := exec.CommandContext(cmd.Context(), args[1], args[2:]...)
+			c.Env = append(os.Environ(), env...)
+			c.Stdin, c.Stdout, c.Stderr = cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()
+			err = c.Run()
+			var exit *exec.ExitError
+			if errors.As(err, &exit) && exit.ExitCode() > 0 {
+				return &ExitError{Code: exit.ExitCode(), Silent: true}
+			}
+			return err
+		},
+	}
+}
+
+// decryptSecret decrypts r with the saved agent's key. It returns nothing
+// from a file that is cut short or changed.
+func decryptSecret(r io.Reader) ([]byte, error) {
+	cfg, err := client.LoadConfig()
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Agent == "" {
+		return nil, errors.New("no agent is configured here: run tincan join first, or pick one with --agent")
+	}
+	path, err := client.AgeIdentityPath(client.ConfigPath(), cfg.Agent)
+	if err != nil {
+		return nil, err
+	}
+	id, err := client.LoadAgeIdentity(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%s has no key on this machine yet: run tincan doctor", cfg.Agent)
+	}
+	if err != nil {
+		return nil, err
+	}
+	b := bufio.NewReader(r)
+	var src io.Reader = b
+	if start, _ := b.Peek(len(armor.Header)); string(start) == armor.Header {
+		src = armor.NewReader(b)
+	}
+	d, err := age.Decrypt(src, id)
+	var other *age.NoIdentityMatchError
+	if errors.As(err, &other) {
+		return nil, fmt.Errorf("this was not encrypted to %s on this machine: ask the owner to encrypt it again with tincan secret encrypt", cfg.Agent)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return io.ReadAll(d)
+}
+
+// envLines is the NAME=value lines of s. Blank lines and # comments are
+// skipped, and a value is taken as written, quotes included. Errors give the
+// line number only, since the line may be a secret.
+func envLines(s string) ([]string, error) {
+	var env []string
+	n := 0
+	for line := range strings.Lines(s) {
+		n++
+		line = strings.TrimRight(line, "\r\n")
+		if t := strings.TrimSpace(line); t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		name, _, ok := strings.Cut(line, "=")
+		if !ok || name == "" || strings.ContainsAny(name, " \t") || strings.Contains(line, "\x00") {
+			return nil, fmt.Errorf("line %d is not NAME=value", n)
+		}
+		env = append(env, line)
+	}
+	if len(env) == 0 {
+		return nil, errors.New("no NAME=value lines")
+	}
+	return env, nil
 }
 
 // ageKeysCmd is tincan age-keys: the team's age public keys, as an age
@@ -76,51 +224,30 @@ func ageKeysCmd() *cobra.Command {
 		Short: "Print agents' age public keys as an age recipients file (admin devices only)",
 		Long: `Print the age public keys of a list of agents, or of a room's members, as an
 age recipients file: one key per line under a comment naming its agents and
-machine. Use it with age -R or any tool that takes age recipients.
+machine. Use it with age -R, or use tincan secret encrypt, which needs no
+other tool.
 
   tincan age-keys codex,gemini-cli
   tincan age-keys --room launch
 
-Each agent sets its machine's key once with tincan age-key set. An agent
-without one is named on stderr and left out. A name that is not on the team
-is an error and prints no keys. Tincan only prints the list: read the keys
-before you encrypt to them.`,
+An agent without a key is named on stderr and left out. A name that is not on
+the team is an error and prints no keys.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var agents []string
 			if len(args) == 1 {
-				for a := range strings.SplitSeq(args[0], ",") {
-					if a = strings.TrimSpace(a); a == "" {
-						return errors.New("the list of agents has an empty name")
-					}
-					agents = append(agents, a)
-				}
+				agents = strings.Split(args[0], ",")
 			}
-			if (room == "") == (len(agents) == 0) {
-				return errors.New("name the agents, or a room with --room")
-			}
-			r, err := adminRelay(socket, relayURL)
+			list, err := teamAgeKeys(cmd, relayURL, socket, agents, room)
 			if err != nil {
-				return err
-			}
-			list, err := client.AgeKeys(cmd.Context(), r, agents, room)
-			if err != nil {
-				return err
-			}
-			if len(list.Unknown) > 0 {
-				return fmt.Errorf("not on the team: %q", list.Unknown)
-			}
-			if err := checkAgeKeyAnswer(list, agents); err != nil {
 				return err
 			}
 			out, err := ageRecipients(list.Keys)
 			if err != nil {
 				return err
 			}
-			for _, m := range list.Missing {
-				if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "Left out: %q %q\n", m.Agent, m.Why); err != nil {
-					return err
-				}
+			if err := printMissing(cmd, list); err != nil {
+				return err
 			}
 			if out == "" {
 				return errors.New("no age public keys to print")
@@ -132,6 +259,44 @@ before you encrypt to them.`,
 	cmd.Flags().StringVar(&room, "room", "", "the members of this room")
 	adminFlags(cmd, &relayURL, &socket)
 	return cmd
+}
+
+// teamAgeKeys asks the relay for the keys of agents or of room's members,
+// and checks its answer. A name that is not on the team is an error.
+func teamAgeKeys(cmd *cobra.Command, relayURL, socket string, names []string, room string) (client.AgeKeyList, error) {
+	var none client.AgeKeyList
+	var agents []string
+	for _, a := range names {
+		if a = strings.TrimSpace(a); a == "" {
+			return none, errors.New("the list of agents has an empty name")
+		}
+		agents = append(agents, a)
+	}
+	if (room == "") == (len(agents) == 0) {
+		return none, errors.New("name the agents, or a room with --room")
+	}
+	r, err := adminRelay(socket, relayURL)
+	if err != nil {
+		return none, err
+	}
+	list, err := client.AgeKeys(cmd.Context(), r, agents, room)
+	if err != nil {
+		return none, err
+	}
+	if len(list.Unknown) > 0 {
+		return none, fmt.Errorf("not on the team: %q", list.Unknown)
+	}
+	return list, checkAgeKeyAnswer(list, agents)
+}
+
+// printMissing names on stderr the agents list has no key for.
+func printMissing(cmd *cobra.Command, list client.AgeKeyList) error {
+	for _, m := range list.Missing {
+		if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "Left out: %q %q\n", m.Agent, m.Why); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // checkAgeKeyAnswer refuses a relay's answer that names an agent twice or,

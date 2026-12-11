@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"filippo.io/age"
+
 	"github.com/mvanhorn/agent-tincan/internal/client"
 	"github.com/mvanhorn/agent-tincan/internal/policy"
 )
@@ -21,7 +23,11 @@ func TestAgeKeysLeaveOutGatedRoomMember(t *testing.T) {
 	}
 	m.Server.SetPreparer(policy.New(m.Store, policy.Config{Approval: a}))
 	for _, name := range []string{"muse", "grokbot"} {
-		if err := client.SetAgeKey(t.Context(), m.Client(t, name), "age1pq1"+strings.Repeat("q", 1900)); err != nil {
+		id, err := age.GenerateHybridIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := client.SetAgeKey(t.Context(), m.Client(t, name), id.Recipient().String()); err != nil {
 			t.Fatal(err)
 		}
 	}

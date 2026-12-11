@@ -207,12 +207,12 @@ A8. You are the operator. Run `tincan onboard --operator <your-name>` and keep i
     approve a held council yourself; tell your owner its request id. The
     same goes for asks to the pass agent (PART E).
 
-Optional: to let your owner encrypt secrets to agents' machines, each agent
-sets its machine's post-quantum age public key once (`tincan age-key set -`,
-key on stdin). Your owner then runs, on an admin device:
-    tincan age-keys <agent>,<agent>     (or --room <room>)
-and encrypts to the printed keys with age or fastsecrets. See
-docs/age-keys.md.
+Secrets: every agent gets its own post-quantum key when it joins, so there is
+nothing to set up. Your owner encrypts on an admin device:
+    tincan secret encrypt --to <agent>,<agent> < app.env > app.env.age
+and an agent in the list uses it without printing it:
+    tincan secret run app.env.age -- <command>
+See docs/age-keys.md.
 
 Optional: to also manage the team from a laptop, restart the relay with
 `--admin <laptop-machine-name>` (the name `tailscale status` shows). The laptop

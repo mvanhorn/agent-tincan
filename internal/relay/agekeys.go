@@ -1,8 +1,8 @@
 package relay
 
 // age public keys. An agent's machine reports its post-quantum age public
-// key so the owner can encrypt secrets to the machines of a list of agents
-// or a room's members (tincan age-keys). The relay keeps the key bound to
+// key so the owner can encrypt secrets to a list of agents or a room's
+// members (tincan secret encrypt). The relay keeps the key bound to
 // the node that reported it, as WhoIs saw it, and shows it only to admins.
 // A public key is not a secret: it lets someone encrypt to that machine,
 // never decrypt.
@@ -19,9 +19,9 @@ import (
 )
 
 // handleAgeKey records the caller's age public key (PUT
-// /v1/agents/self/age-key, {"key": "age1pq1..."}) or clears it (DELETE).
-// Guests and virtual agents have no machine of the owner's, so they are
-// refused.
+// /v1/agents/self/age-key, {"key": "age1pq1..."}). Clients send it when they
+// join and about daily after that, so only a new key is audited. Guests and
+// virtual agents have no machine of the owner's, so they are refused.
 func (s *Server) handleAgeKey(w http.ResponseWriter, r *http.Request) {
 	name := s.agent(w, r)
 	if name == "" {
@@ -42,26 +42,26 @@ func (s *Server) handleAgeKey(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Key string `json:"key"`
 	}
-	if r.Method != http.MethodDelete {
-		if err := decodeOne(r.Body, &in, "key object"); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		if err := client.CheckAgeKey(in.Key); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
+	if err := decodeOne(r.Body, &in, "key object"); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
 	}
-	wrote, err := s.store.SetAgeKey(r.Context(), name, nodeID, in.Key)
+	if err := client.CheckAgeKey(in.Key); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	changed, err := s.store.SetAgeKey(r.Context(), name, nodeID, in.Key)
+	if errors.Is(err, identity.ErrNotJoined) {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("%s is not a teammate on this machine: %w", name, err))
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	if !wrote {
-		writeErr(w, http.StatusForbidden, fmt.Errorf("%s is not a teammate on this machine: %w", name, identity.ErrNotJoined))
-		return
+	if changed {
+		s.record(r.Context(), "age-key", "", "", name, "")
 	}
-	s.record(r.Context(), "age-key", "", "", name, store.DetailJSON(map[string]any{"set": in.Key != ""}))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -121,7 +121,7 @@ func (s *Server) handleAdminAgeKeys(w http.ResponseWriter, r *http.Request) {
 		case strings.HasPrefix(k.NodeID, identity.VirtualPrefix):
 			out.Missing = append(out.Missing, client.AgeKeyMissing{Agent: name, Why: "has no machine of its own"})
 		case k.Key == "":
-			out.Missing = append(out.Missing, client.AgeKeyMissing{Agent: name, Why: "has not set a key (tincan age-key set)"})
+			out.Missing = append(out.Missing, client.AgeKeyMissing{Agent: name, Why: "has no key yet (run tincan doctor on its machine)"})
 		default:
 			out.Keys = append(out.Keys, client.AgeKey{Agent: name, Node: k.Node, Key: k.Key})
 		}

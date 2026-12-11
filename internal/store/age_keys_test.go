@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -45,12 +46,14 @@ func TestAgeKeyLifecycle(t *testing.T) {
 	put(a)
 	want("two")
 
+	// The same key again is no change.
+	set("codex", "n1", "two", false)
+
 	// Another node, a name not on the team and a guest set nothing.
-	set("codex", "n2", "three", false)
-	set("nobody", "n1", "three", false)
-	set("friend", "n9", "three", false)
-	if cleared, err := s.SetAgeKey(ctx, "codex", "n2", ""); err != nil || cleared {
-		t.Fatalf("another node cleared the key: %v, %v", cleared, err)
+	for _, c := range [][2]string{{"codex", "n2"}, {"nobody", "n1"}, {"friend", "n9"}} {
+		if _, err := s.SetAgeKey(ctx, c[0], c[1], "three"); !errors.Is(err, identity.ErrNotJoined) {
+			t.Fatalf("set %v = %v", c, err)
+		}
 	}
 	want("two")
 
@@ -69,10 +72,5 @@ func TestAgeKeyLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	put(a)
-	want("")
-	set("codex", "n2", "four", true)
-	if cleared, err := s.SetAgeKey(ctx, "codex", "n2", ""); err != nil || !cleared {
-		t.Fatalf("clear = %v, %v", cleared, err)
-	}
 	want("")
 }

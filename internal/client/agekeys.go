@@ -3,8 +3,14 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
+	"time"
+
+	"filippo.io/age"
 )
 
 // AgeKey is one teammate's age public key as an admin sees it.
@@ -32,28 +38,12 @@ type AgeKeyList struct {
 // ErrAgeKeysUnsupported identifies a relay that predates age keys.
 var ErrAgeKeysUnsupported = errors.New("the relay does not store age keys; upgrade the relay")
 
-// maxAgeKey bounds a public key. A post-quantum age recipient is about 2,000
-// characters.
-const maxAgeKey = 4096
-
-// bech32Chars is the bech32 data alphabet age recipients are written in.
-const bech32Chars = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
-
-// CheckAgeKey accepts a post-quantum age recipient, lower case: age1pq1...
-// for a key file, age1tagpq1... for a hardware key. It checks the shape only;
-// age checks the key in full when it encrypts to it.
+// CheckAgeKey accepts a post-quantum age recipient (age1pq1...), and no
+// other kind, so every secret encrypted to the team is post-quantum.
 func CheckAgeKey(key string) error {
-	data, ok := strings.CutPrefix(key, "age1tagpq1")
-	if !ok {
-		data, ok = strings.CutPrefix(key, "age1pq1")
-	}
-	switch {
-	case !ok:
-		return errors.New("not a post-quantum age public key: it must start with age1pq1 or age1tagpq1")
-	case len(key) > maxAgeKey || len(data) < 100:
-		return errors.New("not a post-quantum age public key: wrong length")
-	case strings.Trim(data, bech32Chars) != "":
-		return errors.New("not a post-quantum age public key: unexpected character")
+	r, err := age.ParseHybridRecipient(key)
+	if err != nil || r.String() != key {
+		return errors.New("not a post-quantum age public key")
 	}
 	return nil
 }
@@ -63,9 +53,82 @@ func SetAgeKey(ctx context.Context, c Rawer, key string) error {
 	return ageKeyErr(c.Raw(ctx, "PUT", "/v1/agents/self/age-key", map[string]string{"key": key}, nil))
 }
 
-// ClearAgeKey removes this agent's age public key from the relay.
-func ClearAgeKey(ctx context.Context, c Rawer) error {
-	return ageKeyErr(c.Raw(ctx, "DELETE", "/v1/agents/self/age-key", nil, nil))
+// AgeIdentityPath is the file that holds agent's age private key: beside the
+// agent's config, in the format age-keygen writes.
+func AgeIdentityPath(configPath, agent string) (string, error) {
+	if agent == "" || agent == "." || agent == ".." || strings.ContainsAny(agent, `/\`) || filepath.Base(agent) != agent {
+		return "", fmt.Errorf("invalid agent name %q", agent)
+	}
+	return filepath.Join(filepath.Dir(configPath), agent+".age-key"), nil
+}
+
+// LoadAgeIdentity reads the age private key at path.
+func LoadAgeIdentity(path string) (*age.HybridIdentity, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	for line := range strings.Lines(string(raw)) {
+		if line = strings.TrimSpace(line); line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		id, err := age.ParseHybridIdentity(line)
+		if err != nil {
+			// The parse error could quote the key.
+			return nil, fmt.Errorf("%s is not a post-quantum age private key", path)
+		}
+		return id, nil
+	}
+	return nil, fmt.Errorf("%s holds no age private key", path)
+}
+
+// ensureAgeIdentity is LoadAgeIdentity, making the key first when path does
+// not exist. It never replaces a file: of two processes that start at once,
+// one makes the key and both use it.
+func ensureAgeIdentity(path string) (*age.HybridIdentity, error) {
+	if id, err := LoadAgeIdentity(path); !errors.Is(err, os.ErrNotExist) {
+		return id, err
+	}
+	id, err := age.GenerateHybridIdentity()
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return LoadAgeIdentity(path)
+	}
+	if err != nil {
+		return nil, err
+	}
+	_, err = fmt.Fprintf(f, "# created by tincan: %s\n# public key: %s\n%s\n", time.Now().UTC().Format(time.RFC3339), id.Recipient(), id)
+	if err = errors.Join(err, f.Close()); err != nil {
+		os.Remove(path)
+		return nil, err
+	}
+	return id, nil
+}
+
+// SyncAgeKey gives the relay the age public key of the agent whose config r
+// was built from, making the key on first use. The private key stays in its
+// file. It does nothing for a client that saves no config (TINCAN_RELAY).
+func SyncAgeKey(ctx context.Context, r *Relay) error {
+	if r.configFile == "" || r.agent == "" {
+		return nil
+	}
+	path, err := AgeIdentityPath(r.configFile, r.agent)
+	if err != nil {
+		return err
+	}
+	unlock, err := lockConfig(r.configFile)
+	if err != nil {
+		return err
+	}
+	id, err := ensureAgeIdentity(path)
+	unlock()
+	if err != nil {
+		return err
+	}
+	return SetAgeKey(ctx, r, id.Recipient().String())
 }
 
 // AgeKeys lists the age public keys of agents, or of room's members (admin

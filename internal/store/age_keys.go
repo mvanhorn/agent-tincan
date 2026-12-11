@@ -1,6 +1,10 @@
 package store
 
-import "context"
+import (
+	"context"
+
+	"github.com/mvanhorn/agent-tincan/internal/identity"
+)
 
 // migrateAgeKeys adds the age_key column (the age public key the agent's
 // machine reported, NULL until it does) to the agents table. It is a no-op
@@ -18,16 +22,26 @@ func (s *Store) migrateAgeKeys() error {
 }
 
 // SetAgeKey records the age public key the machine nodeID reported for
-// agent, or clears it when key is "". It writes only while agent is a
-// teammate bound to nodeID, checked in the same statement, and reports
-// whether it did. PutAgent drops the key when the agent moves.
+// agent, and reports whether it is a new one. It writes only while agent is
+// a teammate bound to nodeID, and otherwise returns identity.ErrNotJoined.
+// PutAgent drops the key when the agent moves.
 func (s *Store) SetAgeKey(ctx context.Context, agent, nodeID, key string) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE agents SET age_key = ? WHERE name = ? AND node_id = ? AND guest_until = 0`, nullable(key), agent, nodeID)
+	const bound = `name = ? AND node_id = ? AND guest_until = 0`
+	res, err := s.db.ExecContext(ctx, `UPDATE agents SET age_key = ? WHERE `+bound+` AND age_key IS NOT ?`, key, agent, nodeID, key)
 	if err != nil {
 		return false, err
 	}
-	n, err := res.RowsAffected()
-	return n > 0, err
+	if n, err := res.RowsAffected(); err != nil || n > 0 {
+		return n > 0, err
+	}
+	var ok bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agents WHERE `+bound+`)`, agent, nodeID).Scan(&ok); err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, identity.ErrNotJoined
+	}
+	return false, nil
 }
 
 // AgentAgeKey is an agent, its machine and kind, and the key that machine reported,

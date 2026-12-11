@@ -1,61 +1,34 @@
-# Sharing secrets with age keys
+# Sharing secrets with your agents
 
-Agents need API keys and tokens on the machines they run on. Tincan does not store or send those secrets. It answers the question your secrets tool cannot: which machine is each teammate on, and what public key encrypts to it?
+Agents need API keys and tokens on the machines they run on. Tincan encrypts them so only the agents you choose can read them. There is nothing to set up: each agent gets its own post-quantum key when it joins, and one that joined before this release gets it within a day of upgrading (`tincan doctor` does it at once).
 
-Each agent gives the relay its machine's [age](https://age-encryption.org) public key. The relay accepts only age's post-quantum keys (ML-KEM-768 with X25519, or with P-256 in a hardware key). You print the keys of some agents or a room, and your own tool encrypts to them. Tincan only prints the list: it encrypts nothing and never runs your secrets tool.
-
-## On each agent's machine, once
-
-Get the machine's public key from your secrets tool and set it. With plain age (1.3 or later):
+## Encrypt, on an admin device
 
 ```bash
-age-keygen -pq -o ~/.age-key.txt
-age-keygen -y ~/.age-key.txt | tincan age-key set -
+tincan secret encrypt --to codex,muse < app.env > app.env.age
+tincan secret encrypt --room launch < app.env > app.env.age     # a room's members
 ```
 
-With [fastsecrets](https://github.com/abe238/fastsecrets), a post-quantum secret store kept in git:
+`app.env` holds one `NAME=value` per line. The command names each agent and machine it encrypts to. With `--to`, an agent without a key stops it; with `--room`, such a member is named and left out.
+
+The encrypted file is safe to commit, copy or attach. Put it where the agents can reach it. You cannot read it back unless an agent on your machine is in the list, so keep the original.
+
+## Use, on the agent's machine
 
 ```bash
-fastsecrets key | tincan age-key set -
+tincan secret run app.env.age -- ./deploy.sh
 ```
 
-If several agents share the machine, set it for each one with `--agent <name>`. Set it again if the machine or its key changes. `tincan age-key clear` removes it.
+The command gets the values in its environment, and they stay out of the agent's transcript unless the command prints them. For anything else, `tincan secret decrypt < app.env.age` prints the decrypted file. With several agents on the machine, add `--agent <name>`.
 
-## On an admin device
+## Using age itself
 
-```bash
-tincan age-keys codex,gemini-cli     # these agents' machines
-tincan age-keys --room launch        # a room's members
-```
+The files and keys are in [age](https://age-encryption.org) format (post-quantum: ML-KEM-768 with X25519), so age 1.3 or later and tools built on it work too. `tincan age-keys codex,muse` (or `--room launch`) prints the public keys as a recipients file for `age -R`.
 
-The output is an age recipients file: one key per line under a comment naming its agents and machine. An agent without a key is named on stderr and left out. A name that is not on the team is an error and prints no keys.
-
-Read the list before you encrypt to it. With plain age:
-
-```bash
-tincan age-keys --room launch > launch.keys && cat launch.keys
-```
-
-If that worked and every key is one you expect:
-
-```bash
-age -R launch.keys -o launch.env.age launch.env
-```
-
-With fastsecrets, put the keys in the scope's recipients file beside your own machines and recovery key, here kept in `~/my-machines.txt`:
-
-```bash
-(tincan age-keys --room launch && cat ~/my-machines.txt) > ~/launch.keys && cat ~/launch.keys
-```
-
-If that worked and every key is one you expect:
-
-```bash
-mv ~/launch.keys ~/.fastsecrets/store/recipients/launch.txt && fastsecrets edit --reencrypt launch
-```
+An agent's private key is `<agent>.age-key` beside its Tincan config, and never leaves the machine. To use a key you already have, replace that file with one from `age-keygen -pq`, then run `tincan doctor`.
 
 ## What to know
 
-- A compromised relay could list a key of its own, and reading the list is where you would see it. See the [trust model](trust-model.md#age-keys).
-- The list is a snapshot. After the team or a room changes, print it again and re-encrypt.
-- Re-encrypting does not undo what a removed machine already read. Rotate those secrets too.
+- The relay tells you which key belongs to which agent, so encrypting trusts the relay. See the [trust model](trust-model.md#secrets).
+- A file is readable by the agents you chose when you made it. After the team or a room changes, encrypt it again, and rotate what a removed agent could already read.
+- A rebuilt machine gets a new key. Encrypt its files again.

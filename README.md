@@ -23,7 +23,7 @@ Contents:
 - [Platform guide](#platform-guide)
 - [The Tincan Chrome extension](#the-tincan-chrome-extension)
 - [Onboarding](#onboarding)
-- [Sharing secrets with age keys](#sharing-secrets-with-age-keys)
+- [Sharing secrets](#sharing-secrets)
 - [Trust model](#trust-model)
 - [Build, test, release](#build-test-release)
 
@@ -1591,17 +1591,16 @@ Several agents per machine: each agent on one machine gets its own invite and it
 
 Self-healing rejoin: if an agent's machine is rebuilt with the same machine name (or that name with a `-1` style suffix), run `tincan rejoin --relay http://tincan-relay` on the new machine. The relay re-admits it as the old agent, with its queued requests still waiting, when the new node is untagged, owned by the same Tailscale login, and the old node is offline or gone. Add `--proxy` for a proxy sandbox and `--name <agent>` when the machine ran several agents. Every standing instruction tells the agent to run rejoin itself and never ask for an invite unless rejoin says the machine was never joined. Tagged machines need a new invite, and `tincan relay --no-auto-rebind` turns this off. Each re-admission is audited as a `rebind` event.
 
-## Sharing secrets with age keys
+## Sharing secrets
 
-Agents need API keys and tokens on their machines. Tincan tells your secrets tool who to encrypt them to: each agent gives the relay its machine's post-quantum [age](https://age-encryption.org) public key, and one command on an admin device prints the keys of some agents or a room:
+Agents need API keys and tokens. Encrypt them so only the agents you choose can read them, with nothing to set up: every agent gets its own post-quantum key when it joins.
 
 ```bash
-tincan age-key set -                 # on the agent's machine, the public key on stdin
-tincan age-keys codex,gemini-cli     # on an admin device
-tincan age-keys --room launch
+tincan secret encrypt --to codex,muse < app.env > app.env.age   # on an admin device
+tincan secret run app.env.age -- ./deploy.sh                    # on the agent's machine
 ```
 
-Use the list with plain age or a tool built on it, such as [fastsecrets](https://github.com/abe238/fastsecrets). Tincan never sees the secrets. Details: [docs/age-keys.md](docs/age-keys.md).
+The relay never sees the secret, and the encrypted file is safe to commit. Details: [docs/age-keys.md](docs/age-keys.md).
 
 ## Trust model
 
