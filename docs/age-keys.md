@@ -1,6 +1,6 @@
 # Sharing secrets with your agents
 
-Agents need API keys and tokens on the machines they run on. Tincan encrypts them so only the agents you choose can read them. There is nothing to set up: each agent gets its own post-quantum key when it joins, and one that joined before this release gets it by itself, within an hour if it keeps running and within a day of use if not (`tincan doctor` does it at once).
+Agents need API keys and tokens on the machines they run on. Tincan encrypts them so only the agents you choose can read them. There is nothing to set up: each agent gets its own post-quantum key when it joins, and one that joined before this release gets it by itself, within about an hour if it keeps running and within a day of use if not (`tincan doctor` does it at once).
 
 ## Encrypt, on an admin device
 

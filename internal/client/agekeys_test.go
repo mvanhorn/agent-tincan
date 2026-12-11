@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -101,38 +102,53 @@ func TestAgeIdentityIsMadeOnce(t *testing.T) {
 	}
 }
 
-// A guest's running client makes no key: the relay would refuse it.
-func TestRunningGuestMakesNoAgeKey(t *testing.T) {
+// The background check gives a guest no key, since the relay would refuse it,
+// nor an agent that rejoined another relay while the check ran.
+func TestAgeKeyCheckSendsNone(t *testing.T) {
 	t.Setenv("TINCAN_RELAY", "")
-	asked := make(chan struct{}, 10)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "PUT" {
-			t.Error("a guest sent a key")
-		}
-		_, _ = w.Write([]byte(`{"name":"muse"}`))
-		asked <- struct{}{}
-	}))
-	path := filepath.Join(t.TempDir(), "client.json")
-	cfg := Config{Relay: srv.URL, Agent: "muse"}
-	if err := SaveConfigTo(path, cfg); err != nil {
-		t.Fatal(err)
+	for name, moved := range map[string]bool{"guest": false, "rejoined": true} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "client.json")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" || r.URL.Path != "/v1/whoami" {
+					t.Errorf("sent %s %s", r.Method, r.URL.Path)
+				}
+				if !moved {
+					_, _ = w.Write([]byte(`{"name":"muse"}`))
+					return
+				}
+				if err := SaveConfigTo(path, Config{Relay: "http://127.0.0.1:1", Agent: "muse"}); err != nil {
+					t.Error(err)
+				}
+				_, _ = w.Write([]byte(`{"name":"muse","relay_key":"k"}`))
+			}))
+			defer srv.Close()
+			if err := SaveConfigTo(path, Config{Relay: srv.URL, Agent: "muse"}); err != nil {
+				t.Fatal(err)
+			}
+			r, err := NewRelayForFile(Config{Relay: srv.URL, Agent: "muse"}, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.checkAgeKey(t.Context())
+			if _, err := os.Stat(filepath.Join(filepath.Dir(path), "muse.age-key")); !os.IsNotExist(err) {
+				t.Fatalf("made a key: %v", err)
+			}
+		})
 	}
-	r, err := NewRelayForFile(cfg, path)
+}
+
+// The background check does not look for a moved relay, which would save the
+// address it finds: the calls the agent makes do that.
+func TestAgeKeyCheckDoesNotSearch(t *testing.T) {
+	t.Setenv("TINCAN_RELAY", "")
+	path := filepath.Join(t.TempDir(), "client.json")
+	r, err := NewRelayForFile(Config{Relay: deadURL(t), Agent: "muse", RelayKey: "k"}, path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.ageKeyAt.Store(time.Now().Add(-ageKeyEvery).UnixNano())
-	_ = r.Raw(t.Context(), "GET", "/v1/whoami", nil, nil)
-	for range 2 { // this call, and the background check's
-		select {
-		case <-asked:
-		case <-time.After(10 * time.Second):
-			t.Fatal("no background check")
-		}
-	}
-	time.Sleep(100 * time.Millisecond)
-	srv.Close() // waits for calls in flight
-	if _, err := os.Stat(filepath.Join(filepath.Dir(path), "muse.age-key")); !os.IsNotExist(err) {
-		t.Fatalf("a guest made a key: %v", err)
-	}
+	r.findRelays = func(context.Context, string) []string { t.Error("searched"); return nil }
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	r.checkAgeKey(ctx)
 }
