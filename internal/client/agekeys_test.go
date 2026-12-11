@@ -3,9 +3,13 @@ package client
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
+
+	"filippo.io/age"
 )
 
 // A client that keeps running sends its key without checking relay info
@@ -63,5 +67,29 @@ func TestRunningClientSendsItsAgeKey(t *testing.T) {
 	// knows of its held claims is never replaced by a background one.
 	if _, seq := r.Held(); seq != 3 {
 		t.Fatalf("responses on the client = %d, want 3", seq)
+	}
+}
+
+// Many first uses at once make one key, and all of them use it.
+func TestAgeIdentityIsMadeOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "muse.age-key")
+	var ids [8]*age.HybridIdentity
+	var errs [8]error
+	var wg sync.WaitGroup
+	for i := range ids {
+		wg.Go(func() { ids[i], errs[i] = ensureAgeIdentity(path) })
+	}
+	wg.Wait()
+	want, err := LoadAgeIdentity(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range ids {
+		if errs[i] != nil || id.String() != want.String() {
+			t.Fatalf("use %d got another key, or %v", i, errs[i])
+		}
+	}
+	if files, err := os.ReadDir(filepath.Dir(path)); err != nil || len(files) != 1 {
+		t.Fatalf("left behind: %v, %v", files, err)
 	}
 }

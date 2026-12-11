@@ -32,3 +32,4 @@ An agent's private key is `<agent>.age-key` beside its Tincan config, and never 
 - The relay tells you which key belongs to which agent, so encrypting trusts the relay. See the [trust model](trust-model.md#secrets).
 - A file is readable by the agents you chose when you made it. After the team or a room changes, encrypt it again, and rotate what a removed agent could already read.
 - A rebuilt machine gets a new key. Encrypt its files again.
+- Tincan cannot make a key on a disk without hard links, such as exFAT. `tincan doctor` says so; make one there with `age-keygen -pq`.

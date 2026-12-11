@@ -90,7 +90,7 @@ func LoadAgeIdentity(path string) (*age.HybridIdentity, error) {
 
 // ensureAgeIdentity is LoadAgeIdentity, making the key first when path does
 // not exist. It never replaces a file: of two processes that start at once,
-// one makes the key and both use it.
+// one makes the key and both use it. A disk without hard links gets no key.
 func ensureAgeIdentity(path string) (*age.HybridIdentity, error) {
 	if id, err := LoadAgeIdentity(path); !errors.Is(err, os.ErrNotExist) {
 		return id, err
@@ -113,14 +113,8 @@ func ensureAgeIdentity(path string) (*age.HybridIdentity, error) {
 	if err = errors.Join(err, tmp.Sync(), tmp.Close()); err != nil {
 		return nil, err
 	}
-	err = os.Link(tmp.Name(), path)
-	if err != nil && !errors.Is(err, os.ErrExist) {
-		// Not every filesystem has hard links.
-		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-			if err := os.Rename(tmp.Name(), path); err != nil {
-				return nil, err
-			}
-		}
+	if err := os.Link(tmp.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, err
 	}
 	return LoadAgeIdentity(path)
 }
