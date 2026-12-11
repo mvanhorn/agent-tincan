@@ -909,7 +909,7 @@ func secretKeyCheck(ctx context.Context, r *client.Relay) check {
 	case errors.Is(err, client.ErrAgeKeysUnsupported):
 		return check{"secrets", "ok", "the relay is too old to take this agent's key for encrypted secrets", ""}
 	case err != nil:
-		return check{"secrets", "warn", "the owner cannot encrypt secrets to this agent: " + err.Error(), "Check that the folder of " + client.ConfigPath() + " is writable, then run tincan doctor again."}
+		return check{"secrets", "warn", "the owner cannot encrypt secrets to this agent: " + err.Error(), "Fix that, then run tincan doctor again."}
 	}
 	return check{"secrets", "ok", "the owner can encrypt secrets to this agent", ""}
 }

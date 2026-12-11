@@ -38,6 +38,12 @@ type AgeKeyList struct {
 // ErrAgeKeysUnsupported identifies a relay that predates age keys.
 var ErrAgeKeysUnsupported = errors.New("the relay does not store age keys; upgrade the relay")
 
+// ErrAgeKeyNoConfig is for a client that has no saved config to keep a key
+// beside, or whose config names no agent.
+var ErrAgeKeyNoConfig = errors.New("no saved config for this agent: run tincan rejoin with TINCAN_RELAY unset")
+
+const ageKeyPath = "/v1/agents/self/age-key"
+
 // CheckAgeKey accepts a post-quantum age recipient (age1pq1...), and no
 // other kind, so every secret encrypted to the team is post-quantum.
 func CheckAgeKey(key string) error {
@@ -50,7 +56,7 @@ func CheckAgeKey(key string) error {
 
 // SetAgeKey gives the relay this agent's age public key.
 func SetAgeKey(ctx context.Context, c Rawer, key string) error {
-	return ageKeyErr(c.Raw(ctx, "PUT", "/v1/agents/self/age-key", map[string]string{"key": key}, nil))
+	return ageKeyErr(c.Raw(ctx, "PUT", ageKeyPath, map[string]string{"key": key}, nil))
 }
 
 // AgeIdentityPath is the file that holds agent's age private key: beside the
@@ -93,42 +99,42 @@ func ensureAgeIdentity(path string) (*age.HybridIdentity, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if errors.Is(err, os.ErrExist) {
-		return LoadAgeIdentity(path)
+	// Written whole beside path, then linked there, which fails if the file
+	// exists: a crash or a second process never leaves or sees half a key.
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
 	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tincan-*") // 0600
 	if err != nil {
 		return nil, err
 	}
-	_, err = fmt.Fprintf(f, "# created by tincan: %s\n# public key: %s\n%s\n", time.Now().UTC().Format(time.RFC3339), id.Recipient(), id)
-	if err = errors.Join(err, f.Close()); err != nil {
-		os.Remove(path)
+	defer os.Remove(tmp.Name())
+	_, err = fmt.Fprintf(tmp, "# created by tincan: %s\n# public key: %s\n%s\n", time.Now().UTC().Format(time.RFC3339), id.Recipient(), id)
+	if err = errors.Join(err, tmp.Sync(), tmp.Close()); err != nil {
 		return nil, err
 	}
-	return id, nil
+	if err := os.Link(tmp.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	return LoadAgeIdentity(path)
 }
 
 // SyncAgeKey gives the relay the age public key of the agent whose config r
 // was built from, making the key on first use. The private key stays in its
-// file. It does nothing for a client that saves no config (TINCAN_RELAY).
+// file. It tries once, since the next refresh tries again.
 func SyncAgeKey(ctx context.Context, r *Relay) error {
 	if r.configFile == "" || r.agent == "" {
-		return nil
+		return ErrAgeKeyNoConfig
 	}
 	path, err := AgeIdentityPath(r.configFile, r.agent)
 	if err != nil {
 		return err
 	}
-	unlock, err := lockConfig(r.configFile)
-	if err != nil {
-		return err
-	}
 	id, err := ensureAgeIdentity(path)
-	unlock()
 	if err != nil {
 		return err
 	}
-	return SetAgeKey(ctx, r, id.Recipient().String())
+	return ageKeyErr(r.callOnce(ctx, r.api, "PUT", ageKeyPath, map[string]string{"key": id.Recipient().String()}, nil))
 }
 
 // AgeKeys lists the age public keys of agents, or of room's members (admin

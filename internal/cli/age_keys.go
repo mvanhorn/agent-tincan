@@ -54,30 +54,25 @@ func secretEncryptCmd() *cobra.Command {
 			if room == "" && len(list.Missing) > 0 {
 				return fmt.Errorf("cannot encrypt to %q: %s", list.Missing[0].Agent, strconv.Quote(list.Missing[0].Why))
 			}
-			names, err := ageRecipients(list.Keys)
-			if err != nil {
+			if err := printMissing(cmd, list); err != nil {
 				return err
 			}
-			if names == "" {
+			if len(list.Keys) == 0 {
 				return errors.New("no agent with a key to encrypt to")
 			}
+			if _, err := ageRecipients(list.Keys); err != nil {
+				return err
+			}
 			var recipients []age.Recipient
-			for line := range strings.Lines(names) {
-				line = strings.TrimSpace(line)
-				if who, ok := strings.CutPrefix(line, "# "); ok {
-					if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Encrypting to", who); err != nil {
-						return err
-					}
-					continue
-				}
-				r, err := age.ParseHybridRecipient(line)
+			for _, k := range list.Keys {
+				r, err := age.ParseHybridRecipient(k.Key)
 				if err != nil {
 					return err
 				}
 				recipients = append(recipients, r)
-			}
-			if err := printMissing(cmd, list); err != nil {
-				return err
+				if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "Encrypting to %s @ %s\n", k.Agent, k.Node); err != nil {
+					return err
+				}
 			}
 			a := armor.NewWriter(cmd.OutOrStdout())
 			w, err := age.Encrypt(a, recipients...)
@@ -183,10 +178,15 @@ func decryptSecret(r io.Reader) ([]byte, error) {
 	if _, ok := errors.AsType[*age.NoIdentityMatchError](err); ok {
 		return nil, fmt.Errorf("this was not encrypted to %s on this machine: ask the owner to encrypt it again with tincan secret encrypt", cfg.Agent)
 	}
-	if err != nil {
-		return nil, err
+	var plain []byte
+	if err == nil {
+		plain, err = io.ReadAll(d)
 	}
-	return io.ReadAll(d)
+	if err != nil {
+		// age's error can quote its input, which may be the secret itself.
+		return nil, errors.New("this is not a complete file from tincan secret encrypt")
+	}
+	return plain, nil
 }
 
 // envLines is the NAME=value lines of s. Blank lines and # comments are

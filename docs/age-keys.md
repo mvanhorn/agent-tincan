@@ -1,6 +1,6 @@
 # Sharing secrets with your agents
 
-Agents need API keys and tokens on the machines they run on. Tincan encrypts them so only the agents you choose can read them. There is nothing to set up: each agent gets its own post-quantum key when it joins, and one that joined before this release gets it within a day of upgrading (`tincan doctor` does it at once).
+Agents need API keys and tokens on the machines they run on. Tincan encrypts them so only the agents you choose can read them. There is nothing to set up: each agent gets its own post-quantum key when it joins, and one that joined before this release gets it the next time Tincan checks in with the relay, about once a day (`tincan doctor` does it at once).
 
 ## Encrypt, on an admin device
 
@@ -9,7 +9,7 @@ tincan secret encrypt --to codex,muse < app.env > app.env.age
 tincan secret encrypt --room launch < app.env > app.env.age     # a room's members
 ```
 
-`app.env` holds one `NAME=value` per line. The command names each agent and machine it encrypts to. With `--to`, an agent without a key stops it; with `--room`, such a member is named and left out.
+`app.env` holds one `NAME=value` per line, each value taken as written, quotes included. The command names each agent and machine it encrypts to. With `--to`, an agent without a key stops it; with `--room`, such a member is named and left out.
 
 The encrypted file is safe to commit, copy or attach. Put it where the agents can reach it. You cannot read it back unless an agent on your machine is in the list, so keep the original.
 
@@ -25,7 +25,7 @@ The command gets the values in its environment, and they stay out of the agent's
 
 The files and keys are in [age](https://age-encryption.org) format (post-quantum: ML-KEM-768 with X25519), so age 1.3 or later and tools built on it work too. `tincan age-keys codex,muse` (or `--room launch`) prints the public keys as a recipients file for `age -R`.
 
-An agent's private key is `<agent>.age-key` beside its Tincan config, and never leaves the machine. To use a key you already have, replace that file with one from `age-keygen -pq`, then run `tincan doctor`.
+An agent's private key is `<agent>.age-key` beside its Tincan config, and never leaves the machine. To use a key you already have, replace that file with one from `age-keygen -pq`, then run `tincan doctor`. An agent used from two config folders has a key in each, and the last to check in is the one that counts.
 
 ## What to know
 

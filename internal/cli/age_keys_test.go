@@ -144,7 +144,7 @@ func TestSecretJourney(t *testing.T) {
 		t.Fatalf("decrypt = %q, %v", out, err)
 	}
 	for _, bad := range []string{sealed[:len(sealed)/2], "", plain} {
-		if out, _, err := secret(t, bad, "decrypt"); err == nil || out != "" {
+		if out, _, err := secret(t, bad, "decrypt"); err == nil || out != "" || strings.Contains(err.Error(), "API_KEY") || strings.Contains(err.Error(), "# keys") {
 			t.Fatalf("decrypt of a bad file = %q, %v", out, err)
 		}
 	}
@@ -239,6 +239,16 @@ func TestAgeKeyForAJoinedAgent(t *testing.T) {
 	if b, err := os.ReadFile(path); err != nil || string(b) != "AGE-SECRET-KEY-PQ-1BROKEN\n" {
 		t.Fatalf("key file = %q, %v", b, err)
 	}
+
+	// With TINCAN_RELAY nothing is saved, so doctor does not claim a key.
+	t.Setenv("TINCAN_RELAY", m.URL("muse"))
+	if r, err = client.NewRelayFor(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if c := secretKeyCheck(t.Context(), r); c.Status != "warn" || !strings.Contains(c.Detail, "TINCAN_RELAY") {
+		t.Fatalf("check = %+v", c)
+	}
+	t.Setenv("TINCAN_RELAY", "")
 
 	// An older relay does not matter to the agent.
 	old := httptest.NewServer(http.NotFoundHandler())
