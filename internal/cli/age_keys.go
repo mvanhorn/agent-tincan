@@ -127,8 +127,8 @@ func secretRunCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer f.Close()
 			plain, err := decryptSecret(f)
+			f.Close()
 			if err != nil {
 				return err
 			}
