@@ -43,6 +43,7 @@ const (
 	KindHistory       = "history"
 	KindNotes         = "notes"
 	KindT3Code        = "t3-code"
+	KindOrca          = "orca"
 	KindCouncil       = "council"
 	KindPass          = "pass"
 	KindChatGPTWeb    = "chatgpt-web"
@@ -61,7 +62,7 @@ const (
 )
 
 // Kinds lists every agent kind in recipe order.
-var Kinds = []string{KindVMWebhook, KindE2BEmail, KindProxySandbox, KindManusCue, KindClaudeCode, KindChatGPT, KindSesame, KindOpenBot, KindHermes, KindOpenClaw, KindCodex, KindGeminiCLI, KindGrokCLI, KindCopilotCLI, KindCursorCLI, KindHistory, KindNotes, KindT3Code, KindCouncil, KindPass, KindChatGPTWeb, KindClaudeWeb, KindGrokWeb, KindGeminiWeb, KindPerplexityWeb, KindCopilotWeb, KindDotWeb, KindDuetWeb, KindPhone, KindScheduled, KindGeneric}
+var Kinds = []string{KindVMWebhook, KindE2BEmail, KindProxySandbox, KindManusCue, KindClaudeCode, KindChatGPT, KindSesame, KindOpenBot, KindHermes, KindOpenClaw, KindCodex, KindGeminiCLI, KindGrokCLI, KindCopilotCLI, KindCursorCLI, KindHistory, KindNotes, KindT3Code, KindOrca, KindCouncil, KindPass, KindChatGPTWeb, KindClaudeWeb, KindGrokWeb, KindGeminiWeb, KindPerplexityWeb, KindCopilotWeb, KindDotWeb, KindDuetWeb, KindPhone, KindScheduled, KindGeneric}
 
 // KnownKind reports whether kind is empty (no kind) or one of Kinds.
 func KnownKind(kind string) bool { return kind == "" || slices.Contains(Kinds, kind) }
@@ -102,6 +103,7 @@ var runtimeNames = map[string]string{
 	"notes":          KindNotes,
 	"t3":             KindT3Code,
 	"t3-code":        KindT3Code,
+	"orca":           KindOrca,
 	"council":        KindCouncil,
 	"pass":           KindPass,
 	"chatgpt-web":    KindChatGPTWeb,
@@ -135,6 +137,7 @@ var defaultWake = map[string]string{
 	KindHistory:       "wait",
 	KindNotes:         "wait",
 	KindT3Code:        "wait",
+	KindOrca:          "webhook",
 	KindCouncil:       "wait",
 	KindPass:          "wait",
 	KindChatGPTWeb:    "wait",
@@ -157,6 +160,7 @@ var stockGoodAt = map[string]string{
 	KindHistory:       "chats, images: ChatGPT, claude.ai, Grok, Gemini, Copilot, Codex, Claude Code, Cursor, OpenCode, Gemini/Copilot/Grok CLI",
 	KindNotes:         "saves, finds, reads owner's Agent Notes (family names, birthdays, loyalty numbers); search before asking the owner",
 	KindT3Code:        "orchestrates T3 Code threads across models/worktrees, babysits live threads, and routes replies back to T3",
+	KindOrca:          "answers teammate requests in an Orca bot chat",
 	KindCouncil:       "asks web, CLI and webhook agents (not Claude Code) one question, ranks answers blind; slow, held for approval by default",
 	KindPass:          "moves one of the owner's chats (by URL or id) into a new chat on a web chat teammate; held for approval by default",
 	KindChatGPTWeb:    "asks ChatGPT (chatgpt.com) in the owner's browser and replies with the answer and any images ChatGPT made",
@@ -280,7 +284,7 @@ type agentData struct {
 
 func newAgentData(name, kind, wake, relay, owner string, team []string) agentData {
 	return agentData{Name: name, Kind: kind, Wake: wake, RelayURL: relay, Owner: owner, OwnerPoss: possessive(owner), Team: team,
-		OwnConfig: freshSession[kind] || isService(kind), Service: isService(kind), Gateway: isGatewayKind(kind)}
+		OwnConfig: freshSession[kind] || isService(kind) || kind == KindOrca, Service: isService(kind), Gateway: isGatewayKind(kind)}
 }
 
 // windowAgent is the window agent on roster that name's untaken asks can
@@ -416,7 +420,7 @@ func expectOnline(kind, wake string) bool {
 	switch kind {
 	case KindManusCue:
 		return false // sleeping between runs is normal; the relay reports missed wakes
-	case KindVMWebhook, KindProxySandbox, KindHermes, KindOpenClaw:
+	case KindVMWebhook, KindProxySandbox, KindHermes, KindOpenClaw, KindOrca:
 		return true
 	case KindGeneric:
 		return wake == "webhook" || wake == "wait"

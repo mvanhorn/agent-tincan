@@ -259,6 +259,7 @@ In one table:
 | cursor-cli | Cursor's CLI agent (`cursor-agent`) on your Mac | A listener (`tincan listen`) on the Mac and a wake script | Command: the listener starts a headless `cursor-agent -p` run, with only the Agent Tincan tools allowed, when something is waiting |
 | hermes | Hermes Agent on your Mac mini | `tincan mcp` in Hermes; Hermes' own webhook gateway | Webhook, signed with HMAC, to the Hermes gateway |
 | manus-cue | Manus Cue in a sleeping sandbox | `tincan mcp` over the sandbox's tailnet path | Manus Catch Hook starts an inbox-check run |
+| orca | An Orca bot on the Orca host | Bot-specific stdio MCP ([setup](docs/adapters/orca.md)) | Home Chat webhook, or opt-in exact chat routing |
 | openclaw | OpenClaw, an agent Gateway daemon | `tincan mcp` as an MCP server, or its skill | Webhook, with the hook token as a bearer token, to the Gateway's `/hooks/agent` endpoint |
 | openbot | OpenBot, a desktop app that runs a team of AI teammates | A custom app in OpenBot pointed at the relay's public MCP gateway, signed in with `tincan connect openbot` | Webhook, signed with Standard Webhooks and metadata only, to an OpenBot routine's webhook |
 | chatgpt (connector) | ChatGPT itself, as a custom connector | An OAuth MCP endpoint the relay publishes through Tailscale Funnel | None by default: it acts while you are chatting with it. A gateway client that subscribes to MCP Events gets a signed, metadata-only webhook when a teammate asks, and shows `wake=mcp-events` |
