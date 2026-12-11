@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -32,6 +33,11 @@ func TestOrcaBridgeRoutesRealRelayRequests(t *testing.T) {
 	side, home := orcaChatA, orcaChatB
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "orca-cli")
+	config := filepath.Join(dir, "grokbot.json")
+	if err := client.SaveConfigTo(config, client.Config{Relay: mesh.URL("grokbot"), Agent: "grokbot"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TINCAN_CONFIG", config)
 	t.Setenv("ORCA_TEST_DIR", dir)
 	if err := os.WriteFile(bin, []byte(`#!/bin/sh
 set -eu
@@ -53,7 +59,11 @@ esac
 		}
 	}
 	writeChats(fmt.Sprintf(`{"id":%q,"self":true},{"id":%q,"home":true}`, side, home))
-	bridge := orcaBridge{bot: home, relay: bot, host: orcaCLI{bin, home}, state: orcaState(dir), links: []string{side}, log: t.Logf}
+	state := config + ".orca-" + home
+	if err := os.Mkdir(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	bridge := orcaBridge{bot: home, relay: bot, host: orcaCLI{bin, home}, state: orcaState(state), links: []string{side}, log: t.Logf}
 	if got, err := bridge.host.caller(ctx); got != side || err != nil {
 		t.Fatalf("caller = %q, %v", got, err)
 	}
@@ -93,6 +103,22 @@ esac
 	tick()
 	tick()
 	checkSends(side)
+	if names, err := mesh.Store.OpenAskNames(ctx, "grokbot"); err != nil || len(names) != 0 {
+		t.Fatalf("routing inspection exposed unopened asks to policy: %v, %v", names, err)
+	}
+	claim := func() error {
+		cmd := orcaCmd()
+		cmd.SetArgs([]string{"claim", ask.Request.ID, "--bot", home, "--orca-bin", bin})
+		return cmd.ExecuteContext(ctx)
+	}
+	writeChats(fmt.Sprintf(`{"id":%q},{"id":%q,"home":true,"self":true}`, side, home))
+	if err := claim(); err == nil || !strings.Contains(err.Error(), "not addressed to this Orca chat") {
+		t.Fatalf("sibling claim: %v", err)
+	}
+	if names, err := mesh.Store.OpenAskNames(ctx, "grokbot"); err != nil || len(names) != 0 {
+		t.Fatalf("sibling claim changed policy exposure: %v, %v", names, err)
+	}
+	writeChats(fmt.Sprintf(`{"id":%q,"self":true},{"id":%q,"home":true}`, side, home))
 	if _, err := mesh.Store.Claim(ctx, ask.Request.ID, "grokbot", time.Second); err != nil {
 		t.Fatal(err)
 	}
@@ -103,8 +129,7 @@ esac
 	tick()
 	tick()
 	checkSends(side, side)
-	bot.SetProject("orca." + side)
-	if _, err := bot.Claim(ctx, ask.Request.ID); err != nil {
+	if err := claim(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := bot.Reply(ctx, ask.Request.ID, "fixture text answered", envelope.StatusAnswered); err != nil {
@@ -113,7 +138,6 @@ esac
 	if got, err := sender.Get(ctx, ask.Request.ID, 0); err != nil || got.Status != envelope.StatusAnswered {
 		t.Fatalf("ask settlement = %+v, %v", got, err)
 	}
-	bot.SetProject("")
 	for range 51 {
 		req, err := mesh.Store.Enqueue(ctx, envelope.Request{
 			From: "grokbot", To: "muse", Kind: envelope.KindAsk, Body: "fixture text unrelated reply",
@@ -174,5 +198,44 @@ esac
 	checkSends(side, side, side, side)
 	if _, err := bridge.host.caller(ctx); err == nil {
 		t.Fatal("a shell without a self row must not acquire an origin")
+	}
+}
+
+func TestOrcaRoutingLookupPreservesReadAndAuthorization(t *testing.T) {
+	mesh := testrelay.New(t, relay.Config{})
+	ctx := t.Context()
+	sender, target := mesh.Client(t, "muse"), mesh.Client(t, "grokbot")
+	project := "orca." + orcaChatA
+	ask, err := sender.Ask(client.WithProject(ctx, project), "grokbot", "private fixture text", "", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := target.Raw(ctx, http.MethodGet, "/v1/requests/"+ask.Request.ID+"/routing", nil, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if len(fields) != 4 || fields["project"] != project || fields["status"] != "queued" || fields["kind"] != "ask" || fields["round"] != float64(0) {
+		t.Fatalf("unexpected routing metadata: %v", fields)
+	}
+	if _, err := sender.RequestRouting(ctx, ask.Request.ID); !client.IsStatus(err, http.StatusNotFound) {
+		t.Fatalf("non-target routing lookup: %v, want 404", err)
+	}
+	held, err := mesh.Store.Enqueue(ctx, envelope.Request{
+		From: "muse", To: "grokbot", Kind: envelope.KindAsk, Status: envelope.StatusHeld, Project: project, Body: "held fixture text",
+	}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := target.RequestRouting(ctx, held.ID); !client.IsStatus(err, http.StatusNotFound) {
+		t.Fatalf("held routing lookup: %v, want 404", err)
+	}
+	if names, err := mesh.Store.OpenAskNames(ctx, "grokbot"); err != nil || len(names) != 0 {
+		t.Fatalf("metadata changed open asks: %v, %v", names, err)
+	}
+	if result, err := target.Get(ctx, ask.Request.ID, 0); err != nil || result.Request.Body != "private fixture text" {
+		t.Fatalf("ordinary get: %+v, %v", result, err)
+	}
+	if names, err := mesh.Store.OpenAskNames(ctx, "grokbot"); err != nil || len(names) != 1 || names[0] != "muse" {
+		t.Fatalf("ordinary get no longer opens the ask: %v, %v", names, err)
 	}
 }

@@ -113,6 +113,8 @@ A reply starts unseen by the agent that sent the request. It counts as seen once
 
 Any other `replies` value is a 400.
 
+`GET /v1/requests/{id}/routing` returns only `status`, `kind`, the optional `project` and `guest` flag, and the clarification `round` (number of exchanges). Only the current target can read this metadata. Requests held and not approved, and requests addressed to anyone else, return 404. The lookup does not open the request for policy, take it, or mark its reply seen. Use the ordinary get or claim when opening the request.
+
 For a read-only bridge inspecting all of its identity's projects, send `peek=1&replies=keep&pending_offset=0&reply_offset=0`. A relay supporting this form responds immediately with `paged: true`, up to 50 queued request summaries in `pending`, and a bounded page of unseen `replies` under the usual reply session scope. Advance each offset by the number of entries returned in that list. `pending_more` and `replies_remaining` indicate another page. The lists may change between calls; start the next scan at zero. An older relay ignores these offsets and lacks `paged`. Stop after its first response rather than requesting the same page again.
 
 A relay that is shutting down ends every held poll and get-reply wait at once with the answer its deadline would give (204, an empty inbox with upgrade or task host metadata, or the request's current state), and answers later ones without holding. Clients treat that as an ordinary empty poll and poll again.

@@ -1702,6 +1702,19 @@ func (s *Store) replyTx(ctx context.Context, tx *sql.Tx, id, agent string, rep e
 // Result is a request with its current status and reply, if any.
 type Result = envelope.Result
 
+// RequestForRouting loads a request for its current target without recording
+// a read or acknowledging a reply. The relay uses it to return routing metadata.
+func (s *Store) RequestForRouting(ctx context.Context, id, target string) (envelope.Request, envelope.Status, error) {
+	req, status, err := s.lookup(ctx, id)
+	if err != nil {
+		return envelope.Request{}, "", err
+	}
+	if req.To != target || (req.WasHeld && !req.Approved) {
+		return envelope.Request{}, "", ErrNotFound
+	}
+	return req, status, nil
+}
+
 // Get returns a request for its sender or its target. When it hands the
 // sender a reply, that reply counts as seen. The sender also gets the
 // relay's latest note on the request, if there is one.

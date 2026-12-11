@@ -10,6 +10,15 @@ import (
 
 const relayURL = "http://100.64.0.9:8787"
 
+func TestOrcaOnboardingClaimPaths(t *testing.T) {
+	k := build(t, Options{RelayURL: relayURL, Roster: []Member{{Name: "orca-helper", Kind: KindOrca}}})
+	for _, want := range []string{"call check_inbox", "tincan orca claim", "Do not use the MCP claim tool", "get_reply"} {
+		if !strings.Contains(Render(k, "agents"), want) {
+			t.Errorf("Orca agent instructions missing %q", want)
+		}
+	}
+}
+
 func TestManusCueOnboarding(t *testing.T) {
 	k := build(t, Options{RelayURL: relayURL, Roster: []Member{
 		{Name: "researcher", Kind: "manus-cue"},

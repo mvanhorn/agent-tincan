@@ -511,6 +511,7 @@ func (s *Server) routes() *routeMux {
 	mux.HandleFunc("POST /v1/requests/{id}/answer", s.handleAnswer)
 	mux.HandleFunc("POST /v1/requests/{id}/handback", s.handleHandback)
 	mux.HandleFunc("GET /v1/requests/{id}", s.handleGet)
+	mux.HandleFunc("GET /v1/requests/{id}/routing", s.handleRequestRouting)
 	mux.HandleFunc("GET /v1/groups/{id}", s.handleGroup)
 	mux.HandleFunc("POST /v1/requests/{id}/cancel", s.handleCancel)
 	mux.HandleFunc("GET /v1/agents", s.handleAgents)
@@ -2064,6 +2065,29 @@ func (s *Server) recordReplyWith(ctx context.Context, id, agent string, rep enve
 		s.fireFollowOn(ctx, id)
 	}
 	return rep, nil
+}
+
+func (s *Server) handleRequestRouting(w http.ResponseWriter, r *http.Request) {
+	name := s.agent(w, r)
+	if name == "" {
+		return
+	}
+	req, status, err := s.store.RequestForRouting(r.Context(), r.PathValue("id"), name)
+	if err != nil {
+		writeErr(w, statusFor(err), err)
+		return
+	}
+	if req.RoomPostID != 0 {
+		rooms := []envelope.Result{{Request: req}}
+		if err := s.redactRooms(r.Context(), rooms, name); err != nil {
+			writeErr(w, statusFor(err), err)
+			return
+		}
+		req = rooms[0].Request
+	}
+	writeJSON(w, http.StatusOK, envelope.RequestRouting{
+		Status: status, Kind: req.Kind, Project: req.Project, Guest: req.FromGuest, Round: len(req.Exchanges),
+	})
 }
 
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {

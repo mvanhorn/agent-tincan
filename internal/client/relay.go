@@ -701,6 +701,14 @@ func (r *Relay) Get(ctx context.Context, id string, wait time.Duration) (Result,
 	return out, err
 }
 
+// RequestRouting looks up a request the relay has addressed to this agent,
+// without reading its body or changing its delivery state.
+func (r *Relay) RequestRouting(ctx context.Context, id string) (envelope.RequestRouting, error) {
+	var out envelope.RequestRouting
+	err := r.call(ctx, r.api, "GET", "/v1/requests/"+url.PathEscape(id)+"/routing", nil, &out)
+	return out, err
+}
+
 // Ask sends a request and waits up to wait for the reply. If the reply is not
 // in yet, the returned Result has the request id and a non-final status.
 func (r *Relay) Ask(ctx context.Context, to, body, parent string, wait time.Duration, urgent bool) (Result, error) {

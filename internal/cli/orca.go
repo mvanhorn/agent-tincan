@@ -197,26 +197,29 @@ func (b orcaBridge) wake(ctx context.Context, key, route, chat, message string) 
 }
 
 func (b orcaBridge) incoming(ctx context.Context, chats []orcaChat, id string, revision int64) error {
-	res, err := b.relay.Get(ctx, id, 0)
+	if !orcaRequestID(id) {
+		return nil
+	}
+	req, err := b.relay.RequestRouting(ctx, id)
 	if err != nil {
 		return err
 	}
-	if res.Status != envelope.StatusQueued || !orcaRequestID(id) {
+	if req.Status != envelope.StatusQueued {
 		return nil
 	}
-	req := res.Request
 	if req.Kind == envelope.KindPing {
-		_, retry, err := client.AnswerPings(ctx, b.relay, client.Inbox{Requests: []envelope.Request{req}}, "Orca bridge")
+		ping := envelope.Request{ID: id, Kind: req.Kind}
+		_, retry, err := client.AnswerPings(ctx, b.relay, client.Inbox{Requests: []envelope.Request{ping}}, "Orca bridge")
 		client.RetryPongs(ctx, retry)
 		return err
 	}
 	target, ok := orcaTarget(chats, b.links, req.Project)
 	explicit := strings.HasPrefix(req.Project, "orca.")
-	if !ok || (explicit && req.FromGuest) {
+	if !ok || (explicit && req.Guest) {
 		return nil
 	}
 	claimHint := fmt.Sprintf("Run tincan orca claim %s --bot %s with your bot's Tincan config, then reply on that same ID. Do not drain the inbox.", id, b.bot)
-	route := orcaAskKey(res)
+	route := orcaAskKey(id, req.Round)
 	key := route
 	if revision != 0 {
 		key += ":" + strconv.FormatInt(revision, 10)
@@ -224,8 +227,8 @@ func (b orcaBridge) incoming(ctx context.Context, chats []orcaChat, id string, r
 	return b.wake(ctx, key, route, target, "Agent Tincan request. "+claimHint)
 }
 
-func orcaAskKey(res client.Result) string {
-	return fmt.Sprintf("ask:%s:%d", res.Request.ID, len(res.Exchanges))
+func orcaAskKey(id string, round int) string {
+	return fmt.Sprintf("ask:%s:%d", id, round)
 }
 
 func (b orcaBridge) lateReply(ctx context.Context, chats []orcaChat, res client.Result) error {
@@ -491,7 +494,7 @@ func orcaCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			res, err := r.Get(ctx, args[0], 0)
+			reqRoute, err := r.RequestRouting(ctx, args[0])
 			if err != nil {
 				return err
 			}
@@ -499,7 +502,7 @@ func orcaCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			target, err := s.read("target:" + orcaAskKey(res))
+			target, err := s.read("target:" + orcaAskKey(args[0], reqRoute.Round))
 			if err != nil {
 				return err
 			}
@@ -507,7 +510,7 @@ func orcaCmd() *cobra.Command {
 				return errors.New("this request is not addressed to this Orca chat")
 			}
 			r.SetSession("orca." + id)
-			r.SetProject(res.Request.Project)
+			r.SetProject(reqRoute.Project)
 			req, err := r.Claim(ctx, args[0])
 			if err != nil {
 				return err

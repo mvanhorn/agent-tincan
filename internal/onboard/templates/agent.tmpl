@@ -148,7 +148,8 @@ The sandbox can sleep between runs. If the relay is unreachable, verify Tailscal
 {{- end -}}
 
 {{- define "instructions.orca" -}}
-For a Home Chat webhook wake, call check_inbox, handle each claimed request, and reply on its request ID. If the wake names a single request and tells you to claim it, call claim for that ID before handling it. For a wake naming a reply, use get_reply for that ID. Do not drain the shared inbox for a request-specific wake.
+For a Home Chat webhook wake, call check_inbox, handle each claimed request, and reply on its request ID.
+For an exact-chat bridge notice naming a request, run the tincan orca claim command from the notice in the calling chat's shell, with this bot's Tincan config. Then reply on the same ID. Do not use the MCP claim tool or drain the inbox for an exact-chat notice. For a notice naming a reply, use get_reply for that ID.
 Run any fallback tincan commands with {{template "cfg" .}}and verify list_agents marks {{.Name}} as you before taking work.
 {{- end -}}
 
