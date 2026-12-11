@@ -273,7 +273,7 @@ func TestAgeKeysRefusals(t *testing.T) {
 			t.Fatalf("%q was accepted", args)
 		}
 	}
-	x, err := age.GenerateX25519Identity()
+	x, err := age.GenerateX25519Identity() //nolint:staticcheck // the classic key the relay must refuse
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -145,8 +145,7 @@ func secretRunCmd() *cobra.Command {
 			c.Env = append(os.Environ(), env...)
 			c.Stdin, c.Stdout, c.Stderr = cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()
 			err = c.Run()
-			var exit *exec.ExitError
-			if errors.As(err, &exit) && exit.ExitCode() > 0 {
+			if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() > 0 {
 				return &ExitError{Code: exit.ExitCode(), Silent: true}
 			}
 			return err
@@ -181,8 +180,7 @@ func decryptSecret(r io.Reader) ([]byte, error) {
 		src = armor.NewReader(b)
 	}
 	d, err := age.Decrypt(src, id)
-	var other *age.NoIdentityMatchError
-	if errors.As(err, &other) {
+	if _, ok := errors.AsType[*age.NoIdentityMatchError](err); ok {
 		return nil, fmt.Errorf("this was not encrypted to %s on this machine: ask the owner to encrypt it again with tincan secret encrypt", cfg.Agent)
 	}
 	if err != nil {
