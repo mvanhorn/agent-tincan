@@ -63,6 +63,13 @@ func TestRunningClientSendsItsAgeKey(t *testing.T) {
 	if sent(100 * time.Millisecond) {
 		t.Fatal("the key was sent again before it was due")
 	}
+	if _, err := LoadAgeIdentity(filepath.Join(filepath.Dir(path), "muse.age-key")); err != nil {
+		t.Fatal(err)
+	}
+	// A rejoin may be saving the config, so a background check never does.
+	if saved, err := loadSavedConfig(path); err != nil || saved.RelayKey != "" {
+		t.Fatalf("the background check wrote the config: %+v, %v", saved, err)
+	}
 	// Only this client's own three calls count as responses, so what it
 	// knows of its held claims is never replaced by a background one.
 	if _, seq := r.Held(); seq != 3 {
@@ -91,5 +98,41 @@ func TestAgeIdentityIsMadeOnce(t *testing.T) {
 	}
 	if files, err := os.ReadDir(filepath.Dir(path)); err != nil || len(files) != 1 {
 		t.Fatalf("left behind: %v, %v", files, err)
+	}
+}
+
+// A guest's running client makes no key: the relay would refuse it.
+func TestRunningGuestMakesNoAgeKey(t *testing.T) {
+	t.Setenv("TINCAN_RELAY", "")
+	asked := make(chan struct{}, 10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PUT" {
+			t.Error("a guest sent a key")
+		}
+		_, _ = w.Write([]byte(`{"name":"muse"}`))
+		asked <- struct{}{}
+	}))
+	path := filepath.Join(t.TempDir(), "client.json")
+	cfg := Config{Relay: srv.URL, Agent: "muse"}
+	if err := SaveConfigTo(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRelayForFile(cfg, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.ageKeyAt.Store(time.Now().Add(-ageKeyEvery).UnixNano())
+	_ = r.Raw(t.Context(), "GET", "/v1/whoami", nil, nil)
+	for range 2 { // this call, and the background check's
+		select {
+		case <-asked:
+		case <-time.After(10 * time.Second):
+			t.Fatal("no background check")
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	srv.Close() // waits for calls in flight
+	if _, err := os.Stat(filepath.Join(filepath.Dir(path), "muse.age-key")); !os.IsNotExist(err) {
+		t.Fatalf("a guest made a key: %v", err)
 	}
 }

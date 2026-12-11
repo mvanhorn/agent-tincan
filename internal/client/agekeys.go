@@ -140,12 +140,12 @@ func SyncAgeKey(ctx context.Context, r *Relay) error {
 // ageKeyEvery is how often a running client checks its age public key.
 const ageKeyEvery = time.Hour
 
-// refreshAgeKey runs LearnRelayKey, and so SyncAgeKey, in the background when
-// it is due. A command is gone before then; a service, listener or MCP
-// server, which checks its relay info only at startup, gets its key this way.
-// It uses a client of its own, made from the saved config: a response on r
-// would replace what r knows of its held claims (noteHeld), and r may be
-// talking to a relay the config does not name.
+// refreshAgeKey runs SyncAgeKey in the background when it is due. A command
+// is gone before then; a service, listener or MCP server, which checks its
+// relay info only at startup, gets its key this way. It uses a client of its
+// own, made from the saved config: a response on r would replace what r knows
+// of its held claims (noteHeld), and r may be talking to a relay the config
+// does not name. It never writes the config, which a rejoin may be replacing.
 func (r *Relay) refreshAgeKey() {
 	at, now := r.ageKeyAt.Load(), time.Now().UnixNano()
 	if r.configFile == "" || now-at < int64(ageKeyEvery) || !r.ageKeyAt.CompareAndSwap(at, now) {
@@ -162,7 +162,14 @@ func (r *Relay) refreshAgeKey() {
 		if err != nil {
 			return
 		}
-		LearnRelayKey(ctx, own)
+		// A guest gets no relay key, and is refused an age key.
+		var me struct {
+			RelayKey string `json:"relay_key"`
+		}
+		if err := own.Raw(ctx, "GET", "/v1/whoami", nil, &me); err != nil || me.RelayKey == "" {
+			return
+		}
+		_ = SyncAgeKey(ctx, own)
 	}()
 }
 

@@ -1,6 +1,6 @@
 # Sharing secrets with your agents
 
-Agents need API keys and tokens on the machines they run on. Tincan encrypts them so only the agents you choose can read them. There is nothing to set up: each agent gets its own post-quantum key when it joins, and one that joined before this release gets it the next time Tincan checks in with the relay, within a day (`tincan doctor` does it at once).
+Agents need API keys and tokens on the machines they run on. Tincan encrypts them so only the agents you choose can read them. There is nothing to set up: each agent gets its own post-quantum key when it joins, and one that joined before this release gets it by itself, within an hour if it keeps running and within a day of use if not (`tincan doctor` does it at once).
 
 ## Encrypt, on an admin device
 
@@ -25,11 +25,11 @@ The command gets the values in its environment, and they stay out of the agent's
 
 The files and keys are in [age](https://age-encryption.org) format (post-quantum: ML-KEM-768 with X25519), so age 1.3 or later and tools built on it work too. `tincan age-keys codex,muse` (or `--room launch`) prints the public keys as a recipients file for `age -R`.
 
-An agent's private key is `<agent>.age-key` beside its Tincan config, and never leaves the machine. To use a key you already have, replace that file with one from `age-keygen -pq`, then run `tincan doctor`. An agent used from two config folders has a key in each, and the last to check in is the one that counts.
+An agent's private key is `<agent>.age-key` beside its Tincan config, and never leaves the machine. To use a post-quantum key you already have, replace that file with it, readable only by you (`chmod 600`), then run `tincan doctor`. An agent used from two config folders has a key in each, and the last to check in is the one that counts.
 
 ## What to know
 
 - The relay tells you which key belongs to which agent, so encrypting trusts the relay. See the [trust model](trust-model.md#secrets).
 - A file is readable by the agents you chose when you made it. After the team or a room changes, encrypt it again, and rotate what a removed agent could already read.
 - A rebuilt machine gets a new key. Encrypt its files again.
-- Tincan cannot make a key on a disk without hard links, such as exFAT. `tincan doctor` says so; make one there with `age-keygen -pq`.
+- Tincan cannot make a key on a disk without hard links, such as exFAT. `tincan doctor` shows a link error there; make one with `age-keygen -pq -o <agent>.age-key` beside the Tincan config.
