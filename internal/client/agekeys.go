@@ -113,8 +113,14 @@ func ensureAgeIdentity(path string) (*age.HybridIdentity, error) {
 	if err = errors.Join(err, tmp.Sync(), tmp.Close()); err != nil {
 		return nil, err
 	}
-	if err := os.Link(tmp.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, err
+	err = os.Link(tmp.Name(), path)
+	if err != nil && !errors.Is(err, os.ErrExist) {
+		// Not every filesystem has hard links.
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			if err := os.Rename(tmp.Name(), path); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return LoadAgeIdentity(path)
 }
@@ -137,12 +143,15 @@ func SyncAgeKey(ctx context.Context, r *Relay) error {
 	return ageKeyErr(r.callOnce(ctx, r.api, "PUT", ageKeyPath, map[string]string{"key": id.Recipient().String()}, nil))
 }
 
-// ageKeyEvery is how often a running client sends its age public key again.
+// ageKeyEvery is how often a running client checks its age public key.
 const ageKeyEvery = time.Hour
 
-// refreshAgeKey runs SyncAgeKey in the background when it is due. A command
-// is gone before then; a service, listener or MCP server, which checks its
-// relay info only at startup, gets its key this way.
+// refreshAgeKey runs LearnRelayKey, and so SyncAgeKey, in the background when
+// it is due. A command is gone before then; a service, listener or MCP
+// server, which checks its relay info only at startup, gets its key this way.
+// It uses a client of its own, made from the saved config: a response on r
+// would replace what r knows of its held claims (noteHeld), and r may be
+// talking to a relay the config does not name.
 func (r *Relay) refreshAgeKey() {
 	at, now := r.ageKeyAt.Load(), time.Now().UnixNano()
 	if r.configFile == "" || now-at < int64(ageKeyEvery) || !r.ageKeyAt.CompareAndSwap(at, now) {
@@ -151,7 +160,15 @@ func (r *Relay) refreshAgeKey() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_ = SyncAgeKey(ctx, r)
+		cfg, err := LoadConfigFrom(r.configFile)
+		if err != nil {
+			return
+		}
+		own, err := NewRelayForFile(cfg, r.configFile)
+		if err != nil {
+			return
+		}
+		LearnRelayKey(ctx, own)
 	}()
 }
 

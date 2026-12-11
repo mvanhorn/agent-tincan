@@ -17,11 +17,18 @@ func TestRunningClientSendsItsAgeKey(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "PUT" && r.URL.Path == ageKeyPath {
 			puts <- struct{}{}
+			w.WriteHeader(http.StatusNoContent)
+			return
 		}
-		w.WriteHeader(http.StatusNoContent)
+		_, _ = w.Write([]byte(`{"name":"muse","relay_key":"k"}`))
 	}))
 	defer srv.Close()
-	r, err := NewRelayForFile(Config{Relay: srv.URL, Agent: "muse"}, filepath.Join(t.TempDir(), "client.json"))
+	path := filepath.Join(t.TempDir(), "client.json")
+	cfg := Config{Relay: srv.URL, Agent: "muse"}
+	if err := SaveConfigTo(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRelayForFile(cfg, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,5 +58,10 @@ func TestRunningClientSendsItsAgeKey(t *testing.T) {
 	call()
 	if sent(100 * time.Millisecond) {
 		t.Fatal("the key was sent again before it was due")
+	}
+	// Only this client's own three calls count as responses, so what it
+	// knows of its held claims is never replaced by a background one.
+	if _, seq := r.Held(); seq != 3 {
+		t.Fatalf("responses on the client = %d, want 3", seq)
 	}
 }
