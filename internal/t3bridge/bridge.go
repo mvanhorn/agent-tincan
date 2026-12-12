@@ -18,6 +18,7 @@ import (
 
 	"github.com/mvanhorn/agent-tincan/internal/client"
 	"github.com/mvanhorn/agent-tincan/internal/envelope"
+	"github.com/mvanhorn/agent-tincan/internal/identity"
 )
 
 const (
@@ -582,6 +583,16 @@ func (b *Bridge) recordEventSeen(eventID string) {
 	}
 }
 
+func isAgentWatchNotice(req envelope.Request) bool {
+	if req.From != client.RelaySender || req.Kind != envelope.KindNotify {
+		return false
+	}
+	// Existing relays send watch notices as plain text without a subtype.
+	agent, message, _ := strings.Cut(req.Body, " ")
+	return identity.ValidName(agent) &&
+		(message == "is idle now. No reply needed." || message == "is not busy now (offline). No reply needed.")
+}
+
 func (b *Bridge) handleInboundRequest(ctx context.Context, req envelope.Request) {
 	claimed, err := b.cfg.Relay.Claim(ctx, req.ID)
 	if err != nil {
@@ -589,6 +600,15 @@ func (b *Bridge) handleInboundRequest(ctx context.Context, req envelope.Request)
 		return
 	}
 	req = claimed
+
+	if isAgentWatchNotice(req) {
+		if _, err := b.cfg.Relay.Reply(ctx, req.ID, "Agent watch notice consumed by the T3 bridge.", envelope.StatusAnswered); err != nil {
+			b.cfg.Logger.Printf("t3 bridge: close agent watch notice %s: %v", req.ID, err)
+		} else {
+			b.cfg.Logger.Printf("t3 bridge: consumed agent watch notice %s", req.ID)
+		}
+		return
+	}
 
 	// Check if this is a reclaimed interrupted send or a clarification answer.
 	snap, err := b.cfg.State.Snapshot()
