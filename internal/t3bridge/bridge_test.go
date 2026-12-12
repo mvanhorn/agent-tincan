@@ -324,6 +324,62 @@ func writeTool(w http.ResponseWriter, id int64, sc any) {
 	writeRPC(w, id, map[string]any{"structuredContent": sc, "isError": false})
 }
 
+func TestBridgeConsumesRelayAgentWatchNoticesWithoutLaunching(t *testing.T) {
+	mesh := testrelay.New(t, relay.Config{})
+	t3Relay := mesh.JoinOnMachineOf(t, "muse", "t3")
+	fake := newFakeT3Server(t)
+	mcpCli, err := NewMCPClient(fake.srv.URL, "tok", "0.36.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	br, err := NewBridge(Config{
+		Relay:  t3Relay,
+		T3:     mcpCli,
+		State:  NewStateStore(filepath.Join(dir, "t3-state.json")),
+		Routes: NewRouteStore(filepath.Join(dir, "t3-routes.json")),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, from, body string
+		wantLaunch       bool
+	}{
+		{"idle", client.RelaySender, "test-agent is idle now. No reply needed.", false},
+		{"offline", client.RelaySender, "test-agent is not busy now (offline). No reply needed.", false},
+		{"teammate notify", "grokbot", "test-agent is idle now. No reply needed.", true},
+		{"other relay notice", client.RelaySender, "About your request: test-agent is idle now. No reply needed.", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := mesh.Store.Enqueue(t.Context(), envelope.Request{
+				From: tc.from, To: "t3", Kind: envelope.KindNotify, Hop: 1,
+				Chain: []string{tc.from}, Body: tc.body,
+			}, time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fake.mu.Lock()
+			before := len(fake.launchCalls)
+			fake.mu.Unlock()
+			br.handleInboundRequest(t.Context(), req)
+			fake.mu.Lock()
+			launched := len(fake.launchCalls) > before
+			fake.mu.Unlock()
+			if launched != tc.wantLaunch {
+				t.Fatalf("launched = %v, want %v", launched, tc.wantLaunch)
+			}
+			if !tc.wantLaunch {
+				_, status, err := mesh.Store.Request(t.Context(), req.ID)
+				if err != nil || status != envelope.StatusAnswered {
+					t.Fatalf("watch notice status = %s, err = %v; want answered", status, err)
+				}
+			}
+		})
+	}
+}
+
 func TestBridgeInboundLaunchQuestionPermissionAndSettle(t *testing.T) {
 	mesh := testrelay.New(t, relay.Config{})
 	t3Relay := mesh.JoinOnMachineOf(t, "muse", "t3")
