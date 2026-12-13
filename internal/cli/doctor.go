@@ -158,6 +158,9 @@ func runDoctor(ctx context.Context, exe string, extraConfigs []string) doctorRep
 			joined, guest = true, !me.GuestUntil.IsZero()
 			add(check{"relay", "ok", fmt.Sprintf("reachable at %s; this machine is agent %q", r.Base(), me.Name), ""})
 			client.LearnRelayKey(ctx, r)
+			if !guest {
+				add(secretKeyCheck(ctx, r))
+			}
 			saved, _ := client.LoadConfig()
 			switch {
 			case saved.RelayKey != "":
@@ -895,4 +898,18 @@ func nativeHostsCheck(hosts []history.NativeHostPresence) check {
 		fix += " A host from the unpacked build waits while the store build's host runs; with both builds installed that is expected, and removing one of them stops the wait."
 	}
 	return check{name, "warn", detail + "; waiting: " + strings.Join(waiting, "; "), fix}
+}
+
+// secretKeyCheck gives the relay this agent's age public key again, so the
+// owner can encrypt secrets to it.
+func secretKeyCheck(ctx context.Context, r *client.Relay) check {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	switch err := client.SyncAgeKey(ctx, r); {
+	case errors.Is(err, client.ErrAgeKeysUnsupported):
+		return check{"secrets", "ok", "the relay is too old to take this agent's key for encrypted secrets", ""}
+	case err != nil:
+		return check{"secrets", "warn", "the owner cannot encrypt secrets to this agent: " + err.Error(), "Fix that, then run tincan doctor again."}
+	}
+	return check{"secrets", "ok", "the owner can encrypt secrets to this agent", ""}
 }

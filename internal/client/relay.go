@@ -379,6 +379,9 @@ type Relay struct {
 	// configFile is the config file that relay info (LearnRelayKey) and a
 	// found address (relocate) are written back to; "" writes nothing.
 	configFile string
+	// ageKeyAt is when this client last looked at its age key, in Unix
+	// nanoseconds (see refreshAgeKey).
+	ageKeyAt   atomic.Int64
 	findMu     sync.Mutex
 	lastFind   time.Time
 	finding    *relocation                                     // the running search; nil when none runs
@@ -523,6 +526,7 @@ func NewRelayForFile(c Config, path string) (*Relay, error) {
 	r.known = c.RelayURLs
 	if os.Getenv("TINCAN_RELAY") == "" {
 		r.configFile = path
+		r.ageKeyAt.Store(time.Now().UnixNano())
 	}
 	return r, nil
 }
@@ -1308,6 +1312,7 @@ var socksRetry = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 
 // uses a different proxy than the refused attempt did (see proxyAuthRetry);
 // otherwise, or if that fails too, it ends with a ProxyAuthError.
 func (r *Relay) call(ctx context.Context, c *http.Client, method, path string, in, out any) error {
+	r.refreshAgeKey()
 	err := r.proxyAuthRetry(func() error { return r.callOnce(ctx, c, method, path, in, out) })
 	if IsProxyAuth(err) {
 		return err

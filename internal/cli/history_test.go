@@ -623,6 +623,9 @@ func TestServeLearnsRelayKeyIntoItsOwnConfig(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(map[string]any{"name": c.name, "relay_key": "k-" + c.name, "relay_urls": []string{"http://tincan-relay"}})
 					return
 				}
+				if r.URL.Path == "/v1/agents/self/age-key" {
+					return // sent with the relay info, before serving starts
+				}
 				cancel()
 				http.Error(w, "stopping", http.StatusServiceUnavailable)
 			}))
