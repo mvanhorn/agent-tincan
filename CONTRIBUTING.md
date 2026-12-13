@@ -27,7 +27,7 @@ You do not need Tailscale to run the tests. `internal/testrelay` runs a real rel
 
 First-time contributors: GitHub Actions waits for a maintainer to approve the first CI run, so checks may sit pending for a bit. The Vercel check fails on every fork PR (it needs team authorization) and can be ignored.
 
-Every PR also gets an automated review from Greptile. Its repo-specific rules live in [`greptile.json`](greptile.json). Address its findings or reply explaining why one does not apply.
+Every PR also gets an automated review from Greptile. Its repo-specific rules live in [the Greptile review configuration](.greptile/). Address its findings or reply explaining why one does not apply.
 
 ## Tests
 
