@@ -1,0 +1,38 @@
+{
+  "files": [
+    {
+      "scope": [
+        "internal/relay/**",
+        "internal/identity/**",
+        "internal/policy/**",
+        "internal/wake/**",
+        "internal/history/**",
+        "internal/pass/**",
+        "internal/gateway/**",
+        "extension/**"
+      ],
+      "path": "docs/trust-model.md"
+    },
+    {
+      "scope": [
+        "internal/envelope/**",
+        "internal/relay/**",
+        "internal/client/**"
+      ],
+      "path": "docs/protocol.md"
+    },
+    {
+      "scope": [
+        "internal/t3bridge/**",
+        "internal/cli/t3*.go"
+      ],
+      "path": "docs/trust-model.md"
+    },
+    {
+      "path": "docs/protocol.md",
+      "scope": [
+        "internal/gateway/events*.go"
+      ]
+    }
+  ]
+}
