@@ -1304,8 +1304,11 @@ func TestNoHoldAskToLimitedWebTeammateStaysPut(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	reportWeb(t, m.Client(t, "claude-web"), map[string]any{"site": "claude.ai", "state": envelope.WebAuthenticated, "observed_at": time.Now()})
-	go func() { _, _ = m.Client(t, "claude-web").PollReplies(context.Background(), 0, client.RepliesNone) }()
+	claudeWeb := m.Client(t, "claude-web")
+	reportWeb(t, claudeWeb, map[string]any{"site": "claude.ai", "state": envelope.WebAuthenticated, "observed_at": time.Now()})
+	if _, err := claudeWeb.PollReplies(t.Context(), 0, client.RepliesNone); err != nil {
+		t.Fatal(err)
+	}
 	g := m.JoinGuest(t, guestName, client.GuestInvite{Ask: []string{"chatgpt-web"}, ForSeconds: guestFor, NoHold: true})
 	reportWeb(t, m.Client(t, "chatgpt-web"), map[string]any{"site": "chatgpt.com", "state": envelope.WebLimited, "until": time.Now().Add(time.Hour), "observed_at": time.Now()})
 	req, err := g.Send(t.Context(), "chatgpt-web", "hi", envelope.KindAsk, "", false)
