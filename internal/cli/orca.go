@@ -218,7 +218,7 @@ func (b orcaBridge) incoming(ctx context.Context, chats []orcaChat, id string, r
 	if !ok || (explicit && req.Guest) {
 		return nil
 	}
-	claimHint := fmt.Sprintf("Run tincan orca claim %s --bot %s with your bot's Tincan config, then reply on that same ID. Do not drain the inbox.", id, b.bot)
+	claimHint := fmt.Sprintf("Run tincan orca claim %s --bot %s with your bot's Tincan config. Follow the instructions in the claim output. Do not drain the inbox.", id, b.bot)
 	route := orcaAskKey(id, req.Round)
 	key := route
 	if revision != 0 {
@@ -515,7 +515,7 @@ func orcaCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cmd.Print(forTerminal(cmd.OutOrStdout(), client.FormatRequest(req)))
+			cmd.Print(forTerminal(cmd.OutOrStdout(), client.FormatClaimedRequest(req)))
 			return nil
 		}}
 	doctor := &cobra.Command{Use: "doctor", Short: "Check Orca chat discovery, turn receipt and Tincan settlement separately", Args: cobra.NoArgs,

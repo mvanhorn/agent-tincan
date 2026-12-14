@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"fmt"
 	"net/http"
 	"os"
@@ -21,16 +22,11 @@ const (
 	orcaChatB = "22222222-2222-4222-8222-222222222222"
 )
 
-func TestOrcaBridgeRoutesRealRelayRequests(t *testing.T) {
+func newOrcaBridgeFixture(t *testing.T, mesh *testrelay.Mesh, home string) (orcaBridge, func(string)) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture uses a POSIX executable")
 	}
-	mesh := testrelay.New(t, relay.Config{})
-	now := time.Now()
-	mesh.Store.SetClock(func() time.Time { return now })
-	ctx := t.Context()
-	sender, bot := mesh.Client(t, "muse"), mesh.Client(t, "grokbot")
-	side, home := orcaChatA, orcaChatB
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "orca-cli")
 	config := filepath.Join(dir, "grokbot.json")
@@ -58,12 +54,27 @@ esac
 			t.Fatal(err)
 		}
 	}
-	writeChats(fmt.Sprintf(`{"id":%q,"self":true},{"id":%q,"home":true}`, side, home))
 	state := config + ".orca-" + home
 	if err := os.Mkdir(state, 0700); err != nil {
 		t.Fatal(err)
 	}
-	bridge := orcaBridge{bot: home, relay: bot, host: orcaCLI{bin, home}, state: orcaState(state), links: []string{side}, log: t.Logf}
+	bridge := orcaBridge{bot: home, relay: mesh.Client(t, "grokbot"), host: orcaCLI{bin, home}, state: orcaState(state), log: t.Logf}
+	return bridge, writeChats
+}
+
+func TestOrcaBridgeRoutesRealRelayRequests(t *testing.T) {
+	mesh := testrelay.New(t, relay.Config{})
+	now := time.Now()
+	mesh.Store.SetClock(func() time.Time { return now })
+	ctx := t.Context()
+	sender := mesh.Client(t, "muse")
+	side, home := orcaChatA, orcaChatB
+	bridge, writeChats := newOrcaBridgeFixture(t, mesh, home)
+	bot := bridge.relay
+	bridge.links = []string{side}
+	bin := bridge.host.binary
+	dir := filepath.Dir(bin)
+	writeChats(fmt.Sprintf(`{"id":%q,"self":true},{"id":%q,"home":true}`, side, home))
 	if got, err := bridge.host.caller(ctx); got != side || err != nil {
 		t.Fatalf("caller = %q, %v", got, err)
 	}
@@ -198,6 +209,86 @@ esac
 	checkSends(side, side, side, side)
 	if _, err := bridge.host.caller(ctx); err == nil {
 		t.Fatal("a shell without a self row must not acquire an origin")
+	}
+}
+
+func TestOrcaClaimRendersAndAcknowledgesTaskNotices(t *testing.T) {
+	mesh := testrelay.New(t, relay.Config{})
+	ctx := t.Context()
+	bridge, writeChats := newOrcaBridgeFixture(t, mesh, orcaChatA)
+	writeChats(fmt.Sprintf(`{"id":%q,"home":true,"self":true}`, orcaChatA))
+	admin := mesh.Client(t, "admin")
+	if err := admin.SetKind(ctx, "grokbot", "orca"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.SetTaskHost(ctx, "grokbot", true); err != nil {
+		t.Fatal(err)
+	}
+	const title = "Check fixture booking"
+	task, err := client.AddTask(ctx, mesh.Client(t, "instinct"), false, client.TaskAdd{Title: title, Assignee: "muse"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := mesh.Client(t, "muse")
+	if _, err := worker.Claim(ctx, task.Task.CurrentRequest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worker.Reply(ctx, task.Task.CurrentRequest, "fixture result detail", envelope.StatusAnswered); err != nil {
+		t.Fatal(err)
+	}
+	if queued, err := client.TaskBriefingNow(ctx, admin); err != nil || !queued {
+		t.Fatalf("briefing queued = %v, %v", queued, err)
+	}
+	if err := bridge.tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wakes, err := os.ReadFile(filepath.Join(filepath.Dir(bridge.host.binary), "sends"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(wakes, []byte(title)) || bytes.Contains(wakes, []byte("reply on that same ID")) {
+		t.Fatalf("task notice wake should only direct the chat to its claim: %s", wakes)
+	}
+	pending, err := bridge.relay.Peek(ctx, 0)
+	if err != nil || len(pending.Pending) != 2 {
+		t.Fatalf("expected a notice and a briefing: %+v, %v", pending.Pending, err)
+	}
+	want := map[string]string{
+		"Relay task notice":   fmt.Sprintf("Task #%d %s: muse sent a result.", task.Task.ID, title),
+		"Relay task briefing": "Morning briefing.",
+	}
+	for _, req := range pending.Pending {
+		if !bytes.Contains(wakes, []byte("tincan orca claim "+req.ID)) {
+			t.Fatalf("no Orca wake for %s", req.ID)
+		}
+		var output bytes.Buffer
+		claim := orcaCmd()
+		claim.SetOut(&output)
+		claim.SetArgs([]string{"claim", req.ID, "--bot", bridge.bot, "--orca-bin", bridge.host.binary})
+		if err := claim.ExecuteContext(ctx); err != nil {
+			t.Fatal(err)
+		}
+		heading, _, _ := strings.Cut(output.String(), " "+req.ID)
+		message, ok := want[heading]
+		if !ok {
+			t.Fatalf("unexpected claimed notice: %s", &output)
+		}
+		delete(want, heading)
+		for _, text := range []string{"owner_message (notice request ID " + req.ID + "): " + message, title, "tincan tasks told <notice request IDs>"} {
+			if !strings.Contains(output.String(), text) {
+				t.Errorf("%s missing %q: %s", heading, text, &output)
+			}
+		}
+		_, ownerLine, _ := strings.Cut(output.String(), "owner_message (notice request ID ")
+		noticeID, _, _ := strings.Cut(ownerLine, "):")
+		if noticeID != req.ID {
+			t.Fatalf("owner message did not provide the claimed notice ID: %s", &output)
+		}
+		told := tasksCmd()
+		told.SetArgs([]string{"told", noticeID})
+		if err := told.ExecuteContext(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
