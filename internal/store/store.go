@@ -1447,21 +1447,30 @@ func (s *Store) PendingRequests(ctx context.Context, agent string, limit int) ([
 
 // PendingRequestsFor is PendingRequests of what scope may take.
 func (s *Store) PendingRequestsFor(ctx context.Context, agent string, scope QueueScope, limit int) ([]envelope.Pending, error) {
-	out, err := s.pendingRequests(ctx, agent, scope, "kind = ?", limit)
+	out, err := s.pendingRequests(ctx, agent, scope, "kind = ?", limit, 0)
 	if err != nil {
 		return nil, err
 	}
-	rest, err := s.pendingRequests(ctx, agent, scope, "kind != ?", limit)
+	rest, err := s.pendingRequests(ctx, agent, scope, "kind != ?", limit, 0)
 	return append(out, rest...), err
 }
 
-func (s *Store) pendingRequests(ctx context.Context, agent string, scope QueueScope, kindCond string, limit int) ([]envelope.Pending, error) {
+func (s *Store) PendingPage(ctx context.Context, agent string, limit, offset int) ([]envelope.Pending, error) {
+	return s.pendingRequests(ctx, agent, QueueScope{}, "", limit, offset)
+}
+
+func (s *Store) pendingRequests(ctx context.Context, agent string, scope QueueScope, kindCond string, limit, offset int) ([]envelope.Pending, error) {
 	at := s.now()
 	now := at.UnixMilli()
 	filter, filterArgs := scope.filter(at)
-	args := append(append([]any{agent, string(envelope.StatusQueued), now, now, string(envelope.KindPing)}, filterArgs...), limit)
+	args := []any{agent, string(envelope.StatusQueued), now, now}
+	if kindCond != "" {
+		kindCond = " AND " + kindCond
+		args = append(args, string(envelope.KindPing))
+	}
+	args = append(append(args, filterArgs...), limit, offset)
 	rows, err := s.db.QueryContext(ctx, `SELECT id, from_agent, kind, urgent, updated_at, created_at FROM requests
-		WHERE to_agent = ? AND status = ? AND expires_at > ? AND deliver_after <= ? AND `+kindCond+filter+` ORDER BY urgent DESC, created_at, rowid LIMIT ?`, args...)
+		WHERE to_agent = ? AND status = ? AND expires_at > ? AND deliver_after <= ?`+kindCond+filter+` ORDER BY urgent DESC, created_at, rowid LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1692,6 +1701,19 @@ func (s *Store) replyTx(ctx context.Context, tx *sql.Tx, id, agent string, rep e
 
 // Result is a request with its current status and reply, if any.
 type Result = envelope.Result
+
+// RequestForRouting loads a request for its current target without recording
+// a read or acknowledging a reply. The relay uses it to return routing metadata.
+func (s *Store) RequestForRouting(ctx context.Context, id, target string) (envelope.Request, envelope.Status, error) {
+	req, status, err := s.lookup(ctx, id)
+	if err != nil {
+		return envelope.Request{}, "", err
+	}
+	if req.To != target || (req.WasHeld && !req.Approved) {
+		return envelope.Request{}, "", ErrNotFound
+	}
+	return req, status, nil
+}
 
 // Get returns a request for its sender or its target. When it hands the
 // sender a reply, that reply counts as seen. The sender also gets the

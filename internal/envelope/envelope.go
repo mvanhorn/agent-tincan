@@ -391,6 +391,15 @@ type Pending struct {
 	CreatedAt time.Time `json:"created_at,omitzero"`
 }
 
+// RequestRouting is the target's metadata for routing a request without opening it.
+type RequestRouting struct {
+	Status  Status `json:"status"`
+	Kind    Kind   `json:"kind"`
+	Project string `json:"project,omitempty"`
+	Guest   bool   `json:"guest,omitempty"`
+	Round   int    `json:"round"`
+}
+
 // Held is a claimed ask the agent has not replied to, as the relay reports
 // it on the agent's own calls so the agent handles it before other work.
 type Held struct {

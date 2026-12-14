@@ -23,7 +23,7 @@ import (
 )
 
 func mcpCmd() *cobra.Command {
-	var channel, events, wakeSocket, shareTitle, noProject bool
+	var channel, events, wakeSocket, shareTitle, noProject, exactClaims bool
 	var project string
 	cmd := &cobra.Command{
 		Use:   "mcp",
@@ -124,6 +124,9 @@ exclusive with --channel.`,
 			files := mcpserver.LocalFiles(client.AttachmentDir(cfg))
 			watch := mcpserver.Watch(mcpserver.NewBuildWatch(ownBinary(), Version))
 			var extraOpts []mcpserver.Option
+			if exactClaims {
+				extraOpts = append(extraOpts, mcpserver.ExactClaims())
+			}
 			if t3ThreadID != "" {
 				extraOpts = append(extraOpts, mcpserver.ExtraInstructions(t3ThreadMCPInstructions))
 				if routesPath, ok := t3BridgeRoutesPath(client.ConfigPath(), cfg); ok {
@@ -147,7 +150,7 @@ exclusive with --channel.`,
 				opts := append([]mcpserver.Option{files, watch, mcpserver.WorkerRequest(id)}, extraOpts...)
 				return mcpserver.New(r, Version, opts...).Run(ctx, mcpserver.StdioRecorded(rec))
 			}
-			route, p := pickWake(channel, wakeSocket && !events, claudeSocketFromEnv)
+			route, p := pickWake(channel, wakeSocket && !events && !exactClaims, claudeSocketFromEnv)
 			if route != wakeByChannel {
 				ctx, cancel := context.WithCancel(runCtx)
 				defer cancel()
@@ -184,8 +187,10 @@ exclusive with --channel.`,
 	cmd.Flags().BoolVar(&wakeSocket, "wake-socket", true, "without --channel, wake an idle Claude Code session through its own messaging socket")
 	cmd.Flags().StringVar(&project, "project", "", "the project this session works in, instead of the git repository's directory name")
 	cmd.Flags().BoolVar(&noProject, "no-project", false, "tell the relay no project: this session takes asks naming one only after the fallback")
+	cmd.Flags().BoolVar(&exactClaims, "exact-claims", false, "require an explicit claim by ID instead of draining the inbox (for an Orca routing bridge)")
 	cmd.MarkFlagsMutuallyExclusive("project", "no-project")
 	cmd.MarkFlagsMutuallyExclusive("channel", "events")
+	cmd.MarkFlagsMutuallyExclusive("channel", "exact-claims")
 	return cmd
 }
 
