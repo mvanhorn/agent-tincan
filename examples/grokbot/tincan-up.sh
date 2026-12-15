@@ -42,7 +42,16 @@ CACHE="${TAILSCALE_CACHE:-$HOME/.cache/tailscale}"       # lock and log: local d
 SOCK="${TS_SOCKET:-$CACHE/tailscaled.sock}"              # the same TS_SOCKET tincan reads
 LOG="$CACHE/tailscaled.log"
 TINCAN="${TINCAN:-$BIN/tincan}"
-CONFIG="${TINCAN_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/tincan/client.json}"
+# The saved config is where the client's DefaultConfigPath looks (internal/client/config.go):
+# os.UserConfigDir, which is ~/Library/Application Support on macOS (XDG is ignored there).
+if [ -n "${TINCAN_CONFIG:-}" ]; then
+  CONFIG="$TINCAN_CONFIG"
+elif [ "$(uname -s)" = Darwin ]; then
+  CONFIG="$HOME/Library/Application Support/tincan/client.json"
+else
+  CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/tincan/client.json"
+fi
+shquote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 # config_value KEY prints a string value from the saved tincan config, or nothing.
 # Go writes &, < and > in a JSON string as \u0026, \u003c and \u003e.
 config_value() {
@@ -260,7 +269,7 @@ if [ ! -e "$TINCAN" ]; then
     echo "tincan was missing at $TINCAN: reinstalled it from the relay. Restart the app's tincan MCP server"
   else
     echo "tincan not found at $TINCAN and the relay could not supply it (${why:-no reason given})"
-    echo "install it: curl -fsSL https://agenttincan.com/install.sh | TINCAN_INSTALL_DIR=$(dirname "$TINCAN") sh"
+    echo "install it: curl -fsSL https://agenttincan.com/install.sh | TINCAN_INSTALL_DIR=$(shquote "$(dirname "$TINCAN")") sh"
     exit 1
   fi
 fi

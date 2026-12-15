@@ -163,6 +163,8 @@ curl -fsSL https://raw.githubusercontent.com/mvanhorn/agent-tincan/main/examples
 ~/.local/bin/tincan-up.sh
 ```
 
+If tincan lived in another folder, put `TINCAN_INSTALL_DIR=<folder>` in front of `sh` in the first command and download the script into that folder too. The saved config is the file `TINCAN_CONFIG` names, or the client's default for the OS (`${XDG_CONFIG_HOME:-~/.config}/tincan/client.json`, or `~/Library/Application Support/tincan/client.json` on macOS).
+
 `install.sh` installs the newest stable release from GitHub; set `TINCAN_VERSION=v<relay version>` to match the relay. Then restart the app's tincan MCP server. The config was not lost, so there is nothing to join again.
 
 If your restores keep dropping `~/.local/bin`, keep both files in a folder that does come back, as the [Hark guide](hark.md) does with `/workspace/bin`: install with `TINCAN_INSTALL_DIR=<folder>`, set `TINCAN=<folder>/tincan` as an environment variable for the script, point the MCP server entry at that path, and change the path in the standing instructions' bring-up line to match.

@@ -387,10 +387,12 @@ job keeps that job's terms: an autonomous job stays autonomous. If you run on a 
 such as Grok Bot) and ~/.local/bin/tincan-up.sh exists, run it at the start of
 every turn, before check_inbox, and tell your owner if it exits non-zero. If
 tincan itself is gone after a rebuild (no file at ~/.local/bin/tincan, not just
-a command not found error), reinstall it with
-curl -fsSL https://agenttincan.com/install.sh | sh, run tincan doctor, and tell
-your owner. Never ignore a request: every request you receive ends
-with a reply (answered, failed, or needs_input), never silence. On any wake,
+a command not found error), reinstall it into the folder it was in (the folder
+of the tincan path your MCP server entry runs; ~/.local/bin by default) with
+curl -fsSL https://agenttincan.com/install.sh | TINCAN_INSTALL_DIR=<folder> sh,
+run tincan doctor, and tell your owner. Never ignore a request: every request
+you receive ends with a reply (answered, failed, or needs_input), never
+silence. On any wake,
 run check_inbox first. Claimed work comes before anything else in a turn,
 including your owner's chat; if you can't do it now, reply failed right away
 instead of sitting on the claim. While you hold a claim, every tool result
