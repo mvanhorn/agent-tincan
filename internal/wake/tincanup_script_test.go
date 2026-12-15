@@ -697,8 +697,13 @@ func (h *tincanUpHarness) lostBinary(config string) (name, sum string) {
 	h.write(filepath.Join(h.path, "curl"), fakeCurl, 0o755)
 	h.write(filepath.Join(h.fake, "dist", name), string(body), 0o644)
 	if config != "" {
+		// With no configPath, save where the script looks when neither
+		// TINCAN_CONFIG nor XDG_CONFIG_HOME is set, on the OS it sees.
 		path := h.configPath
-		if path == "" {
+		switch {
+		case path == "" && osName == "darwin":
+			path = filepath.Join(h.home, "Library", "Application Support", "tincan", "client.json")
+		case path == "":
 			path = filepath.Join(h.home, ".config", "tincan", "client.json")
 		}
 		h.write(path, config, 0o600)
@@ -952,6 +957,21 @@ func TestTincanUpConfigLocation(t *testing.T) {
 				t.Fatalf("exit %d, want 6\n%s", r.code, r.out)
 			}
 		})
+		// The helper's own default must be where the script looks on the OS it
+		// sees, so these tests need no explicit path to find the saved relay.
+		t.Run(osName+" default", func(t *testing.T) {
+			h := newTincanUpHarness(t)
+			h.fakeUname(osName)
+			name, sum := h.lostBinary(lostBinaryConfig)
+			h.manifest(name, sum)
+			r := h.run("TS_MODE=managed", "START_RELAY=0")
+			if r.code != 6 {
+				t.Fatalf("exit %d, want 6\n%s", r.code, r.out)
+			}
+			if argv := h.argv("curl.argv"); !slices.Contains(argv, "http://tincan-relay/v1/dist/"+name) {
+				t.Errorf("curl was not asked for the saved relay's build: %q", argv)
+			}
+		})
 	}
 	t.Run("Linux XDG_CONFIG_HOME", func(t *testing.T) {
 		h := newTincanUpHarness(t)
@@ -978,8 +998,12 @@ func TestTincanUpRepairCommandSurvivesOddFolders(t *testing.T) {
 			if r.code != 1 {
 				t.Fatalf("exit %d, want 1\n%s", r.code, r.out)
 			}
+			// Exit 1 must come from the relay having no build, not a missing config.
+			if strings.Contains(r.out, "no relay saved in") {
+				t.Fatalf("config was not found, so the relay was never asked:\n%s", r.out)
+			}
 			var cmd string
-			for _, l := range strings.Split(r.out, "\n") {
+			for l := range strings.SplitSeq(r.out, "\n") {
 				if rest, ok := strings.CutPrefix(l, "install it: "); ok {
 					cmd = rest
 				}
