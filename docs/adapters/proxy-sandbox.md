@@ -64,7 +64,7 @@ restarts and rotating proxy passwords all kill it, and nothing notices
 until a teammate's request sits unanswered. MCP Events over stdio
 (`tincan mcp --events`, protocol 2026-07-28) gives a proxy sandbox wake
 without webhooks or inbound connections. A small client speaks to it;
-[`examples/muse/tincan_events_client.py`](../../examples/muse/tincan_events_client.py)
+[`examples/proxy-sandbox/tincan_events_client.py`](../../examples/proxy-sandbox/tincan_events_client.py)
 is a stdlib-only one to copy into the sandbox home (it survives VM
 replacement; processes do not). It never prints proxy credentials or
 relay keys, and rewrites the proxy env port to the tunnel proxy (3130).
