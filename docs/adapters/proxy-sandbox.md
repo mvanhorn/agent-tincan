@@ -81,9 +81,11 @@ Three layers, each covering the others' failure modes:
    `tincan_events_client.py stream --state <file>` holds
    `events/stream` and exits on the first new event, which starts a
    turn the same way `tincan wait` exiting does. It claims nothing.
-   Note the stream replays old events regardless of the cursor
-   parameter, so the client skips events at or below the saved poll
-   cursors. Proxy rotation or VM replacement kills it; layer 1 and 3
+   Note event cursors index a per-process ring and restart with every
+   `tincan mcp` invocation, so never save and reuse them across
+   processes. The client dedupes by event identity (name + request id
+   + timestamp) in a saved seen-set, and the stream skips replayed
+   events already in that set. Proxy rotation or VM replacement kills it; layer 1 and 3
    restart it.
 3. **Verifier (slow).** A 30-minute scheduled check confirms the hook
    is still enabled and polling, drains the inbox, and restarts the
@@ -109,7 +111,7 @@ The client passes `TINCAN_SESSION` through and records
 gotcha, verified live: **reply events are session-scoped**. An
 agent-level `events/poll` or stream never sees a reply addressed to a
 session, so the hook must also poll once per chat session with a
-waiting route (separate cursor state per session) and merge the
+waiting route (separate seen-set state per session) and merge the
 events. The wake worker then dispatches routed replies to the asking
 chat, which fetches with `--session <chat-id> tool get_reply`; the
 main chat stays quiet. Unsolicited inbound defaults to the main chat.

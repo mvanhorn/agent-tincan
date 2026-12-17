@@ -2,7 +2,8 @@
 """MCP Events client for Agent Tincan in a proxy sandbox (e.g. Muse).
 
 Speaks JSON-RPC over stdio to `tincan mcp --events`. No webhook, no
-inbound connection: poll is one-shot with saved cursors, stream holds
+inbound connection: poll is one-shot deduped by a saved seen-set (event
+cursors are per-MCP-process, never reuse them across invocations), stream holds
 events/stream and exits on the first event so the runtime can wake an
 agent. Metadata only; request bodies are read later with check_inbox.
 
@@ -27,6 +28,7 @@ Exit codes: 0 ok/event, 2 stream heartbeat timeout, 1 error.
 Never prints proxy credentials or relay keys.
 """
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -56,35 +58,46 @@ def proxy_env():
 
 
 class Mcp:
-    def __init__(self, session=""):
+    def __init__(self, session="main"):
         binary = os.environ.get(
             "TINCAN_BIN", os.path.expanduser("~/.local/bin/tincan"))
         env = proxy_env()
-        if session:
-            env["TINCAN_SESSION"] = session
+        # Unset session makes tincan mint a fresh one per process, which
+        # hides replies from later invocations; default to a stable one.
+        env["TINCAN_SESSION"] = session or "main"
         self.proc = subprocess.Popen(
             [binary, "mcp", "--events"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, env=env)
+            stderr=subprocess.PIPE, env=env)
+        self.buf = b""
         self.next_id = 1
         self.notifications = []
 
     def send(self, obj):
-        self.proc.stdin.write(json.dumps(obj) + "\n")
+        self.proc.stdin.write((json.dumps(obj) + "\n").encode())
         self.proc.stdin.flush()
 
     def read_line(self, timeout):
+        # Raw fd reads with our own line buffer: buffered text IO can hold
+        # a complete line that select() cannot see.
         end = time.time() + timeout
-        while time.time() < end:
+        while True:
+            if b"\n" in self.buf:
+                line, self.buf = self.buf.split(b"\n", 1)
+                if line.strip():
+                    return json.loads(line)
+                continue
+            remaining = end - time.time()
+            if remaining <= 0:
+                raise TimeoutError("timed out waiting for tincan mcp")
             ready, _, _ = select.select(
-                [self.proc.stdout], [], [], max(0.0, end - time.time()))
+                [self.proc.stdout], [], [], remaining)
             if ready:
-                line = self.proc.stdout.readline()
-                if not line:
+                chunk = os.read(self.proc.stdout.fileno(), 65536)
+                if not chunk:
                     raise RuntimeError("tincan mcp closed stdout: " +
-                                       self.proc.stderr.read()[:400])
-                return json.loads(line)
-        raise TimeoutError("timed out waiting for tincan mcp")
+                                       self.proc.stderr.read()[:400].decode(errors="replace"))
+                self.buf += chunk
 
     def request(self, method, params=None, timeout=20):
         rid = self.next_id
@@ -103,7 +116,7 @@ class Mcp:
         result = self.request("initialize", {
             "protocolVersion": PROTOCOL,
             "capabilities": {},
-            "clientInfo": {"name": "muse-tincan-events", "version": "0.2.0"},
+            "clientInfo": {"name": "muse-tincan-events", "version": "0.3.0"},
         })
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         return result
@@ -126,33 +139,41 @@ def load_state(path):
 
 def save_state(path, state):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = f"{path}.tmp.{os.getpid()}"
     with open(tmp, "w") as f:
         json.dump(state, f, indent=2)
         f.write("\n")
     os.replace(tmp, path)
 
 
+def event_key(name, event):
+    data = event.get("data", event) if isinstance(event, dict) else {}
+    return "|".join([name, str(data.get("request_id", "")),
+                     str(data.get("replied_at") or data.get("queued_at")
+                         or data.get("status", ""))])
+
+
 def cmd_poll(args):
     state = load_state(args.state)
-    cursors = state.setdefault("cursors", {})
+    seen = state.setdefault("seen", [])
     mcp = Mcp(session=args.session or os.environ.get('TINCAN_SESSION',''))
     found = []
     try:
         mcp.initialize()
         for name in EVENTS:
-            params = {"name": name}
-            if cursors.get(name):
-                params["cursor"] = cursors[name]
-            result = mcp.request("events/poll", params)
+            # No cursor: cursors index a per-process ring and restart
+            # every invocation. Dedupe by event identity instead.
+            result = mcp.request("events/poll", {"name": name})
             for event in result.get("events", []):
-                found.append({"name": name, "event": event})
-            if result.get("nextCursor"):
-                cursors[name] = result["nextCursor"]
+                key = event_key(name, event)
+                if key not in seen:
+                    seen.append(key)
+                    found.append({"name": name, "event": event})
             if result.get("truncated"):
                 found.append({"name": name, "event": {"truncated": True}})
     finally:
         mcp.close()
+    state["seen"] = seen[-500:]
     if not args.dry_run:
         state["last_poll_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         save_state(args.state, state)
@@ -162,9 +183,9 @@ def cmd_poll(args):
 
 
 def cmd_stream(args):
-    cursors = {}
+    seen = set()
     if args.state:
-        cursors = load_state(args.state).get("cursors", {})
+        seen = set(load_state(args.state).get("seen", []))
     mcp = Mcp(session=args.session or os.environ.get('TINCAN_SESSION',''))
     try:
         mcp.initialize()
@@ -172,8 +193,6 @@ def cmd_stream(args):
             rid = mcp.next_id
             mcp.next_id += 1
             params = {"name": name}
-            if cursors.get(name):
-                params["cursor"] = cursors[name]
             mcp.send({"jsonrpc": "2.0", "id": rid, "method": "events/stream",
                       "params": params})
         deadline = time.time() + args.timeout if args.timeout else None
@@ -199,15 +218,9 @@ def cmd_stream(args):
             if method == "notifications/events/event":
                 params = msg.get("params", {})
                 # Stream replays from the start; skip events the poll
-                # cursor has already consumed.
-                seen = cursors.get(params.get("name", ""), "")
-                cur = params.get("cursor", "")
-                def num(c):
-                    try:
-                        return int(str(c).split("_", 1)[1])
-                    except Exception:
-                        return -1
-                if seen and num(cur) <= num(seen):
+                # seen-set has already consumed.
+                if event_key(params.get("name", ""),
+                             params.get("event", params)) in seen:
                     last_beat = time.time()
                     continue
                 print(json.dumps({"stream": "event", "params": params}))
@@ -229,15 +242,18 @@ def routes_path(args):
 
 
 def record_route(path, request_id, session, to):
-    routes = load_state(path)
-    if not isinstance(routes, dict):
-        routes = {}
-    routes[request_id] = {
-        "chat_id": session, "to": to,
-        "asked_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "status": "waiting",
-    }
-    save_state(path, routes)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        routes = load_state(path)
+        if not isinstance(routes, dict):
+            routes = {}
+        routes[request_id] = {
+            "chat_id": session, "to": to,
+            "asked_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "status": "waiting",
+        }
+        save_state(path, routes)
 
 
 def cmd_tool(args):
@@ -253,7 +269,7 @@ def cmd_tool(args):
             text = " ".join(
                 c.get("text", "") for c in result.get("content", [])
                 if isinstance(c, dict))
-            match = re.search(r"[Rr]equest id ([0-9a-f]{16,})", text)
+            match = re.search(r"[Rr]equest(?: id)?[: ]+([0-9a-f]{16,})", text)
             if match:
                 record_route(routes_path(args), match.group(1), session,
                              str(arguments.get("to", "")))
