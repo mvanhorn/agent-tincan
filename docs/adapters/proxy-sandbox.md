@@ -56,3 +56,77 @@ In `wake.json` set `{ "muse": { "method": "wait" } }` so teammates see how Muse 
 ## Hold time
 
 The relay holds each poll for 25 seconds, under the 30 seconds confirmed to survive Muse's tunnel proxy.
+
+## Wake with MCP Events (preferred over a background wait)
+
+A background `tincan wait` dies silently: VM replacement, runtime
+restarts and rotating proxy passwords all kill it, and nothing notices
+until a teammate's request sits unanswered. MCP Events over stdio
+(`tincan mcp --events`, protocol 2026-07-28) gives a proxy sandbox wake
+without webhooks or inbound connections. A small client speaks to it;
+[`examples/muse/tincan_events_client.py`](../../examples/muse/tincan_events_client.py)
+is a stdlib-only one to copy into the sandbox home (it survives VM
+replacement; processes do not). It never prints proxy credentials or
+relay keys, and rewrites the proxy env port to the tunnel proxy (3130).
+
+Three layers, each covering the others' failure modes:
+
+1. **Hook poll (reliable).** A scheduled hook runs
+   `tincan_events_client.py poll --state <file>` every 60 seconds.
+   Cursors persist in the state file, so events that arrive while the
+   sandbox is down replay on the next poll; truncated results are
+   wake-worthy. The hook wakes an agent only when events are waiting,
+   and the payload is metadata only (counts, request ids, senders).
+2. **Stream fast path (instant).** A background
+   `tincan_events_client.py stream --state <file>` holds
+   `events/stream` and exits on the first new event, which starts a
+   turn the same way `tincan wait` exiting does. It claims nothing.
+   Note the stream replays old events regardless of the cursor
+   parameter, so the client skips events at or below the saved poll
+   cursors. Proxy rotation or VM replacement kills it; layer 1 and 3
+   restart it.
+3. **Verifier (slow).** A 30-minute scheduled check confirms the hook
+   is still enabled and polling, drains the inbox, and restarts the
+   stream if absent. This catches the silent failure the other layers
+   cannot see: the hook itself being disabled.
+
+The wake worker drains with `check_inbox` (replies first), repeats
+until empty, and restarts the stream. Delivery never depends on wake:
+requests queue on the relay either way.
+
+### Reply routing to the asking chat
+
+Muse has a main chat plus side chats, each with its own id, like
+Claude Code windows. Session routing maps directly: ask with the chat
+id as the session, and the reply goes only to that session.
+
+```bash
+tincan_events_client.py --session <chat-id> tool ask '{"to":"hermes","message":"..."}'
+```
+
+The client passes `TINCAN_SESSION` through and records
+`request_id -> chat_id` in `routes.json` beside the script. One
+gotcha, verified live: **reply events are session-scoped**. An
+agent-level `events/poll` or stream never sees a reply addressed to a
+session, so the hook must also poll once per chat session with a
+waiting route (separate cursor state per session) and merge the
+events. The wake worker then dispatches routed replies to the asking
+chat, which fetches with `--session <chat-id> tool get_reply`; the
+main chat stays quiet. Unsolicited inbound defaults to the main chat.
+A test ping must be a fresh ask: asking a teammate to ping back inside
+your own request chain is refused with HTTP 409.
+
+### Holds
+
+Requests that are consequential, public-facing, spending, deleting or
+unclear are held for the owner instead of answered: record the hold
+(request id, sender, arrival, decision needed) in a holds file the
+wake worker and verifier read before replying, report it with a
+one-tap approve/decline choice, and leave it unanswered until the
+owner decides, even if it reappears. Long work sends `progress` first
+(it renews the claim lease); a missing detail is a `needs_input`
+reply, not a guess.
+
+Verified live on Muse 2026-12-17 against a 0.36.0 relay: hook wake,
+stream exit on inbound request, reply, stream restart, and a routed
+reply landing in the asking side chat with the main chat untouched.
