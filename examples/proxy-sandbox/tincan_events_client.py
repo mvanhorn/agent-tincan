@@ -148,9 +148,13 @@ def save_state(path, state):
 
 def event_key(name, event):
     data = event.get("data", event) if isinstance(event, dict) else {}
+    # updated_at distinguishes clarification rounds; rev distinguishes
+    # requeues of the same request (queued_at stays the original send).
     return "|".join([name, str(data.get("request_id", "")),
-                     str(data.get("replied_at") or data.get("queued_at")
-                         or data.get("status", ""))])
+                     str(data.get("replied_at") or data.get("updated_at")
+                         or data.get("queued_at")
+                         or data.get("status", "")),
+                     str(data.get("rev", ""))])
 
 
 def cmd_poll(args):
@@ -192,7 +196,10 @@ def cmd_stream(args):
         for name in EVENTS:
             rid = mcp.next_id
             mcp.next_id += 1
-            params = {"name": name}
+            # c_0 replays this process's ring from the start, so events
+            # ingested between subscriptions are not skipped. The
+            # seen-set suppresses ones poll already consumed.
+            params = {"name": name, "cursor": "c_0"}
             mcp.send({"jsonrpc": "2.0", "id": rid, "method": "events/stream",
                       "params": params})
         deadline = time.time() + args.timeout if args.timeout else None

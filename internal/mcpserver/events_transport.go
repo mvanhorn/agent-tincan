@@ -206,7 +206,7 @@ func (r *stdioEventRing) ingest(w client.Waiting) {
 		if queuedAt.IsZero() {
 			queuedAt = now
 		}
-		data := BuildInboxRequestData(p.ID, p.From, string(p.Kind), p.Urgent, queuedCount, queuedAt)
+		data := BuildInboxRequestData(p.ID, p.From, string(p.Kind), p.Urgent, queuedCount, queuedAt, p.Rev)
 		r.appendLocked(EventRecord{
 			EventID:   NewEventID("evt_"),
 			Name:      EventInboxRequest,
