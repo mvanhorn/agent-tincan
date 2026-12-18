@@ -68,7 +68,7 @@ class Mcp:
         self.proc = subprocess.Popen(
             [binary, "mcp", "--events"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, env=env)
+            stderr=subprocess.DEVNULL, env=env)  # undrained pipe would block tincan's peek logger
         self.buf = b""
         self.next_id = 1
         self.notifications = []
@@ -96,7 +96,7 @@ class Mcp:
                 chunk = os.read(self.proc.stdout.fileno(), 65536)
                 if not chunk:
                     raise RuntimeError("tincan mcp closed stdout: " +
-                                       self.proc.stderr.read()[:400].decode(errors="replace"))
+"see tincan doctor")
                 self.buf += chunk
 
     def request(self, method, params=None, timeout=20):
@@ -276,12 +276,13 @@ def cmd_tool(args):
             text = " ".join(
                 c.get("text", "") for c in result.get("content", [])
                 if isinstance(c, dict))
-            match = re.search(r"[Rr]equest(?: id)?[: ]+([0-9a-f]{16,})", text)
-            if match:
-                record_route(routes_path(args), match.group(1), session,
+            ids = list(dict.fromkeys(re.findall(
+                r"[Rr]equest(?: id)?[: ]+([0-9a-f]{16,})", text)))
+            for rid in ids:  # grouped asks create one request per teammate
+                record_route(routes_path(args), rid, session,
                              str(arguments.get("to", "")))
-                result["route"] = {"request_id": match.group(1),
-                                   "chat_id": session}
+            if ids:
+                result["route"] = {"request_ids": ids, "chat_id": session}
         print(json.dumps(result))
         return 0
     finally:
