@@ -312,10 +312,17 @@ def cmd_tool(args):
             text = " ".join(c.get("text", "") for c in result.get("content", [])
                             if isinstance(c, dict))
             rid = str(arguments.get("request_id", ""))
-            # Delete only on explicit finality. Open-state renderings
-            # vary (held, claimed with progress), and a wrong delete
-            # drops the reply wake for that chat.
-            if rid and re.search(r"replied \((answered|failed|declined)\):|ended: (answered|failed|declined|cancelled|expired)", text):
+            # Delete only on the status header FormatResult writes, at
+            # the start of a line: "<from> replied (<status>):" for a
+            # final reply, "Request <id> to <to> ended: <status>" for an
+            # ended request. Bodies (progress notes, clarification
+            # questions, relay notes) can quote the same words inline
+            # and must not end the route.
+            if rid and re.search(
+                    r"(?m)^[a-z0-9][a-z0-9-]{0,31} replied \((answered|failed|declined)\):$"
+                    r"|^Request " + re.escape(rid) + r" to [a-z0-9][a-z0-9-]{0,31}"
+                    r" ended: (answered|failed|declined|cancelled|expired)$",
+                    text):
                 path = routes_path(args)
                 with open(path + ".lock", "w") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
