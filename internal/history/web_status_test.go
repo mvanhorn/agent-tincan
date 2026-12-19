@@ -9,6 +9,9 @@ import (
 	"github.com/mvanhorn/agent-tincan/internal/envelope"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -59,12 +62,18 @@ func TestWebAuthenticationObservations(t *testing.T) {
 
 func TestOldExtensionProbeDoesNotClear(t *testing.T) {
 	c := &authChannel{code: "bad_request"}
-	w := &WebAgent{Site: SourceChatGPT, Native: &Client{Channel: c}, Log: &bytes.Buffer{}}
+	var logs bytes.Buffer
+	w := &WebAgent{Site: SourceChatGPT, Native: &Client{Channel: c}, Log: &logs}
 	w.observeAuth(ErrNotLoggedIn)
 	w.probeSession(t.Context())
 	w.probeSession(t.Context())
-	if !w.auth.probeUnsupported || len(c.calls) != 1 || w.auth.latest.State != "signed_out" {
-		t.Fatalf("old extension: %+v", w.auth.latest)
+	// One session probe, then one host status read for the notice; the
+	// second probe goes nowhere.
+	if !w.auth.probeUnsupported || !slices.Equal(c.calls, []Op{w.site().op(opSession), OpHostStatus}) || w.auth.latest.State != "signed_out" {
+		t.Fatalf("old extension: %+v calls %v", w.auth.latest, c.calls)
+	}
+	if strings.Count(logs.String(), "session probes unavailable") != 1 || !strings.Contains(logs.String(), "version unknown, this tincan expects "+ExtensionVersion) {
+		t.Fatalf("notice: %s", &logs)
 	}
 }
 
@@ -171,5 +180,57 @@ func TestIndeterminateProbeDoesNotClear(t *testing.T) {
 	w.probeSession(t.Context())
 	if w.auth.latest.State != "signed_out" {
 		t.Fatal("indeterminate probe cleared sign-out")
+	}
+}
+
+func TestExtensionVersionMatchesManifest(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "extension", "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.Version != ExtensionVersion {
+		t.Fatalf("extension/manifest.json version %q, ExtensionVersion %q: bump them together", m.Version, ExtensionVersion)
+	}
+}
+
+func TestSessionProbeNotice(t *testing.T) {
+	for _, tc := range []struct {
+		installed, want, notWant string
+	}{
+		{"", "installed Chrome extension version unknown, this tincan expects 0.8.1", "upgrade the extension"},
+		{"0.8.0", "installed Chrome extension is 0.8.0, this tincan expects 0.8.1, so upgrade the extension", "will not help"},
+		{"0.8.1", "installed Chrome extension is 0.8.1 and this tincan expects 0.8.1, so an upgrade will not help", "upgrade the extension"},
+		{"0.9", "installed Chrome extension is 0.9 and this tincan expects 0.8.1", "upgrade the extension"},
+	} {
+		got := sessionProbeNotice(tc.installed, "0.8.1")
+		if !strings.Contains(got, tc.want) || strings.Contains(got, tc.notWant) || !strings.HasSuffix(got, "traffic detection remains active") {
+			t.Errorf("sessionProbeNotice(%q) = %q", tc.installed, got)
+		}
+	}
+}
+
+func TestExtensionVersionOlder(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{"0.8.0", "0.8.1", true},
+		{"0.8", "0.8.1", true},
+		{"0.8.1", "0.8.1", false},
+		{"0.8.1", "0.8", false},
+		{"0.10.0", "0.9.9", false},
+		{"0.9.9", "0.10.0", true},
+		{"x", "0.8.1", false},
+		{"0.8.0", "", false},
+	} {
+		if got := extensionVersionOlder(tc.a, tc.b); got != tc.want {
+			t.Errorf("extensionVersionOlder(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
 	}
 }

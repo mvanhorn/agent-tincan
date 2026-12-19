@@ -1132,6 +1132,17 @@ test('perplexity new chat: opens www.perplexity.ai in a background tab, types in
   assert.deepEqual(fc.log.removed, [100]);
 });
 
+test('perplexity composer: the Lexical editor matches by data-lexical-editor whatever its localized aria-label', () => {
+  for (const label of ['Ask anything…', 'Fråga vad som helst…', 'Skriv / för sökningslägen']) {
+    const doc = parseHTML(`<main><div aria-label="${label}" contenteditable="true" role="textbox" data-lexical-editor="true" class="composer-editable"></div></main>`);
+    const hits = SELECTORS.perplexity.composer.filter((sel) => doc.querySelector(sel));
+    assert.deepEqual(hits, ['div[contenteditable="true"][data-lexical-editor="true"]'], label);
+  }
+  // A Lexical editor that is not editable is not a composer.
+  const ro = parseHTML('<main><div contenteditable="false" data-lexical-editor="true"></div></main>');
+  assert.equal(SELECTORS.perplexity.composer.some((sel) => ro.querySelector(sel)), false);
+});
+
 test('perplexity startup dialogs: Maybe later on the promo and Decline optional on the cookie banner, before typing; nothing else clicked', async () => {
   const dialogs = [
     { within: '[role="dialog"]', buttons: ['Get started', 'Maybe later'] },

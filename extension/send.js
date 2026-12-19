@@ -158,7 +158,9 @@ export const SELECTORS = Object.freeze({
     login: ['a[href*="accounts.google.com/ServiceLogin"]', 'a[href*="accounts.google.com/v3/signin"]'],
     loginPaths: [],
   }),
-  // Perplexity's composer is the contenteditable #ask-input; text lands
+  // Perplexity's composer was the contenteditable #ask-input; the current
+  // page renders a Lexical editor with no id and a localized aria-label, so
+  // data-lexical-editor is the last, label-independent fallback. Text lands
   // through execCommand insertText (synthetic key events do not), and a
   // visible Submit button then appears enabled (both checked live). Enter
   // submits when no button is found. A signed-out page still offers
@@ -168,7 +170,7 @@ export const SELECTORS = Object.freeze({
   // is never clicked) and a cookie banner ("Decline optional" keeps
   // optional cookies off).
   perplexity: Object.freeze({
-    composer: ['div#ask-input[contenteditable="true"]', '#ask-input[contenteditable="true"]', 'textarea#ask-input'],
+    composer: ['div#ask-input[contenteditable="true"]', '#ask-input[contenteditable="true"]', 'textarea#ask-input', 'div[contenteditable="true"][data-lexical-editor="true"]'],
     send: ['button[aria-label="Submit"]', 'button[data-testid="submit-button"]', 'button[aria-label*="Submit" i]'],
     stop: ['button[aria-label*="Stop" i]', 'button[data-testid="stop-generating-response-button"]'],
     streaming: [],

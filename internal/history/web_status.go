@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,6 +14,11 @@ import (
 )
 
 const webProbeInterval = 2 * time.Minute
+
+// ExtensionVersion is the Chrome extension version this build ships in
+// extension/manifest.json (TestExtensionVersionMatchesManifest keeps
+// them equal). Bump both together whenever extension/ changes.
+const ExtensionVersion = "0.8.1"
 
 type webAuthState struct {
 	mu                sync.Mutex
@@ -187,13 +194,74 @@ func (w *WebAgent) sessionError(ctx context.Context) error {
 	_, err := w.Native.Request(ctx, w.site().op(opSession), OpArgs{})
 	if errors.Is(err, ErrRejected) {
 		w.auth.mu.Lock()
-		if !w.auth.probeUnsupported {
-			w.logf("session probes unavailable; upgrade the Chrome extension; traffic detection remains active")
-		}
+		first := !w.auth.probeUnsupported
 		w.auth.probeUnsupported = true
 		w.auth.mu.Unlock()
+		if first {
+			installed := ""
+			if st, serr := w.Native.ExtensionStatus(ctx); serr == nil && st.Hello {
+				installed = st.Version
+			}
+			w.logf("%s", sessionProbeNotice(installed, ExtensionVersion))
+		}
 	}
 	return err
+}
+
+// sessionProbeNotice is the log line for a rejected session probe. It
+// names the installed and expected extension versions, and asks for an
+// upgrade only when the installed one is older, so a user on the current
+// build is not sent to reinstall the same version.
+func sessionProbeNotice(installed, expected string) string {
+	const tail = "; traffic detection remains active"
+	switch {
+	case installed == "":
+		return "session probes unavailable; installed Chrome extension version unknown, this tincan expects " + expected + tail
+	case extensionVersionOlder(installed, expected):
+		return "session probes unavailable; installed Chrome extension is " + installed + ", this tincan expects " + expected + ", so upgrade the extension" + tail
+	default:
+		return "session probes unavailable; installed Chrome extension is " + installed + " and this tincan expects " + expected + ", so an upgrade will not help" + tail
+	}
+}
+
+// extensionVersionOlder reports whether Chrome extension version a is
+// older than b. Versions are dot-separated integers; a missing part is 0.
+// An unparsable version is never called older.
+func extensionVersionOlder(a, b string) bool {
+	x, ok := parseExtensionVersion(a)
+	if !ok {
+		return false
+	}
+	y, ok := parseExtensionVersion(b)
+	if !ok {
+		return false
+	}
+	for i := range max(len(x), len(y)) {
+		var p, q int
+		if i < len(x) {
+			p = x[i]
+		}
+		if i < len(y) {
+			q = y[i]
+		}
+		if p != q {
+			return p < q
+		}
+	}
+	return false
+}
+
+func parseExtensionVersion(v string) ([]int, bool) {
+	parts := strings.Split(v, ".")
+	nums := make([]int, len(parts))
+	for i, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return nil, false
+		}
+		nums[i] = n
+	}
+	return nums, true
 }
 
 // authRequest observes failures before callers convert or swallow them.
