@@ -157,10 +157,20 @@ def event_key(name, event):
                      str(data.get("rev", ""))])
 
 
+def revless_inbox_key(key):
+    # Older relays leave rev zero or absent, so the key cannot tell a
+    # requeue from the first send of the same request.
+    return (key.startswith("inbox.request|")
+            and key.rsplit("|", 1)[1] in ("", "0"))
+
+
 def cmd_poll(args):
     state = load_state(args.state)
     seen = state.setdefault("seen", [])
     pending = state.setdefault("pending", [])
+    # State from an older client may hold rev-less inbox keys in seen;
+    # they cannot prove a wake was consumed, so drop them.
+    seen[:] = [k for k in seen if not revless_inbox_key(k)]
     mcp = Mcp(session=args.session or os.environ.get('TINCAN_SESSION',''))
     found = []
     current = set()
@@ -186,7 +196,9 @@ def cmd_poll(args):
     for key in list(pending):
         if key not in current:
             pending.remove(key)
-            if key not in seen:
+            # A rev-less inbox key must never retire to seen: the same
+            # key returns when a claim lapses, and that requeue must wake.
+            if key not in seen and not revless_inbox_key(key):
                 seen.append(key)
     state["seen"] = seen[-500:]
     state["pending"] = pending[-500:]
@@ -201,7 +213,8 @@ def cmd_poll(args):
 def cmd_stream(args):
     seen = set()
     if args.state:
-        seen = set(load_state(args.state).get("seen", []))
+        seen = {k for k in load_state(args.state).get("seen", [])
+                if not revless_inbox_key(k)}
     mcp = Mcp(session=args.session or os.environ.get('TINCAN_SESSION',''))
     try:
         mcp.initialize()
@@ -299,7 +312,10 @@ def cmd_tool(args):
             text = " ".join(c.get("text", "") for c in result.get("content", [])
                             if isinstance(c, dict))
             rid = str(arguments.get("request_id", ""))
-            if rid and not re.search(r"No reply yet|needs more information|needs_input|status (queued|claimed|held|waiting)", text):
+            # Delete only on explicit finality. Open-state renderings
+            # vary (held, claimed with progress), and a wrong delete
+            # drops the reply wake for that chat.
+            if rid and re.search(r"replied \((answered|failed|declined)\):|ended: (answered|failed|declined|cancelled|expired)", text):
                 path = routes_path(args)
                 with open(path + ".lock", "w") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
