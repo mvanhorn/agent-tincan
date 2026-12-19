@@ -531,7 +531,7 @@ func (h *EventHub) enqueueInboxRequest(ctx context.Context, req envelope.Request
 			queuedCount = n
 		}
 	}
-	data := mcpserver.BuildInboxRequestData(req.ID, req.From, kind, req.Urgent, queuedCount, queuedAt)
+	data := mcpserver.BuildInboxRequestData(req.ID, req.From, kind, req.Urgent, queuedCount, queuedAt, 0) // gateway requests carry no queue rev
 	h.appendAndBroadcast(ctx, req.To, mcpserver.EventRecord{
 		EventID:   newEventID("evt_"),
 		Name:      EventInboxRequest,
