@@ -73,8 +73,8 @@ Three layers, each covering the others' failure modes:
 
 1. **Hook poll (reliable).** A scheduled hook runs
    `tincan_events_client.py poll --state <file>` every 60 seconds.
-   Cursors persist in the state file, so events that arrive while the
-   sandbox is down replay on the next poll; truncated results are
+   Seen and pending event identities persist in the state file, so events that arrive while the
+   sandbox is down are still waiting on the next poll, which reads current pending work, not event history; truncated results are
    wake-worthy. The hook wakes an agent only when events are waiting,
    and the payload is metadata only (counts, request ids, senders).
 2. **Stream fast path (instant).** A background

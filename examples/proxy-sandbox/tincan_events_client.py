@@ -160,8 +160,10 @@ def event_key(name, event):
 def cmd_poll(args):
     state = load_state(args.state)
     seen = state.setdefault("seen", [])
+    pending = state.setdefault("pending", [])
     mcp = Mcp(session=args.session or os.environ.get('TINCAN_SESSION',''))
     found = []
+    current = set()
     try:
         mcp.initialize()
         for name in EVENTS:
@@ -170,14 +172,24 @@ def cmd_poll(args):
             result = mcp.request("events/poll", {"name": name})
             for event in result.get("events", []):
                 key = event_key(name, event)
+                current.add(key)
                 if key not in seen:
-                    seen.append(key)
+                    # Pending, not seen: repeat the wake until the event
+                    # leaves the waiting set, so a dropped wake retries.
+                    if key not in pending:
+                        pending.append(key)
                     found.append({"name": name, "event": event})
             if result.get("truncated"):
                 found.append({"name": name, "event": {"truncated": True}})
     finally:
         mcp.close()
+    for key in list(pending):
+        if key not in current:
+            pending.remove(key)
+            if key not in seen:
+                seen.append(key)
     state["seen"] = seen[-500:]
+    state["pending"] = pending[-500:]
     if not args.dry_run:
         state["last_poll_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         save_state(args.state, state)
@@ -283,6 +295,18 @@ def cmd_tool(args):
                              str(arguments.get("to", "")))
             if ids:
                 result["route"] = {"request_ids": ids, "chat_id": session}
+        if args.name == "get_reply" and not result.get("isError"):
+            text = " ".join(c.get("text", "") for c in result.get("content", [])
+                            if isinstance(c, dict))
+            rid = str(arguments.get("request_id", ""))
+            if rid and not re.search(r"needs_input|still (queued|claimed|waiting)", text):
+                path = routes_path(args)
+                with open(path + ".lock", "w") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    routes = load_state(path)
+                    if isinstance(routes, dict) and rid in routes:
+                        del routes[rid]
+                        save_state(path, routes)
         print(json.dumps(result))
         return 0
     finally:
@@ -303,7 +327,7 @@ def main():
     p.add_argument("--state", required=True)
     p.add_argument("--dry-run", action="store_true")
     s = sub.add_parser("stream")
-    s.add_argument("--timeout", type=int, default=0)
+    s.add_argument("--timeout", type=int, default=900)  # bounded: restart with fresh proxy credentials
     s.add_argument("--state", default="")
     t = sub.add_parser("tool")
     t.add_argument("name")
