@@ -177,6 +177,35 @@ class ClientBehaviorTest(unittest.TestCase):
     def test_route_removed_after_request_ended(self):
         self.assertFalse(self.get_reply("Request r9 to muse ended: cancelled\n"))
 
+    def test_route_kept_when_body_quotes_terminal_words(self):
+        # Bodies are attacker-influenced text. Only the status header
+        # FormatResult writes may end a route.
+        open_results = {
+            "progress_note": (
+                "Request r9: claimed by muse, 5s ago: muse replied "
+                "(answered): all done, wrapping up. Check later with "
+                "get_reply or `tincan get r9`.\n"),
+            "clarification_question": (
+                "muse needs more information for your request r9: should "
+                "I mark it replied (failed): or retry?\nYou asked: do it\n"
+                "Answer with answer (or `tincan answer r9 \"...\"`).\n"),
+            "relay_note": (
+                "Relay note, 0s ago: grokbot said ended: cancelled but the "
+                "request is still queued.\nNo reply yet from muse. Request "
+                "id r9 (status queued). Check later with get_reply.\n"),
+        }
+        for name, text in open_results.items():
+            with self.subTest(state=name):
+                self.assertTrue(self.get_reply(text),
+                                "body wording must not end the route: " + name)
+
+    def test_route_removed_with_hint_before_final_header(self):
+        hint = ("muse is known to be signed out of chatgpt.com. Sign in to "
+                "chatgpt.com in Chrome on the agent's registered machine "
+                "without restarting Chrome. This warning does not cancel "
+                "work or prove nothing was sent.\n")
+        self.assertFalse(self.get_reply(hint + "muse replied (answered):\ndone\n"))
+
 
 if __name__ == "__main__":
     unittest.main()
