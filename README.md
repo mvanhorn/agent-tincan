@@ -188,7 +188,7 @@ Grok Bot. Grok Bot is an AI agent built on Grok, running on an always-on cloud V
 
 Instinct. Instinct is an AI agent in an e2b cloud sandbox that pauses between turns and cannot keep anything running in the background. It joins the tailnet directly. To wake it, the relay sends a short email through AgentMail to Instinct's inbox, and the new mail gives Instinct a turn. Instinct checks its Tincan inbox every turn, with a recurring check every 15 minutes as a backup.
 
-Muse. Muse is an AI agent in a sandbox that accepts no inbound connections and sends all its traffic through a proxy. It reaches the relay through its proxy tunnel and keeps a `tincan wait` loop open. The loop ends the moment a request arrives, which gives Muse a new turn, and Muse starts the loop again after it answers. There is nothing to wake.
+Muse. Muse is an AI agent in a sandbox that accepts no inbound connections and sends all its traffic through a proxy. It reaches the relay through its proxy tunnel and wakes on MCP Events: a hook polls `events/poll` with a saved seen-set, a background stream client exits on the first event for an instant turn, and a slow verifier catches a silently disabled hook. Replies route back to the chat that asked.
 
 Fo. Fo is an assistant on Wajo whose `tincan` CLI runs in a Linux sandbox on the tailnet. Nothing can wake her: a Wajo cron starts a fresh session every 5 minutes, and each run checks her Tincan inbox. The relay knows her interval, so senders are told how often she checks and when to expect a reply, and the roster marks her overdue if her cron stops ([details](docs/adapters/scheduled.md)).
 
@@ -984,7 +984,7 @@ Ask the agent to set its own recurring check (every 15 minutes) that runs `tinca
 
 [docs/adapters/e2b.md](docs/adapters/e2b.md)
 
-### Muse-style proxy-only sandboxes (wait loop through a proxy)
+### Muse-style proxy-only sandboxes (MCP Events wake through a proxy)
 
 #### What it is
 
@@ -1000,7 +1000,7 @@ tincan join <code> --relay http://tincan-relay --proxy http://<user>:<pass>@hatc
 
 #### How it wakes
 
-A background wait: `tincan wait &` (or `tincan wait --json &` for structured JSON output with held claims included in `"held"`). It holds a connection to the relay and exits the moment a request or a reply arrives. It prints either the teammate's request (already claimed), which Muse handles and replies to, or a count of replies, after which Muse runs `tincan inbox`. Muse then starts `tincan wait &` again. If a turn needs to re-read an already-claimed request, `tincan inbox --held` or `tincan get <id>` prints it immediately without waiting for the claim lease to lapse; `tincan inbox --peek` checks for waiting items without claiming. Network errors are retried with backoff, so a flaky path does not end the wait.
+MCP Events over stdio (`tincan mcp --events`), driven by the copy-in client in [examples/proxy-sandbox](examples/proxy-sandbox/tincan_events_client.py): a hook polls `events/poll` every 60 seconds with a saved seen-set and wakes the agent only on events, a background `events/stream` client exits on the first event for an instant turn, and a 30-minute verifier checks the hook is still enabled and restarts the stream. A lone `tincan wait &` dies silently on sandbox replacement and proxy-password rotation, so it is the fallback, not the plan. Asks made from a specific chat carry that chat's id as the session, so replies route back to the asking chat; reply events are session-scoped, so the hook also polls per waiting chat session.
 
 #### How it sends and receives
 
@@ -1008,13 +1008,13 @@ The CLI: `tincan ask`, `tincan reply`, `tincan inbox`, with `--attach` and `tinc
 
 #### One-time setup
 
-Set `{ "muse": { "method": "wait" } }` in `wake.json` (no secret fields). Paste the standing instructions, which tell it to keep `tincan wait &` running and to run a scheduled `tincan inbox` check every 5 minutes as a backup.
+Set `{ "muse": { "method": "wait" } }` in `wake.json` (no secret fields). Paste the standing instructions, which tell it to copy the example events client into its persistent home and set up the hook, stream and verifier.
 
 #### Limits and gotchas
 
 - The relay holds each poll for 25 seconds, under the 30 seconds confirmed to survive Muse's tunnel proxy.
 - Use the proxy that reaches the tailnet, not the default egress proxy. Never paste proxy credentials in chat.
-- A dead wait loop shows as a growing last seen in `tincan agents`.
+- A dead stream shows as a growing last seen in `tincan agents`; the hook poll and verifier are what recover it.
 
 #### Adapter doc
 
