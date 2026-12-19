@@ -299,7 +299,7 @@ def cmd_tool(args):
             text = " ".join(c.get("text", "") for c in result.get("content", [])
                             if isinstance(c, dict))
             rid = str(arguments.get("request_id", ""))
-            if rid and not re.search(r"needs_input|still (queued|claimed|waiting)", text):
+            if rid and not re.search(r"No reply yet|needs more information|needs_input|status (queued|claimed|held|waiting)", text):
                 path = routes_path(args)
                 with open(path + ".lock", "w") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
