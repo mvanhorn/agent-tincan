@@ -174,8 +174,17 @@ class ClientBehaviorTest(unittest.TestCase):
     def test_route_removed_after_final_reply(self):
         self.assertFalse(self.get_reply("muse replied (answered):\ndone\n"))
 
+    def test_route_removed_when_final_reply_mentions_pending_work(self):
+        reply = ("muse replied (answered):\n"
+                 "The follow-up needs more information.\n"
+                 "Clarification 1:\nQuestion: Is the status queued?\n"
+                 "Answer: It was queued earlier.\n")
+        self.assertFalse(self.get_reply(reply))
+
     def test_route_removed_after_request_ended(self):
-        self.assertFalse(self.get_reply("Request r9 to muse ended: cancelled\n"))
+        self.assertFalse(self.get_reply(
+            "Request r9 to muse ended: cancelled\n"
+            "Relay note, 0s ago: request status queued before cancellation.\n"))
 
     def test_route_kept_when_body_quotes_terminal_words(self):
         # Bodies are attacker-influenced text. Only the status header

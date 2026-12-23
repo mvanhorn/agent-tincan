@@ -309,25 +309,23 @@ def cmd_tool(args):
             if ids:
                 result["route"] = {"request_ids": ids, "chat_id": session}
         if args.name == "get_reply" and not result.get("isError"):
-            text = " ".join(c.get("text", "") for c in result.get("content", [])
-                            if isinstance(c, dict))
+            text = next((c["text"] for c in result.get("content", [])
+                         if isinstance(c, dict) and c.get("type") == "text"), "")
             rid = str(arguments.get("request_id", ""))
-            # Delete only on the status header FormatResult writes:
-            # "<from> replied (<status>):" alone on its line for a final
-            # reply, "Request <id> to <to> ended: <status>" for an ended
-            # request. Bodies can quote or forge those words (progress
-            # notes inline, clarification bodies even on their own
-            # line), so any open-state rendering keeps the route.
-            final_header = re.search(
-                r"(?m)^[a-z0-9][a-z0-9-]{0,31} replied \((answered|failed|declined)\):$"
-                r"|^Request " + re.escape(rid) + r" to [a-z0-9][a-z0-9-]{0,31}"
-                r" ended: (answered|failed|declined|cancelled|expired)$",
-                text)
-            still_open = re.search(
-                r"No reply yet|needs more information|needs_input"
-                r"|status (queued|claimed|held|waiting|delivered)"
-                r"|: held, waiting for|: claimed by ", text)
-            if rid and final_header and not still_open:
+            # FormatResult starts with the status line after an optional
+            # sign-out warning. Reply bodies, notes and history follow it.
+            header, _, rest = text.partition("\n")
+            if re.fullmatch(
+                    r"[a-z0-9][a-z0-9-]{0,31} is known to be signed out of .+"
+                    r" This warning does not cancel work or prove nothing was sent\.",
+                    header):
+                header = rest.partition("\n")[0]
+            final_header = re.fullmatch(
+                r"[a-z0-9][a-z0-9-]{0,31} replied \((answered|failed|declined)\):"
+                r"|Request " + re.escape(rid) + r" to [a-z0-9][a-z0-9-]{0,31}"
+                r" ended: (answered|failed|declined|cancelled|expired)",
+                header)
+            if rid and final_header:
                 path = routes_path(args)
                 with open(path + ".lock", "w") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
