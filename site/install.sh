@@ -146,20 +146,22 @@ blood_usable() {
 	[ "$runs" = "${tag#v}" ] || why="it says it is $runs"
 }
 
-# stage FILE NAME copies a checked file into the install directory, beside the
-# NAME it will replace, and sees that it runs there. It keeps the old program as
-# NAME.previous, as tincan upgrade does.
+# stage FILE NAME copies a checked file into this run's own folder in the install
+# directory, from where it will replace NAME, and sees that it runs there.
 stage() {
-	staged="$dir/.$2.install"
-	cp "$tmp/$1" "$staged" || die "cannot write to $dir; set TINCAN_INSTALL_DIR to a directory you can write. Nothing was installed."
-	chmod +x "$staged"
-	TINCAN_ENGINE="" "$staged" version >/dev/null || die "$1 does not run in $dir. Nothing was installed."
-	[ ! -f "$dir/$2" ] || cp -p "$dir/$2" "$dir/$2.previous" || die "cannot keep the old $dir/$2. Nothing was installed."
+	cp "$tmp/$1" "$staging/$2" || die "cannot write to $dir; set TINCAN_INSTALL_DIR to a directory you can write. Nothing was installed."
+	chmod 755 "$staging/$2"
+	TINCAN_ENGINE="" "$staging/$2" version >/dev/null || die "$1 does not run in $dir. Nothing was installed."
+}
+
+# keep NAME keeps the old program as NAME.previous, as tincan upgrade does.
+keep() {
+	[ ! -f "$dir/$1" ] || cp -p "$dir/$1" "$dir/$1.previous" || die "cannot keep the old $dir/$1. Nothing was installed."
 }
 
 # put NAME moves a staged program into place.
 put() {
-	mv -f "$dir/.$1.install" "$dir/$1"
+	mv -f "$staging/$1" "$dir/$1"
 }
 
 # put_both moves the staged pair into place, or neither: tincan and tincan-go
@@ -177,13 +179,32 @@ put_both() {
 	trap 'exit 1' HUP INT TERM
 }
 
+# is NAME FILE is whether the installed NAME is the checked FILE.
+is() {
+	[ "$(sha256 "$dir/$1")" = "$(checksum_of "$2")" ]
+}
+
+# settle FILE makes sure that FILE, as tincan, and $asset, as tincan-go, are what
+# is installed. Another install at the same time can leave one of its own. The
+# last of them to move a program looks after that, so the two always match.
+settle() {
+	for _ in 1 2 3 4 5; do
+		if is tincan "$1" && { [ ! -f "$dir/tincan-go" ] || is tincan-go "$asset"; }; then return; fi
+		stage "$asset" tincan-go
+		stage "$1" tincan
+		put_both
+	done
+	die "another install is changing $dir at the same time; run this again when it is done"
+}
+
 main() {
 	detect_platform
 	asset="tincan_${os}_${arch}"
 	blood="tincan-blood_${os}_${arch}"
 
 	tmp=$(mktemp -d 2>/dev/null || mktemp -d -t tincan)
-	trap 'rm -rf "$tmp"' EXIT
+	staging=$tmp
+	trap 'rm -rf "$tmp" "$staging"' EXIT
 	trap 'exit 1' HUP INT TERM
 
 	tag="${TINCAN_VERSION:-}"
@@ -219,19 +240,20 @@ from $REPO_URL/releases"
 	for name in tincan tincan-go; do
 		[ ! -d "$dir/$name" ] || die "$dir/$name is a directory; move it away or set TINCAN_INSTALL_DIR. Nothing was installed."
 	done
-	if [ -n "$pair" ]; then
+	staging=$(mktemp -d "$dir/.tincan-install.XXXXXX") || die "cannot write to $dir; set TINCAN_INSTALL_DIR to a directory you can write. Nothing was installed."
+	client=$asset
+	[ -z "$pair" ] || client=$blood
+	stage "$client" tincan
+	if [ -n "$pair" ] || [ -f "$dir/tincan-go" ]; then
 		stage "$asset" tincan-go
-		stage "$blood" tincan
+		keep tincan-go
+		keep tincan
 		put_both
 	else
-		stage "$asset" tincan
-		if [ -f "$dir/tincan-go" ]; then
-			stage "$asset" tincan-go
-			put_both
-		else
-			put tincan || die "cannot replace $dir/tincan. Nothing was installed."
-		fi
+		keep tincan
+		put tincan || die "cannot replace $dir/tincan. Nothing was installed."
 	fi
+	settle "$client"
 
 	say "Installed $dest"
 	[ -z "$pair" ] || say "It is the Blood client, with the Go program beside it as tincan-go."

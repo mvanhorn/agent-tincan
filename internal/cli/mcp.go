@@ -167,6 +167,7 @@ exclusive with --channel.`,
 				transport := mcpserver.NewEventsTransport(mcpserver.StdioRecorded(rec), r, mcpserver.EventsTransportOptions{
 					Version:       Version,
 					PingResponder: r,
+					After:         eventsAfter,
 				})
 				return mcpserver.New(r, Version, opts...).Run(ctx, transport)
 			}

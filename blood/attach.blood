@@ -248,6 +248,25 @@ fn type_of_file(path: str) -> str needs { std.sys.Fs } {
     if exact != "" { exact } else { folded }
 }
 
+/// The file at `path`, or `.None` when it is no longer the plain file of `size`
+/// bytes that was checked.
+fn read_checked(path: str, size: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let got = try read_sized(fd, size)
+    std.sys.Fs.close_quiet(move fd)
+    match got { .Ok(x) => x.clone(), .Err(e) => fail e.clone() }
+}
+
+fn read_sized(fd: std.os.Fd, size: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) || st.len != size { return .None }
+    let data = std.bytes.Bytes.new()
+    while data.len() <= size {
+        if std.sys.Fs.read_at(fd, data.len(), size + 1 - data.len(), mut data)? == 0 { break }
+    }
+    if data.len() == size { .Some(data.view_of().to_vec()) } else { .None }
+}
+
 /// Uploads `paths` in order and returns their ids. Every file is checked
 /// before the first upload, and Go words what is wrong with one.
 fn upload_files(c: Caller, paths: Vec<str>) -> Result<Vec<str>, Done> needs { Work } fails { ToolError } {
@@ -258,13 +277,16 @@ fn upload_files(c: Caller, paths: Vec<str>) -> Result<Vec<str>, Done> needs { Wo
     let most = if num(caps, "max_attachments") > 0 { num(caps, "max_attachments") } else { MAX_ATTACHMENTS }
     let limit = if num(caps, "max_attachment_bytes") > 0 { num(caps, "max_attachment_bytes") } else { MAX_ATTACHMENT.to_i64() }
     if paths.len().to_i64() > most { fail .UseGo }
+    let sizes: Vec<u64> = []
     for p in paths {
         let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p)) catch { std.sys.IoError { .. } => fail .UseGo }
         if !(st.kind is .File) || st.len.to_i64() > limit { fail .UseGo }
+        sizes.push(st.len)
     }
-    for p in paths {
-        let data = std.sys.Fs.read(p) catch { std.sys.IoError { path, kind } => return .Err(failed("attach $p: $path: $kind")) }
-        if data.len().to_i64() > limit { return .Err(failed("attach $p: file changed while attaching")) }
+    for i in 0..paths.len() {
+        let p = paths[i].clone()
+        let read = read_checked(p, sizes[i]) catch { std.sys.IoError { path, kind } => return .Err(failed("attach $p: $path: $kind")) }
+        let .Some(data) = read else { return .Err(failed("attach $p: file changed while attaching")) }
         let got = try raw_call(c, "POST", "/v1/attachments?name=${query_text(base_name(p))}", .Some(data), type_of_file(p), ATTACHMENT_TIMEOUT_MS, MAX_RESPONSE)
         match got {
             .Ok(r) => {

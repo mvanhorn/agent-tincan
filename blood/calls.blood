@@ -67,13 +67,16 @@ fn args_ok(args: std.json.Value, names: [str], kinds: [ArgKind], required: u64) 
     seen == args.len()
 }
 
-/// `args` with each number that is whole written as one: 1.0 and 1e0 are 1 to
-/// Go too, and a call must not go to another program for how it is written.
+/// `args` with each name once, and each number that is whole written as one:
+/// 1.0 and 1e0 are 1 to Go too, and a call must not go to another program for how it is written.
 fn whole_numbers(args: std.json.Value) -> std.json.Value {
-    let m = members(args)
-    let changed = false
+    let m: Vec<(str, str)> = []
+    let all = members(args)
+    // Of a name given twice Go takes the last.
+    for (k, v) in all { put_member(mut m, k, v) }
+    let changed = m.len() != all.len()
     for i in 0..m.len() {
-        let .Some(x) = args.get_view(m[i].0) else { continue }
+        let x = json_value(m[i].1)
         if x.as_i64() is .Some(_) { continue }
         let .Some(f) = x.as_f64() else { continue }
         if f != f.floor() || f > 9007199254740992.0 || f < -9007199254740992.0 { continue }

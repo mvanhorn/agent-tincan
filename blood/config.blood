@@ -30,7 +30,7 @@ fn home_dir() -> str needs { std.sys.Env } fails { NeedsGo } {
 }
 
 fn expand_home(p: str) -> str needs { std.sys.Env } fails { NeedsGo } {
-    if p.starts_with("~/") { "${home_dir()?}/${p[2..p.len()]}" } else { p.clone() }
+    if p.starts_with("~/") { std.path.normalize("${home_dir()?}/${p[2..p.len()]}") } else { p.clone() }
 }
 
 /// Where the agent config lives: `TINCAN_CONFIG`, else the OS config directory.
@@ -76,9 +76,20 @@ fn load_config() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fail
 
 const CONFIG_KEYS: [str; 7] = ["relay", "proxy", "agent", "relay_key", "relay_urls", "relay_info_at", "proxy_credentials_from_env"]
 
-/// Whether `s` has the shape of a time. Go reads years this program's times
-/// cannot hold.
-fn dated(s: str) -> bool { s.len() >= 20 && s.byte(4) == '-' && s.byte(7) == '-' && s.byte(10) == 'T' && s.byte(13) == ':' && s.byte(16) == ':' }
+/// Whether `s` is a time Go reads. It reads years this program's times cannot
+/// hold, so the rest is checked in a year they can.
+fn dated(s: str) -> bool {
+    if s.len() < 20 || s.byte(10) != 'T' || s.byte(17) == '6' { return false }
+    let year: u64 = 0
+    for i in 0..4u64 {
+        let d = s.byte(i)
+        if d < '0' || d > '9' { return false }
+        year = year * 10 + (d - '0').to_u64()
+    }
+    for b in std.bytes.of_str(s) { if b == ' ' || b == ',' || b == 'z' { return false } }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    moment("${if leap { "2000" } else { "2001" }}${s[4..s.len()]}") is .Some(_)
+}
 
 /// Whether Go would read `v` as this program does. Go takes a name in any case,
 /// and the last when there are two, and refuses a value of the wrong kind.

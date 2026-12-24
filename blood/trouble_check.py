@@ -25,6 +25,11 @@ one = {"requests": [], "replies": [{"request": {"id": "r", "to": "bob", "kind": 
 two = {"requests": [{"id": x * 20, "from": "ann", "to": "muse", "kind": "notify", "body": f"news {x}"} for x in "ab"], "replies": one["replies"]}
 def drop(): raise ConnectionResetError
 dead = "http://127.0.0.1:1"
+def hang_up(front):
+    "Takes no more calls. On Linux a socket that is only closed still takes them while a thread waits on it."
+    try: front.s.socket.shutdown(socket.SHUT_RDWR)
+    except OSError: pass
+    front.s.socket.close()
 class Fake:
     "A relay that holds `key`."
     def __init__(self, key, **who):
@@ -103,6 +108,11 @@ assert "reply" in h.text(h.tool("check_inbox")).lower() and h.close() == 0, "a c
 n = threading.Barrier(2); h = scripted_host(lambda m, p, b: (n.wait(10), J(200, one))[1] if "/poll" in p else J(200, {}) if "/ack" in p else None)
 call(h, 1, "check_inbox"); call(h, 2, "check_inbox"); x = [h.text(h.read(10)) for _ in range(2)]
 assert sum("replied" in t for t in x) == 1 and until(lambda: len(posts(h, "/ack")) == 1, 5) and h.close() == 0, x
+
+# However one is written: Go takes the last of a name given twice.
+h = scripted_host(lambda m, p, b: (time.sleep(.3), J(200, one))[1] if "/poll" in p else J(200, {}) if "/ack" in p else None)
+call(h, 1, "check_inbox", wait_seconds=1); h.p.stdin.write(b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_inbox","arguments":{"wait_seconds":9,"wait_seconds":1}}}\n'); h.p.stdin.flush()
+x = [h.read(10) for _ in range(2)]; assert sum("replied" in h.text(t) for t in x if "result" in t) == 1 and all("result" in t for t in x) and h.close() == 0, x
 
 # One that cannot be marked read shows each time, as Go shows it.
 bare = {"requests": [], "replies": [{"request": one["replies"][0]["request"], "status": "failed"}]}
@@ -259,7 +269,7 @@ print("ok   nothing the app or a helper leaves unread or unanswered holds up a s
 other = Fake("other")
 def moved(m, p, b):
     if p != "/v1/capabilities": return None
-    json.dump({"relay": other.url, "agent": "ann", "relay_key": "other", "relay_info_at": now}, open(f, "w")); front.s.socket.close(); return J(200, {"idempotency_key": True})
+    json.dump({"relay": other.url, "agent": "ann", "relay_key": "other", "relay_info_at": now}, open(f, "w")); hang_up(front); return J(200, {"idempotency_key": True})
 front = Front("", moved); f = config(relay=front.url, agent="muse", relay_key="k", relay_info_at=now)
 p = subprocess.run([install(gobin), "ask", "bob", "private", "--notify"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f}, stdin=-3, capture_output=True, text=True, timeout=60)
 assert p.returncode == 1 and "another agent or relay" in p.stderr and not other.front.seen("/send"), (p, other.front.calls)
@@ -275,6 +285,7 @@ subprocess.run([install(None), "agents"], env={"HOME": tempfile.mkdtemp(), "PATH
 p = shell(lambda m, p, b: (time.sleep(2), J(500, {"error": "late"}))[1] if "/poll" in p else None, "hook", "claude-code", companion=gobin); assert p.returncode == 0 and "late (HTTP 500)" in p.stderr and len(p.front.seen("/poll")) == 1 and p.took < 3.5, (p, p.took)
 f = config(relay=dead, agent="muse", relay_key="k", relay_info_at=now); exe = install(None, 'echo "$TINCAN_TIME_LEFT_MS" > "$0.left"'); subprocess.run([exe, "hook", "claude-code"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f}, stdin=-3); assert 0 < int(open(exe + "-go.left").read()) <= 3000
 t = time.time(); p = subprocess.run([gobin, "wait", "--timeout", "30s"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f, "TINCAN_TIME_LEFT_MS": "700"}, stdin=-3, capture_output=True, text=True, timeout=60); assert p.returncode == 1 and time.time() - t < 3, p
+front = Front("", lambda m, p, b: (time.sleep(2.5), J(200, {}))[1]); t = time.time(); p = subprocess.run([gobin, "agents"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": config(relay=front.url, agent="muse"), "TINCAN_TIME_LEFT_MS": "700"}, stdin=-3, capture_output=True, text=True, timeout=60); assert front.seen("/whoami") and p.returncode == 1 and time.time() - t < 2, (p, time.time() - t)
 for companion in (None, gobin):
     a, b_ = pty.openpty(); front = Front("", lambda m, p, b: J(500, {"error": "bad \x1b]0;title\x07 end"})); f = config(relay=front.url, agent="muse", relay_key="k", relay_info_at=now)
     subprocess.run([install(None) if companion is None else gobin, "hook", "claude-code"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f}, stdin=-3, stdout=-3, stderr=b_); said = os.read(a, 4096); assert b"bad" in said and b"\x1b" not in said and b"\x07" not in said, said
@@ -340,3 +351,72 @@ print("ok   commands keep their limits and say what went wrong")
 turn = {"waiting": 5, "queued": 5, "pending": [{"id": str(k), "from": n, "rev": 1} for k, n in enumerate(["ann", "Bob", "-x", "c" * 33, "d" * 32])], "replies": []}
 w = Window(install(None), "", script=lambda m, p, b: J(200, turn) if "/poll" in p else J(200, {})); w.hello(); assert until(lambda: w.turns, 10), w.said(); said = w.turns[0][-1]["message"]["content"]; assert f"waiting from ann, {'d' * 32}. " in said, said; w.close()
 print("ok   a wake names agents only")
+
+#: places
+# A path is tidied by its text before it is opened, as Go does it: "alias/.." is where alias stands, not where it leads.
+a, b_ = (Front("", lambda m, p, b: J(200, {"id": "a" * 20, "to": "bob", "status": "queued", "idempotency_key": True})) for _ in range(2))
+d = os.path.realpath(tempfile.mkdtemp()); os.makedirs(d + "/b/sub"); os.symlink("b/sub", d + "/alias")
+for f, at in ((a, d), (b_, d + "/b")): json.dump({"relay": f.url, "agent": "muse", "relay_key": "k", "relay_info_at": now}, open(at + "/client.json", "w"))
+env = {"HOME": d, "PATH": os.environ["PATH"]}
+for given in (d + "/alias/../client.json", "alias/../client.json", "~/alias/../client.json"):
+    n = len(a.seen("/v1/send")); p = subprocess.run([install(None), "ask", "bob", "x", "--notify", "--config", given], env=env, cwd=d, stdin=-3, capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0 and len(a.seen("/v1/send")) == n + 1 and not b_.calls, (given, p, b_.calls)
+
+# What belongs beside a config named without a directory goes in this one.
+h = Host.__new__(Host); h.home, h.framed, h.buf, h.n = d, False, b"", 0
+h.p = subprocess.Popen([install(None), "mcp"], env={**env, "TINCAN_CONFIG": "client.json"}, cwd=d, stdin=-1, stdout=-1, stderr=-3); h.hello(); assert h.close() == 0 and os.listdir(d + "/mcp-launches"), os.listdir(d)
+
+# A time Go cannot read is Go's to refuse, and one it can is not.
+for at, code in (("2026-13-01T00:00:00Z", 99), ("2023-02-29T00:00:00Z", 99), ("2026-01-01T00:00:60Z", 99), ("2026-01-01T00:00:00", 99), ("2024-02-29T00:00:00.5+01:00", 0), ("9999-12-31T00:00:00Z", 0), ("0001-01-01T00:00:00Z", 0)):
+    front = Front("", lambda m, p, b: J(200, {"id": "a" * 20, "to": "bob", "status": "queued", "idempotency_key": True, "relay_key": "k", "relay_urls": []})); p = subprocess.run([install(None), "ask", "bob", "x", "--notify"], env={**env, "TINCAN_CONFIG": config(relay=front.url, agent="muse", relay_key="k", relay_info_at=at)}, stdin=-3, capture_output=True, text=True, timeout=60)
+    assert p.returncode == code and bool(front.seen("/v1/send")) == (code == 0), (at, p)
+
+# A file that changes while another is sent is not the one that was checked.
+for change in (lambda: open(d + "/two", "w").write("something else"), lambda: (os.remove(d + "/two"), os.mkdir(d + "/two"))):
+    for n in ("one", "two"): open(f"{d}/{n}", "w").write(n)
+    front = Front("", lambda m, p, b: J(200, {"idempotency_key": True, "attachments": True}) if p == "/v1/capabilities" else (change(), J(200, {"id": "f1"}))[1] if "/attachments" in p else J(200, {"id": "a" * 20, "to": "bob", "status": "queued"}))
+    p = subprocess.run([install(None), "ask", "bob", "x", "--notify", "--attach", d + "/one", "--attach", d + "/two"], env={**env, "TINCAN_CONFIG": config(relay=front.url, agent="muse", relay_key="k", relay_info_at=now)}, stdin=-3, capture_output=True, text=True, timeout=60)
+    assert p.returncode == 1 and "file changed while attaching" in p.stderr and len(front.seen("/attachments")) == 1 and not front.seen("/v1/send"), (p, front.calls)
+    if os.path.isdir(d + "/two"): os.rmdir(d + "/two")
+
+p = shell(lambda m, p, b: J(200, {}) if "/posts" in p else J(200, {"rooms": True}) if p == "/v1/capabilities" else None, "room", "post", "den", "hello"); assert p.returncode == 1 and "Posted" not in p.stdout, p
+print("ok   files and configs are the ones Go would take")
+
+#: streams
+ask = lambda h, id, m, **p: h.send({"jsonrpc": "2.0", "id": id, "method": m, "params": p})
+turn = {"waiting": 1, "queued": 1, "pending": [{"id": "a" * 20, "from": "ann", "rev": 1}], "replies": []}
+more = {**turn, "pending": [{"id": "b" * 20, "from": "ann", "rev": 1}]}
+# A host keeps its place among the events however long it is quiet, and is told when that is lost.
+def quiet(lose):
+    has = [turn]; h = scripted_host(lambda m, p, b: J(200, has[0]) if "/poll" in p else None, gobin)
+    ask(h, 1, "events/poll"); x = h.read(20)["result"]; assert len(x["events"]) == 1, x
+    if lose: helper = subprocess.run(["pgrep", "-P", str(h.p.pid)], capture_output=True, text=True).stdout.split(); assert len(helper) == 1; os.kill(int(helper[0]), 9); time.sleep(1)
+    else: time.sleep(64)
+    has[0] = more; ask(h, 2, "events/poll", cursor=x["cursor"]); y = h.read(20)["result"]
+    assert y["truncated"] if lose else len(y["events"]) == 1 and not y["truncated"], (lose, x, y); assert h.close() == 0
+waits = [threading.Thread(target=lambda: failed_quiet.append(1) if tried(quiet, False) else None)]
+failed_quiet = []
+def tried(f, *a):
+    try: f(*a)
+    except Exception: import traceback; traceback.print_exc(); return True
+waits[0].start(); quiet(True)
+
+# A stream that was cancelled, refused or ended is over, and leaves its place to others.
+h = scripted_host(lambda m, p, b: J(200, turn) if "/poll" in p else None, gobin)
+for k in range(330):
+    ask(h, f"s{k}", "events/stream", **({"name": "no.such"} if k % 6 == 0 else {}))
+    while f'"s{k}"' not in json.dumps(x := h.read(10)): assert "method" in x, (k, x)
+    assert ("error" in x) == (k % 6 == 0) and "already waiting" not in str(x), (k, x)
+    h.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": f"s{k}"}})
+ask(h, "after", "events/list")
+while (x := h.read(10)).get("id") != "after": assert "method" in x, x
+assert "result" in x and h.close() == 0, x
+
+# An app that reads nothing ends the session, before what it is owed fills the memory. One that is only slow does not.
+h = scripted_host(lambda *a: None); said = b"".join(json.dumps({"jsonrpc": "2.0", "id": k, "method": "tools/list", "params": {}}).encode() + b"\n" for k in range(6000))
+try: h.p.stdin.write(said); h.p.stdin.flush()
+except BrokenPipeError: pass
+assert h.p.wait(20) == 1
+h = scripted_host(lambda *a: None); h.p.stdin.write(b"".join(said.splitlines(True)[:1000])); h.p.stdin.flush(); time.sleep(1); assert [h.read(10)["id"] for _ in range(1000)] == list(range(1000)) and h.close() == 0
+waits[0].join(); assert not failed_quiet
+print("ok   an app keeps its place among the events, and what it leaves unread has a limit")

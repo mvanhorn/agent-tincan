@@ -159,7 +159,8 @@ fn chosen_config(g: Given) -> str needs { std.sys.Env, std.sys.Fs, std.sys.FsSys
     if file != "" && agent != "" { fail NeedsGo {} }
     if file != "" {
         let p = expand_home(file)?
-        return if p.starts_with("/") { p } else { std.path.normalize("${working_dir()}/$p") }
+        // Tidied by its text, links or not, as Go does.
+        return std.path.normalize(if p.starts_with("/") { p } else { "${working_dir()}/$p" })
     }
     if agent == "" { return "" }
     if !safe_name(agent, "_.-") || agent.starts_with(".") { fail NeedsGo {} }

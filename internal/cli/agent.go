@@ -44,9 +44,11 @@ func connect() (*client.Relay, client.Config, error) {
 	if err == nil && client.NeedsRelayInfo(cfg) {
 		// Learn the relay key and addresses (and refresh them daily), so
 		// this agent can find the relay again if its address changes.
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		left, end := WithTimeLeft(context.Background())
+		ctx, cancel := context.WithTimeout(left, 5*time.Second)
 		client.LearnRelayKey(ctx, r)
 		cancel()
+		end()
 	}
 	return r, cfg, err
 }
@@ -61,7 +63,20 @@ const BoundEnv = "TINCAN_BOUND"
 // hands over: how many milliseconds of it are left.
 const TimeLeftEnv = "TINCAN_TIME_LEFT_MS"
 
-var bound, timeLeft = takeEnv(BoundEnv), takeEnv(TimeLeftEnv)
+// EventsAfterEnv is set by the Blood client on a helper that takes over from
+// one whose MCP events are lost: the number its own start after.
+const EventsAfterEnv = "TINCAN_EVENTS_AFTER"
+
+var (
+	bound, timeLeft = takeEnv(BoundEnv), takeEnv(TimeLeftEnv)
+	eventsAfter     = max(0, whole(takeEnv(EventsAfterEnv)))
+	started         = time.Now()
+)
+
+func whole(s string) int64 {
+	n, _ := strconv.ParseInt(s, 10, 64)
+	return n
+}
 
 // takeEnv reads a variable that speaks of this command only, not of ones it
 // starts.
@@ -74,7 +89,7 @@ func takeEnv(name string) string {
 // WithTimeLeft is ctx, ending when the time a command was handed over with is up.
 func WithTimeLeft(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ms, err := strconv.Atoi(timeLeft); err == nil && ms > 0 {
-		return context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
+		return context.WithDeadline(ctx, started.Add(time.Duration(ms)*time.Millisecond))
 	}
 	return context.WithCancel(ctx)
 }

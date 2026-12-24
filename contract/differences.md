@@ -22,7 +22,8 @@ The suites in this folder hold everything else equal.
 - `check_inbox` marks replies read after the app has the result, not before, so
   a reply is not lost when the app goes away in between. A mark that fails is
   reported on stderr, since the result is already out.
-- Two looks at the inbox at once do not show the same reply twice.
+- Two looks at the inbox at once do not show the same reply twice, however the
+  calls are written.
 - A relay address that appears in the config while a session runs is used only
   if the config still names this agent and the relay there proves its key.
 - An empty answer to a call that makes something (an ask, a reply, a task, a
@@ -39,7 +40,12 @@ The suites in this folder hold everything else equal.
   with Content-Length headers is Go's alone and has no such limit.
 - Calls the relay may hold, such as looks at the inbox, run at most 60 at once,
   so that others always have room.
-- A tool that needs Go gets an error when Go says nothing for two minutes.
+- A tool that needs Go gets an error when Go says nothing for two minutes, or
+  ten when Go has the whole session.
+- An app that leaves 64 MB of answers unread is taken for stuck, and its session
+  ends.
+- When the Go program behind a session's MCP events is lost, the next one numbers
+  its events far higher, so an old cursor is answered as truncated.
 - A look at the inbox with a request or reply that cannot be shown or marked
   read takes nothing.
 - A command that began in Blood and goes to Go keeps its agent, relay and time

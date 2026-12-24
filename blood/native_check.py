@@ -152,8 +152,12 @@ with Relay() as r:
     h = Host(exe, r.instinct); h.hello(); h.tool("onboard"); k = kids(h.p.pid); assert len(k) == 1, k
     h.tool("list_agents"); assert kids(h.p.pid) == k, "an everyday call disturbed the helper"
     os.kill(int(k[0]), 9); time.sleep(.3); assert "result" in h.tool("onboard"), "no recovery"
-    # Go decides what a key given twice means.
-    k = kids(h.p.pid); h.raw(b'{"jsonrpc":"2.0","id":"owed","method":"tools/call","params":{"name":"ask","arguments":{"to":"grokbot","to":"muse","message":"x","wait_seconds":15}}}\n'); time.sleep(1)
+    # Of a key given twice both take the last.
+    twice = lambda id: b'{"jsonrpc":"2.0","id":"%s","method":"tools/call","params":{"name":"ask","arguments":{"to":"grokbot","to":"muse","message":"x","wait_seconds":1}}}\n' % id
+    g = Host(gobin, r.instinct); g.hello(); took = []
+    for x in (g, h): x.raw(twice(b"twice")); e = x.read(); took.append((e["id"], "muse" in x.text(e), "grokbot" in x.text(e)))
+    assert took[0] == took[1] == ("twice", True, False) and g.close() == 0, took
+    k = kids(h.p.pid); os.kill(int(k[0]), signal.SIGSTOP); h.raw(b'{"jsonrpc":"2.0","id":"owed","method":"tools/call","params":{"name":"onboard","arguments":{}}}\n'); time.sleep(1)
     os.kill(int(k[0]), 9); e = h.read(); assert e["id"] == "owed" and "stopped" in e["error"]["message"], e
     h.tool("onboard"); k = kids(h.p.pid); assert h.close() == 0; time.sleep(.3)
     assert not any(subprocess.run(["ps", "-o", "comm=", "-p", x], capture_output=True, text=True).stdout.strip().endswith("tincan-go") for x in k), "left a helper behind"

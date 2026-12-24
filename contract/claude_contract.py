@@ -133,8 +133,8 @@ def own_reply(b, r):
 def helper_reply(b, r):
     "The same for an ask that only Go can send."
     home = tempfile.mkdtemp(); a, w = Window(b, r.muse, home), Window(b, r.muse, home); a.hello(); w.hello(); ready(a, w); i, g = Host(go, r.instinct), Host(go, r.grokbot); i.hello(); g.hello()
-    # Go decides what a key given twice means.
-    a.raw(b'{"jsonrpc":"2.0","id":"twice","method":"tools/call","params":{"name":"ask","arguments":{"to":"grokbot","to":"instinct","message":"both?","wait_seconds":1}}}\n'); assert a.read()["id"] == "twice"
+    # Go decides what a name given twice within an argument means.
+    a.raw(b'{"jsonrpc":"2.0","id":"twice","method":"tools/call","params":{"name":"ask","arguments":{"to":"instinct","message":"both?","wait_seconds":1,"then":{"to":"grokbot","message":"no","message":"and then"}}}}\n'); x = a.read(); assert x["id"] == "twice" and not x["result"].get("isError"), x
     assert b == go or subprocess.run(["pgrep", "-P", str(a.p.pid)], capture_output=True).stdout, "no helper made the call"
     id = ident(i.text(i.tool("check_inbox"))); i.tool("reply", request_id=id, message="yes")
     assert until(lambda: a.turns, 5); time.sleep(1); assert not w.turns, w.turns

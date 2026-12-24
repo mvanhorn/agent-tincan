@@ -40,7 +40,7 @@ fn team_command(c: Caller, name: str, g: Given) -> End needs { Work } fails { To
     if name == "trace" { return trace_command(c, g)? }
     if name == "room post" || name == "room read" {
         let room = g.pos[0].clone()
-        let v = match (if name == "room post" { room_call(c, "POST", "${room_path(room)}/posts", "{\"body\":${std.json.encode(rest(g, 1))}}")? } else { room_call(c, "GET", room_page(room, whole(g, "after", 0)?, whole(g, "limit", 0)?), "")? }) { .Ok(x) => x.clone(), .Err(d) => return oops(d) }
+        let v = match (if name == "room post" { numbered(room_call(c, "POST", "${room_path(room)}/posts", "{\"body\":${std.json.encode(rest(g, 1))}}")?, "post") } else { room_call(c, "GET", room_page(room, whole(g, "after", 0)?, whole(g, "limit", 0)?), "")? }) { .Ok(x) => x.clone(), .Err(d) => return oops(d) }
         say(if name == "room post" { room_posted_text(v) } else { room_thread_text(v, now) })
         return ok()
     }

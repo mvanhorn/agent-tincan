@@ -25,7 +25,16 @@ struct Session {
     stopped: bool,
     /// The requests a helper still owes an answer, as encoded JSON ids.
     owed: Vec<str>,
+    /// The streams a helper has open. They have no answer to wait for.
+    streams: Vec<str>,
+    /// Whether the helper keeps the host's place among the events, which no
+    /// other can take over, and how many that did were lost.
+    events: bool,
+    lost: u64,
 }
+
+/// Something for the host to read. `own` is what this program itself says.
+struct Saying { data: Vec<u8>, own: bool }
 
 /// What a host line needs.
 @derive(Copy)
@@ -60,6 +69,10 @@ const KEPT_WORKERS: u64 = 4
 const SPARE_THREADS: u64 = 24
 /// The most calls held at once, running or waiting for a worker.
 const MAX_CALLS: u64 = 256
+/// How much of a helper's output may wait for the app to read before no more is
+/// taken, and how much of this program's own before the app counts as stuck.
+const MAX_PASSING: u64 = 8_388_608
+const MAX_UNREAD: u64 = 67_108_864
 /// How long calls that have already reached the relay may take to end once the
 /// app is gone.
 const DRAIN_NS: u64 = 500_000_000
@@ -94,7 +107,7 @@ struct Pool {
     free: std.sync.Atomic<i64>,
     spare: std.sync.Atomic<i64>,
     /// What `speak` is to write, and how many of those are not written yet.
-    out: std.sync.Channel<Vec<u8>>,
+    out: std.sync.Channel<Saying>,
     unsaid: std.sync.Atomic<u64>,
     /// Workers with a call that may wait, how many may have one, and the rest.
     waiting: std.sync.Atomic<u64>,
@@ -102,6 +115,9 @@ struct Pool {
     later: std.sync.Channel<Job>,
     /// This program's own jobs, which nobody waits for.
     aside: std.sync.Atomic<u64>,
+    /// How many bytes of `out` are this program's own, and a helper's.
+    unread: std.sync.Atomic<u64>,
+    passing: std.sync.Atomic<u64>,
 }
 
 /// Whether the app still waits for this call.
@@ -323,16 +339,26 @@ fn reply_result(id: str, body: str) needs { std.sys.Stdio } fails { std.sys.IoEr
 /// Leaves `data` to the thread that writes. The one that listens to the app must
 /// not wait for it to read, or a cancel or a signal would come too late.
 fn say_later(pool: Pool, data: [u8]) {
+    if pool.unread.fetch_add(data.len(), .AcqRel) + data.len() > MAX_UNREAD { let _ = pool.broken.swap(true, .AcqRel); return }
     let _ = pool.unsaid.fetch_add(1, .AcqRel)
-    let _ = pool.out.try_send(data.to_vec())
+    let _ = pool.out.try_send(Saying { data: data.to_vec(), own: true })
+}
+
+/// `say_later` for what a helper says.
+fn pass_on(pool: Pool, data: [u8]) {
+    let _ = pool.passing.fetch_add(data.len(), .AcqRel)
+    let _ = pool.unsaid.fetch_add(1, .AcqRel)
+    let _ = pool.out.try_send(Saying { data: data.to_vec(), own: false })
 }
 
 /// Writes what `say_later` leaves.
 fn speak(pool: Pool) needs { std.sys.Stdio } {
     loop {
-        let data = pool.out.recv() catch { std.sync.ChannelClosed => return }
-        let ok = pool.told.with { mut _told => (try std.sys.Stdio.write_out(data)).is_ok() }
+        let said = pool.out.recv() catch { std.sync.ChannelClosed => return }
+        let ok = pool.told.with { mut _told => (try std.sys.Stdio.write_out(said.data)).is_ok() }
         if !ok { app_gone(pool) }
+        let n = said.data.len()
+        let _ = if said.own { pool.unread.fetch_sub(n, .AcqRel) } else { pool.passing.fetch_sub(n, .AcqRel) }
         let _ = pool.unsaid.fetch_sub(1, .AcqRel)
     }
 }
@@ -474,7 +500,7 @@ fn for_go(pool: Pool, job: Job) -> bool {
 /// Whether as many calls are held as may be: here, by a helper, or open as
 /// subscriptions.
 fn full(s: Session, pool: Pool) -> bool {
-    pool.busy.load(.Acquire) + pool.back.len() + s.owed.len() + s.listens.len() >= MAX_CALLS
+    pool.busy.load(.Acquire) + pool.back.len() + s.owed.len() + s.streams.len() + s.listens.len() >= MAX_CALLS
 }
 
 fn refuse_full(pool: Pool, id: str) {
@@ -569,29 +595,43 @@ fn keep_alive(c: Caller) needs { Net } {
 
 /// Notes a request that goes to a helper, before it does, so that one lost on
 /// the way is owed an answer too.
-fn note_sent(line: [u8], mut owed: Vec<str>) {
+fn note_sent(line: [u8], mut s: Session) {
     let v = std.json.Value.parse_bytes(line) catch { std.json.Bad { .. } => return }
     if v.get_view("method") is .None { return }
-    if v.get_view("id") is .Some(id) { owed.push(std.json.encode(id)) }
+    let method = field(v, "method")
+    // Go ends a stream that is cancelled without a word.
+    if method == "notifications/cancelled" { let _ = forget(mut s.streams, std.json.encode(node(node(v, "params"), "requestId"))); return }
+    if method == "events/poll" || method == "events/stream" { s.events = true }
+    let .Some(id) = v.get_view("id") else { return }
+    if method == "events/stream" || method == "subscriptions/listen" { s.streams.push(std.json.encode(id)) } else { s.owed.push(std.json.encode(id)) }
 }
 
-fn note_answered(line: [u8], mut owed: Vec<str>) {
+fn note_answered(line: [u8], mut s: Session) {
     let v = std.json.Value.parse_bytes(line) catch { std.json.Bad { .. } => return }
+    if field(v, "method") == "notifications/events/terminated" { let _ = forget(mut s.streams, std.json.encode(node(node(node(v, "params"), "_meta"), META_SUBSCRIPTION))) }
     if v.get_view("method") is .Some(_) { return }
     let .Some(id) = v.get_view("id") else { return }
     let key = std.json.encode(id)
-    let i: u64 = 0
-    while i < owed.len() {
-        if owed[i] == key { let _ = owed.remove(i) catch { std.NotFound => return }; return }
-        i += 1
-    }
+    if !forget(mut s.owed, key) { let _ = forget(mut s.streams, key) }
 }
 
-fn helper_command(c: Caller) -> std.sys.Command needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+/// Takes one `key` off `list`. False when it has none.
+fn forget(mut list: Vec<str>, key: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == key { let _ = list.remove(i) catch { std.NotFound => return false }; return true }
+    }
+    false
+}
+
+fn helper_command(c: Caller, lost: u64) -> std.sys.Command needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     let cmd = std.sys.command(go_path())
     cmd.args.push("mcp")
     cmd.args.push("--wake-socket=false")
-    cmd.env = .Some(bound_env(c))
+    let env = bound_env(c)
+    // Its events are numbered past all that a lost one gave out, so that the
+    // host is told to look again instead of missing some.
+    if lost > 0 { env.push("TINCAN_EVENTS_AFTER=${lost * 1_000_000_000}") }
+    cmd.env = .Some(env)
     cmd
 }
 
@@ -631,7 +671,7 @@ fn still_ours(c: Caller) -> bool needs { Net } {
 const NOT_OURS: str = "nothing was sent: the config now names another agent or relay than this session started with. Restart this tincan mcp server to use it."
 
 fn close_pool(move pool: Pool) {
-    let Pool { jobs, back, need, busy, told, open, seq, acking, broken: _, free: _, spare: _, out, unsaid: _, waiting: _, may_wait: _, later, aside: _ } = move pool
+    let Pool { jobs, back, need, busy, told, open, seq, acking, broken: _, free: _, spare: _, out, unsaid: _, waiting: _, may_wait: _, later, aside: _, unread: _, passing: _ } = move pool
     std.sync.Channel.release(move out)
     std.sync.Channel.release(move later)
     std.sync.Channel.release(move jobs)
@@ -648,14 +688,15 @@ fn close_pool(move pool: Pool) {
 /// a while or the host is gone.
 fn run_helper(mut s: Session, c: Caller, pool: Pool, mut poller: std.sys.Poller, first: [u8]) needs { Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     s.owed.clear()
-    note_sent(first, mut s.owed)
+    s.streams.clear()
+    note_sent(first, mut s)
     if !s.pinned && !still_ours(c) {
-        for id in std.mem.replace(mut s.owed, move []) { answer_error(pool, id, -32603, NOT_OURS) }
+        for id in take_owed(mut s) { answer_error(pool, id, -32603, NOT_OURS) }
         return
     }
     let opts = std.sys.SpawnOptions.piped()
     opts.stderr = .Inherit
-    match try std.sys.spawn_io(helper_command(c), opts) {
+    match try std.sys.spawn_io(helper_command(c, s.lost), opts) {
         .Ok(child) => {
             pump(mut s, pool, mut poller, mut child, first) catch { std.sys.IoError { .. } => {} }
             // It has said all it will: its output ended, or its time did.
@@ -665,11 +706,18 @@ fn run_helper(mut s: Session, c: Caller, pool: Pool, mut poller: std.sys.Poller,
     }
     if s.pinned { s.eof = true }
     if s.stopped { return }
+    if s.events { s.events = false; s.lost += 1 }
     // A helper that died owes answers. Say so rather than send anything again.
-    let owed = std.mem.replace(mut s.owed, move [])
-    for id in owed {
+    for id in take_owed(mut s) {
         answer_error(pool, id, -32603, "tincan-go stopped before it answered; check with get_reply or check_inbox before sending again")
     }
+}
+
+/// The requests a helper leaves without an end.
+fn take_owed(mut s: Session) -> Vec<str> {
+    let owed = std.mem.replace(mut s.owed, move [])
+    for id in std.mem.replace(mut s.streams, move []) { owed.push(id.clone()) }
+    owed
 }
 
 /// How long a helper may leave what was sent to it unread.
@@ -677,6 +725,8 @@ const HELPER_WRITE_MS: u64 = 3000
 /// How long a helper that owes answers may say nothing. Longer than its own
 /// calls take, a search for a moved relay among them.
 const HELPER_ANSWER_MS: u64 = 120_000
+/// The same for one that has the whole session, slow attachments included.
+const PINNED_ANSWER_MS: u64 = 600_000
 
 /// What a helper has yet to take, from `at`. Writes never wait for it.
 struct Outgoing { data: std.bytes.Bytes, at: u64 }
@@ -714,7 +764,7 @@ fn pump(mut s: Session, pool: Pool, mut poller: std.sys.Poller, mut child: std.s
         let hello = std.bytes.of_str(object(m))
         add_line(mut to, hello)
         if !s.modern { add_line(mut to, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")) }
-        note_sent(hello, mut opening)
+        opening.push("\"tincan-opening\"")
     }
     if first.len() > 0 { add_line(mut to, first) }
     let left: Option<std.time.Timer> = .None
@@ -735,7 +785,8 @@ fn pump(mut s: Session, pool: Pool, mut poller: std.sys.Poller, mut child: std.s
             while take_line(mut s.inbox) is .Some(line) {
                 let v = std.json.Value.parse_bytes(line) catch { std.json.Bad { .. } => std.json.Value.Null }
                 if v.get_view("method") is .Some(_) && v.get_view("id") is .Some(id) && full(s, pool) { refuse_full(pool, std.json.encode(id)); continue }
-                note_sent(line, mut s.owed)
+                if s.owed.is_empty() { heard = std.time.Timer.start() }
+                note_sent(line, mut s)
                 add_line(mut to, line)
             }
         } else if !leaving {
@@ -747,14 +798,14 @@ fn pump(mut s: Session, pool: Pool, mut poller: std.sys.Poller, mut child: std.s
                 if note && end_call(mut s, pool, line) { continue }
                 if !note && !(handle_line(mut s, pool, line) is .Helper) { continue }
                 if s.owed.is_empty() { heard = std.time.Timer.start() }
-                note_sent(line, mut s.owed)
+                note_sent(line, mut s)
                 add_line(mut to, line)
                 quiet = std.time.Timer.start()
             }
             while pool.back.try_recv() is .Ok(job) {
                 if !for_go(pool, job) { continue }
                 if s.owed.is_empty() { heard = std.time.Timer.start() }
-                note_sent(job.line, mut s.owed)
+                note_sent(job.line, mut s)
                 add_line(mut to, job.line)
                 quiet = std.time.Timer.start()
             }
@@ -762,11 +813,20 @@ fn pump(mut s: Session, pool: Pool, mut poller: std.sys.Poller, mut child: std.s
         if s.eof && !gone { cancel_all(pool); gone = true; leaving = true }
         if leaving && !closed && (to.data.len() == 0) { child.close_stdin(); closed = true }
         if leaving && left is .None { left = .Some(std.time.Timer.start()) }
+        // The app has much to read yet. The helper waits, as it would for the
+        // app itself, and is not to blame for it.
+        if pool.passing.load(.Acquire) > MAX_PASSING {
+            stuck = std.time.Timer.start()
+            heard = std.time.Timer.start()
+            quiet = std.time.Timer.start()
+            let _ = read_host(mut s, mut poller, 5_000_000)?
+            continue
+        }
         let got = child.read_stdout_within(mut from, if (to.data.len() == 0) { 20_000_000 } else { 2_000_000 }) catch {
             std.sys.IoError { kind: .TimedOut, .. } => {
-                if !leaving && !s.pinned && s.owed.is_empty() && quiet.elapsed_ms() > HELPER_IDLE_MS { leaving = true }
+                if !leaving && !s.pinned && !s.events && s.owed.is_empty() && s.streams.is_empty() && quiet.elapsed_ms() > HELPER_IDLE_MS { leaving = true }
                 // It owes an answer that no longer can come.
-                if !s.pinned && !s.owed.is_empty() && heard.elapsed_ms() > HELPER_ANSWER_MS { return }
+                if !s.owed.is_empty() && heard.elapsed_ms() > (if s.pinned { PINNED_ANSWER_MS } else { HELPER_ANSWER_MS }) { return }
                 let _ = read_host(mut s, mut poller, 5_000_000)?
                 continue
             },
@@ -776,17 +836,17 @@ fn pump(mut s: Session, pool: Pool, mut poller: std.sys.Poller, mut child: std.s
         quiet = std.time.Timer.start()
         heard = std.time.Timer.start()
         if s.pinned && s.launch.framing == "content-length" {
-            say_later(pool, from.view_of())
+            pass_on(pool, from.view_of())
             from.clear()
         } else {
             while take_line(mut from) is .Some(line) {
                 if !opening.is_empty() {
-                    note_answered(line, mut opening)
-                    if opening.is_empty() { continue }
+                    let v = std.json.Value.parse_bytes(line) catch { std.json.Bad { .. } => std.json.Value.Null }
+                    if v.get_view("method") is .None && forget(mut opening, std.json.encode(node(v, "id"))) { continue }
                 }
-                note_answered(line, mut s.owed)
+                note_answered(line, mut s)
                 line.push('\n')
-                say_later(pool, line)
+                pass_on(pool, line)
             }
         }
         let _ = read_host(mut s, mut poller, 0)?
@@ -903,13 +963,13 @@ fn mcp(flags: McpFlags) -> Option<u8> needs { Net, std.sys.Poll, std.sys.Process
     }
     let cwd = working_dir()
     let launch = launch_start(config.path, cwd)
-    let s = Session { config, id, project: project_label(repo_name(cwd)), inbox: std.bytes.Bytes.new(), eof: false, hello: "", launch, pinned: false, modern: false, listens: [], stopped: false, owed: [] }
+    let s = Session { config, id, project: project_label(repo_name(cwd)), inbox: std.bytes.Bytes.new(), eof: false, hello: "", launch, pinned: false, modern: false, listens: [], stopped: false, owed: [], streams: [], events: false, lost: 0 }
     let code: u8 = 0
     let caller = new_caller(s.config, s.id, s.project, 0)
     caller.hint = "<relay url>"
     let threads = std.tasks.Tasks.carrier_limit()
     let most = std.num.max(LEAST_WORKERS, std.num.min(WORKERS, if threads > SPARE_THREADS { threads - SPARE_THREADS } else { 0 }))
-    let pool = Pool { jobs: std.sync.Channel.unbounded<Job>(), back: std.sync.Channel.unbounded<Job>(), need: std.sync.Channel.unbounded<bool>(), busy: std.sync.Atomic.new(0u64), told: std.sync.Mutex.new(Told { upgrade: "", keyed: false, keyed_at: .None }), open: std.sync.Shared.new_mutex(Map.new<u64, OpenCall>()), seq: std.sync.Atomic.new(0u64), acking: std.sync.Atomic.new(0u64), broken: std.sync.Atomic.new(false), free: std.sync.Atomic.new(FIRST_WORKERS.to_i64()), spare: std.sync.Atomic.new((most - FIRST_WORKERS).to_i64()), out: std.sync.Channel.unbounded<Vec<u8>>(), unsaid: std.sync.Atomic.new(0u64), waiting: std.sync.Atomic.new(0u64), may_wait: most - KEPT_WORKERS, later: std.sync.Channel.unbounded<Job>(), aside: std.sync.Atomic.new(0u64) }
+    let pool = Pool { jobs: std.sync.Channel.unbounded<Job>(), back: std.sync.Channel.unbounded<Job>(), need: std.sync.Channel.unbounded<bool>(), busy: std.sync.Atomic.new(0u64), told: std.sync.Mutex.new(Told { upgrade: "", keyed: false, keyed_at: .None }), open: std.sync.Shared.new_mutex(Map.new<u64, OpenCall>()), seq: std.sync.Atomic.new(0u64), acking: std.sync.Atomic.new(0u64), broken: std.sync.Atomic.new(false), free: std.sync.Atomic.new(FIRST_WORKERS.to_i64()), spare: std.sync.Atomic.new((most - FIRST_WORKERS).to_i64()), out: std.sync.Channel.unbounded<Saying>(), unsaid: std.sync.Atomic.new(0u64), waiting: std.sync.Atomic.new(0u64), may_wait: most - KEPT_WORKERS, later: std.sync.Channel.unbounded<Job>(), aside: std.sync.Atomic.new(0u64), unread: std.sync.Atomic.new(0u64), passing: std.sync.Atomic.new(0u64) }
     let own = claude_env()
     let ppid = ParentSys.getppid()
     let registry = claude_registry(own, ppid)
@@ -931,6 +991,7 @@ fn mcp(flags: McpFlags) -> Option<u8> needs { Net, std.sys.Poll, std.sys.Process
         if flags.title { tasks.push_linear(fork { share_title(caller, own, registry, ppid.to_i64(), stop, title_done) }) }
         if woken { tasks.push_linear(fork { socket_wake(caller, pool, own, target, stop) }) }
         serve(mut s, caller, pool, woken, mut poller) catch { std.sys.IoError { path, kind } => { complain("tincan mcp: $path: $kind"); code = 1 } }
+        if pool.unread.load(.Acquire) > MAX_UNREAD { complain("tincan mcp: the app does not read its answers; stopping") }
         // However it ended, nothing more is sent for calls nobody waits for.
         cancel_all(pool)
         std.sync.WaitFlag.notify_all(stop)

@@ -399,3 +399,30 @@ func TestInstallScriptRefusesADirectoryInTheWay(t *testing.T) {
 		}
 	}
 }
+
+// Another install can move its own Go program in between this one's two.
+func TestInstallScriptLeavesAMatchingPairBesideAnotherInstall(t *testing.T) {
+	f := newFakeRelease(t, "v9.9.9", "9.9.9")
+	f.addBlood(t, "echo 9.9.9")
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	mv, err := exec.LookPath("mv")
+	if err != nil {
+		t.Skip(err)
+	}
+	dir, bin := t.TempDir(), t.TempDir()
+	// The first tincan to arrive finds the other install's tincan-go there.
+	shim := "#!/bin/sh\ncase \"$3\" in */tincan) [ -f " + bin + "/once ] || { echo other >\"$3-go\"; : >" + bin + "/once; } ;; esac\nexec " + mv + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "mv"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, out, err := runInstallScript(t, srv, "TINCAN_INSTALL_DIR="+dir, "PATH="+bin+":"+os.Getenv("PATH")); err != nil {
+		t.Fatalf("%v:\n%s", err, out)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "tincan-go")); !bytes.Equal(got, f.binary) {
+		t.Errorf("tincan-go is not this release's: %q", got)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 2 {
+		t.Errorf("install dir holds %v, want the two programs", entries)
+	}
+}
