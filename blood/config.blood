@@ -5,6 +5,12 @@ pub struct Config {
     pub relay: str,
     pub agent: str,
     pub path: str,
+    /// What the relay proves itself with, "" until Go has learned it.
+    pub key: str,
+    /// Whether the environment, not the file, names the relay.
+    pub fixed: bool,
+    /// Whether the key and addresses should be learned again.
+    pub stale: bool,
 }
 
 /// Why this program cannot serve a command itself. The Go companion can.
@@ -49,15 +55,21 @@ fn trim_slashes(s: str) -> str {
     s[0..n].clone()
 }
 
+/// How long what is known of the relay counts as fresh.
+const RELAY_INFO_NS: i64 = 86_400_000_000_000
+
 /// Loads the config, or fails `NeedsGo` when the relay is one this program
 /// cannot reach itself: none configured, https, or behind a proxy.
-fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { NeedsGo } {
+fn load_config() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { NeedsGo } {
     for name in ["TINCAN_PROXY", "HTTP_PROXY", "http_proxy"] {
         if env_or(name) != "" { fail NeedsGo {} }
     }
-    let path = config_path()?
-    let relay = ""
-    let agent = ""
+    read_config(config_path()?, env_or("TINCAN_RELAY"))?
+}
+
+/// Reads the config at `path`, with `over` in place of its relay unless "".
+fn read_config(path: str, over: str) -> Config needs { std.sys.Fs, std.sys.Clock } fails { NeedsGo } {
+    let c = Config { relay: "", agent: "", path: path.clone(), key: "", fixed: over != "", stale: false }
     let found = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail NeedsGo {} }
     if found {
         let raw = std.sys.Fs.read_text(path) catch {
@@ -66,12 +78,14 @@ fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { NeedsGo } {
         }
         let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail NeedsGo {} }
         if field(v, "proxy") != "" { fail NeedsGo {} }
-        relay = field(v, "relay")
-        agent = field(v, "agent")
+        c.relay = field(v, "relay")
+        c.agent = field(v, "agent")
+        c.key = field(v, "relay_key")
+        let learned = if (try std.time.parse_rfc3339(field(v, "relay_info_at"))) is .Ok(t) { t.ns } else { 0 }
+        c.stale = !c.fixed && (c.key == "" || std.sys.Clock.wall().ns - learned > RELAY_INFO_NS)
     }
-    let over = env_or("TINCAN_RELAY")
-    if over != "" { relay = over }
-    relay = trim_slashes(relay)
-    if !relay.starts_with("http://") { fail NeedsGo {} }
-    Config { relay, agent, path }
+    if c.fixed { c.relay = over.clone() }
+    c.relay = trim_slashes(c.relay)
+    if !c.relay.starts_with("http://") { fail NeedsGo {} }
+    c
 }

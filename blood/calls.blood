@@ -277,6 +277,7 @@ fn ask_tool(c: Caller, args: std.json.Value, keyed: bool) -> Done needs { http.C
     }
     let now = std.sys.Clock.wall().ns
     let id = field(a.body, "id")
+    c.sent.with { mut sent => let _ = sent.insert(id.clone()) }
     let to = field(a.body, "to")
     let target = node(a.body, "target")
     let status = field(a.body, "status")

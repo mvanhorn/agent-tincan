@@ -1,0 +1,309 @@
+namespace tincan
+
+// Wakes an idle Claude Code session through its own messaging socket. It only
+// looks at the inbox: the model takes the items by calling check_inbox.
+
+/// How long to rest between looks while something is waiting, since a look
+/// then returns at once.
+const RECHECK_NS: u64 = 15_000_000_000
+/// How many failed writes in a row end the wake, so that a session that
+/// cannot be woken stops looking as if it could.
+const PUSH_FAIL_LIMIT: u64 = 3
+/// How long a session whose socket kept failing waits before trying again.
+const PUSH_RETRY_NS: u64 = 300_000_000_000
+const LOOK_TIMEOUT_MS: u64 = 55_000
+
+struct Item { id: str, from: str, urgent: bool, rev: i64 }
+
+struct ReplyItem { id: str, to: str, generation: i64 }
+
+/// One look at the inbox, without the pings.
+struct Look {
+    total: i64,
+    queued: i64,
+    urgent: i64,
+    hidden: i64,
+    pending: Vec<Item>,
+    replies: Vec<ReplyItem>,
+    hidden_ids: Vec<str>,
+    pings: Vec<str>,
+}
+
+fn look_of(v: std.json.Value) -> Look {
+    let l = Look { total: num(v, "waiting"), queued: num(v, "queued"), urgent: num(v, "urgent"), hidden: num(v, "hidden"), pending: [], replies: [], hidden_ids: [], pings: [] }
+    if v.get_view("pending") is .Some(list) {
+        for i in 0..items(v, "pending") {
+            let .Some(p) = list.at_view(i) else { continue }
+            if ping_kind(p) { l.pings.push(field(p, "id")); continue }
+            l.pending.push(Item { id: field(p, "id"), from: field(p, "from"), urgent: flag(p, "urgent"), rev: num(p, "rev") })
+        }
+    }
+    if v.get_view("replies") is .Some(list) {
+        for i in 0..items(v, "replies") {
+            let .Some(r) = list.at_view(i) else { continue }
+            let req = node(r, "request")
+            l.replies.push(ReplyItem { id: field(req, "id"), to: field(req, "to"), generation: num(node(r, "reply"), "generation") })
+        }
+    }
+    if v.get_view("hidden_ids") is .Some(list) {
+        for i in 0..items(v, "hidden_ids") {
+            if list.at_view(i) is .Some(id) { l.hidden_ids.push(id.as_str() ?? "") }
+        }
+    }
+    let pings = num(v, "pings")
+    l.total = std.num.max(l.total - pings, 0)
+    l.queued = std.num.max(l.queued - pings, 0)
+    l
+}
+
+// The keys of the shared record. A request that is queued again is the same
+// request and an answer it gets again is a new one, so each needs a turn of its
+// own: the request key goes once the request leaves the queue, the revision
+// key names each return to it, and the reply key holds its generation. Windows
+// from before revisions know only the request key and leave the others alone,
+// so a request key without a revision key is such a window's delivery.
+fn request_key(id: str) -> str { "q:$id" }
+fn rev_key(p: Item) -> str { "v:${p.id}@${p.rev}" }
+fn reply_key(r: ReplyItem) -> str { "r:${r.id}#${r.generation}" }
+/// A bare count, from a relay that does not list what waits.
+fn count_key(n: i64) -> str { "q#$n" }
+
+fn rev_key_id(k: str) -> str {
+    let at = k.find("@") catch { std.NotFound => k.len() }
+    k[2..at].clone()
+}
+
+/// The text for `queued` requests, listed in `pending` as far as the relay
+/// lists them, and `replies`. It holds counts and names only.
+fn wake_notice(pending: Vec<Item>, replies: Vec<ReplyItem>, queued: i64, urgent_total: i64) -> str {
+    let names: Vec<str> = []
+    let urgent: i64 = 0
+    for p in pending {
+        if p.urgent { urgent += 1 }
+        if p.from != "" && !names.contains(p.from) { names.push(p.from.clone()) }
+    }
+    for r in replies { if r.to != "" && !names.contains(r.to) { names.push(r.to.clone()) } }
+    urgent = std.num.max(urgent, urgent_total)
+    let count = queued + replies.len().to_i64()
+    let who = if names.is_empty() { "" } else { " from ${std.text.join(names, ", ")}" }
+    let head = if urgent > 0 { "$urgent urgent ${plural(urgent, "request", "requests")} waiting. " } else { "" }
+    "$head$count Agent Tincan ${plural(count, "item", "items")} waiting$who. If tools are deferred, use ToolSearch with select:mcp__agent-tincan__check_inbox,mcp__agent-tincan__reply. Call check_inbox to take ${plural(count, "it", "them")}, then use the reply tool for each request."
+}
+
+/// How a delivery went. Wanting the lock and finding it held is not a try.
+struct Delivery { tried: bool, error: str }
+
+fn not_tried() -> Delivery { Delivery { tried: false, error: "" } }
+
+/// Announces the replies to asks this window sent and has not announced yet.
+/// They go through the shared record too, since a relay from before sessions
+/// shows a reply to every window. `own` outlives a failing socket.
+fn deliver_own(t: Target, f: WakeFile, mine: Vec<ReplyItem>, mut own: Set<str>) -> Delivery needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    forget_own(mine, mut own)
+    let any = false
+    for r in mine { if !own.contains(reply_key(r)) { any = true } }
+    if !any { return not_tried() }
+    // A lock that cannot be made is a failed write: nothing can be delivered.
+    let got = wake_lock(f) catch { e => return Delivery { tried: true, error: "lock: $e" } }
+    let .Some(lock) = move got else { return not_tried() }
+    defer std.sys.Fs.close_quiet(move lock)
+    let rec = wake_read(f)
+    let fresh: Vec<ReplyItem> = []
+    for r in mine {
+        let key = reply_key(r)
+        if own.contains(key) { continue }
+        if rec.contains(key) { let _ = own.insert(key); continue }
+        fresh.push(r.clone())
+    }
+    if fresh.is_empty() { return not_tried() }
+    let error = push(t, wake_notice([], fresh, 0, 0))
+    if error != "" { return Delivery { tried: true, error } }
+    let now = std.sys.Clock.wall().ns
+    for r in fresh {
+        let _ = own.insert(reply_key(r))
+        rec.insert(reply_key(r), now)
+    }
+    wake_write(f, rec) catch { e => return Delivery { tried: true, error: "delivered, but the record was not saved: $e" } }
+    Delivery { tried: true, error: "" }
+}
+
+/// Drops the keys of own replies that no longer wait.
+fn forget_own(mine: Vec<ReplyItem>, mut own: Set<str>) {
+    let listed = Set.new<str>()
+    for r in mine { let _ = listed.insert(reply_key(r)) }
+    own.retain { k => listed.contains(k) }
+}
+
+/// Announces what no window on this machine has announced yet. The lock is
+/// held for this one decision, so a busy window never holds up an idle one.
+/// `looked_at` is when the look behind `l` began: a delivery saved after that
+/// is newer than what `l` shows and is not taken as gone from the queue.
+fn deliver_shared(t: Target, f: WakeFile, l: Look, replies: Vec<ReplyItem>, looked_at: i64) -> Delivery needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let got = wake_lock(f) catch { e => return Delivery { tried: true, error: "lock: $e" } }
+    let .Some(lock) = move got else { return not_tried() }
+    defer std.sys.Fs.close_quiet(move lock)
+    let now = std.sys.Clock.wall().ns
+    let rec = wake_read(f)
+    let counted = l.pending.is_empty() && l.queued > 0
+    let listed = Set.new<str>()
+    for p in l.pending { let _ = listed.insert(request_key(p.id)) }
+    if counted { let _ = listed.insert(count_key(l.queued)) }
+    // Named for another window's project and still queued: that window's
+    // delivery of it stands.
+    for id in l.hidden_ids { let _ = listed.insert(request_key(id)) }
+    for r in replies { let _ = listed.insert(reply_key(r)) }
+    // With every queued request listed, one that is not has left the queue.
+    let complete = !counted && l.pending.len().to_i64() >= l.queued && l.hidden_ids.len().to_i64() >= l.hidden
+    let changed = false
+    for (k, at) in rec.entries() {
+        let age = now - at
+        let waits = if k.starts_with("v:") { listed.contains(request_key(rev_key_id(k))) } else { listed.contains(k) }
+        let count = k.starts_with("q#")
+        if waits && !count {
+            // Kept fresh, so a look that leaves it out does not make it new.
+            if age >= RECORD_KEEP_NS / 2 { rec.insert(k.clone(), now); changed = true }
+            continue
+        }
+        // A count names no request, so the same count can mean new work: it
+        // is not kept fresh, and goes as soon as the count changes.
+        let left = !waits && (count || (complete && (k.starts_with("q:") || k.starts_with("v:")))) && at < looked_at
+        if left || age >= RECORD_KEEP_NS { let _ = rec.remove(k); changed = true }
+    }
+    let revved = Set.new<str>()
+    for k in rec.keys() { if k.starts_with("v:") { let _ = revved.insert(rev_key_id(k)) } }
+    let pending: Vec<Item> = []
+    let fresh: Vec<ReplyItem> = []
+    let keys: Vec<str> = []
+    for p in l.pending {
+        let told = rec.contains(request_key(p.id))
+        if told && p.rev != 0 { told = rec.contains(rev_key(p)) || !revved.contains(p.id) }
+        if told { continue }
+        pending.push(p.clone())
+        keys.push(request_key(p.id))
+        if p.rev != 0 { keys.push(rev_key(p)) }
+    }
+    let queued = pending.len().to_i64()
+    if counted && !rec.contains(count_key(l.queued)) {
+        queued = l.queued
+        keys.push(count_key(l.queued))
+    }
+    for r in replies {
+        if !rec.contains(reply_key(r)) { fresh.push(r.clone()); keys.push(reply_key(r)) }
+    }
+    let error = ""
+    let tried = queued > 0 || !fresh.is_empty()
+    if tried { error = push(t, wake_notice(pending, fresh, queued, l.urgent)) }
+    if !tried || error != "" {
+        if changed { wake_write(f, rec) catch { e => std.sys.Stdio.eprintln("tincan socket wake: record: $e") } }
+        return Delivery { tried, error }
+    }
+    for k in keys { rec.insert(k.clone(), now) }
+    // Counted as a failed write: the next look would announce it again.
+    wake_write(f, rec) catch { e => return Delivery { tried, error: "delivered, but the record was not saved: $e" } }
+    Delivery { tried, error }
+}
+
+/// Half to all of `ns`, so windows that failed together do not retry together.
+fn jitter(ns: u64) -> u64 needs { std.sys.Clock } {
+    ns / 2 + std.sys.Clock.wall().ns.to_u64() % (ns / 2 + 1)
+}
+
+/// Announces waiting items into one session until `stop` or until its socket
+/// keeps failing, which it answers with false.
+fn wake_session(c: Caller, pool: Pool, t: Target, f: WakeFile, mut own: Set<str>, stop: std.sync.WaitFlag) -> bool needs { http.Client, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    // From here every relay call says this session is woken by its socket, so
+    // an asker hears that it will be prompted.
+    c.waking.store(true, .Release)
+    defer c.waking.store(false, .Release)
+    let backoff: u64 = 1_000_000_000
+    let fails: u64 = 0
+    loop {
+        if stop.wait_timeout(0) { return true }
+        let looked_at = std.sys.Clock.wall().ns
+        let got = try relay_call(c, "GET", "/v1/poll?peek=1&hold=25&replies=keep", "", LOOK_TIMEOUT_MS)
+        if stop.wait_timeout(0) { return true }
+        let l = match got {
+            .Ok(a) => look_of(a.body),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("tincan socket wake: ${call_error_text(e)}")
+                if e is .Unsent { find_relay(c) }
+                if stop.wait_timeout(jitter(backoff)) { return true }
+                backoff = std.num.min(backoff * 2, 30_000_000_000)
+                continue
+            },
+        }
+        if !answer_pings(c, pool, l.pings) && l.total <= 0 {
+            if stop.wait_timeout(jitter(backoff)) { return true }
+            backoff = std.num.min(backoff * 2, 30_000_000_000)
+            continue
+        }
+        backoff = 1_000_000_000
+        let mine: Vec<ReplyItem> = []
+        let rest: Vec<ReplyItem> = []
+        for r in l.replies { if sent_here(c, r.id) { mine.push(r.clone()) } else { rest.push(r.clone()) } }
+        if target_idle(t) {
+            let d = deliver_own(t, f, mine, mut own)
+            // A message just started a turn, so the session is no longer idle
+            // and the rest waits for the next look.
+            if note_push(d, mut fails) { return false }
+            if !d.tried && note_push(deliver_shared(t, f, l, rest, looked_at), mut fails) { return false }
+        } else {
+            forget_own(mine, mut own)
+        }
+        if l.total > 0 && stop.wait_timeout(RECHECK_NS) { return true }
+    }
+}
+
+fn sent_here(c: Caller, id: str) -> bool {
+    c.sent.with { mut sent => sent.contains(id) }
+}
+
+/// Counts failed writes in a row. True when there were too many.
+fn note_push(d: Delivery, mut fails: u64) -> bool needs { std.sys.Stdio } {
+    if d.error != "" {
+        fails += 1
+        std.sys.Stdio.eprintln("tincan socket wake: push: ${d.error}")
+    } else if d.tried {
+        fails = 0
+    }
+    fails >= PUSH_FAIL_LIMIT
+}
+
+/// Answers the pings a look lists. False when one could not be answered.
+fn answer_pings(c: Caller, pool: Pool, ids: Vec<str>) -> bool needs { http.Client, std.sys.Stdio } {
+    let ok = true
+    for id in ids {
+        match answer_ping(c, id, "channel") {
+            .Answered => {},
+            .Unclaimed => ok = false,
+            .Unsaid => { ok = false; run_later(pool, "pong", id) },
+        }
+    }
+    ok
+}
+
+/// Keeps one session awake until `stop`. While its socket fails the session
+/// stays live by whoami, which does not make it look as if it could be woken,
+/// and every so often the socket is checked again.
+fn socket_wake(c: Caller, pool: Pool, claude: ClaudeEnv, first: Option<Target>, stop: std.sync.WaitFlag) needs { http.Client, ParentSys, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let f = wake_file(c.config)
+    let own = Set.new<str>()
+    let target = first.clone()
+    loop {
+        if target is .Some(t) {
+            if wake_session(c, pool, t, f, mut own, stop) { return }
+            std.sys.Stdio.eprintln("tincan socket wake: session socket keeps failing; keeping the session live and trying again in 5m")
+        }
+        let left = PUSH_RETRY_NS
+        while left > 0 {
+            let nap = std.num.min(left, KEEPALIVE_NS)
+            if stop.wait_timeout(nap) { return }
+            left -= nap
+            if nap == KEEPALIVE_NS { keep_alive(c) }
+        }
+        match find_target(claude) {
+            .Ok(t) => target = .Some(t.clone()),
+            .Err(why) => { std.sys.Stdio.eprintln("tincan socket wake: $why"); target = .None },
+        }
+    }
+}

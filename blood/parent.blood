@@ -1,0 +1,8 @@
+namespace tincan
+
+/// The id of the process that started this one. std names this process but not
+/// its parent, and the parent is what shows that Claude Code itself, not a
+/// program run from its shell, started this server.
+shareable extern service ParentSys {
+    fn getppid() -> i32 = "getppid";
+}

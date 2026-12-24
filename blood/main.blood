@@ -56,7 +56,7 @@ fn hook() -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, std.sys.FsSys, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, std.sys.FsSys, std.os.Libc, ParentSys, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         let args = std.os.args()
         if (std.sys.Env.var("TINCAN_ENGINE") ?? "") != "go" {
             if args.len() == 1 && args[0] == "version" {
@@ -66,8 +66,8 @@ pub fn main() -> u8 {
             if args.len() == 2 && args[0] == "hook" && args[1] == "claude-code" {
                 if hook() is .Some(code) { return code }
             }
-            if args.len() == 1 && args[0] == "mcp" {
-                if mcp() is .Some(code) { return code }
+            if mcp_flags(args) is .Some(flags) {
+                if mcp(flags) is .Some(code) { return code }
             }
         }
         hand_off(args)

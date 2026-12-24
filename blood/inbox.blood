@@ -90,24 +90,34 @@ fn notice_guidance(host: bool, req: std.json.Value) -> str {
 
 fn ping_kind(v: std.json.Value) -> bool { field(v, "kind") == "ping" }
 
-/// Claims and answers a ping without the model. Returns its id when the
-/// answer did not get through and should be tried again.
-fn answer_ping(c: Caller, id: str) -> str needs { http.Client, std.sys.Stdio } {
-    let claimed = try relay_call(c, "POST", "/v1/requests/${path_id(id)}/claim", "", API_TIMEOUT_MS)
-    if claimed is .Err(e) {
-        if !(e is .Refused { code: 409, .. }) { std.sys.Stdio.eprintln("tincan check_inbox: ping $id claim failed: ${call_error_text(e)}") }
-        return ""
-    }
-    if send_pong(c, id) { "" } else { id.clone() }
+@derive(Copy)
+enum Pong {
+    Answered,
+    /// The claim failed, so the ping still waits.
+    Unclaimed,
+    /// Claimed, but the answer did not get through and should be sent again.
+    Unsaid,
 }
 
-fn send_pong(c: Caller, id: str) -> bool needs { http.Client, std.sys.Stdio } {
-    let body = "{\"body\":${std.json.encode("pong (answered by check_inbox, tincan $VERSION)")},\"status\":\"answered\"}"
+/// Claims and answers a ping without the model, for the part of the program
+/// named by `surface`.
+fn answer_ping(c: Caller, id: str, surface: str) -> Pong needs { http.Client, std.sys.Stdio } {
+    let claimed = try relay_call(c, "POST", "/v1/requests/${path_id(id)}/claim", "", API_TIMEOUT_MS)
+    if claimed is .Err(e) {
+        if e is .Refused { code: 409, .. } { return .Answered }
+        std.sys.Stdio.eprintln("tincan $surface: ping $id claim failed: ${call_error_text(e)}")
+        return .Unclaimed
+    }
+    if send_pong(c, id, surface) { .Answered } else { .Unsaid }
+}
+
+fn send_pong(c: Caller, id: str, surface: str) -> bool needs { http.Client, std.sys.Stdio } {
+    let body = "{\"body\":${std.json.encode("pong (answered by $surface, tincan $VERSION)")},\"status\":\"answered\"}"
     let r = try relay_call(c, "POST", "/v1/requests/${path_id(id)}/reply", body, API_TIMEOUT_MS)
     match r {
         .Ok(_) => true,
         .Err(.Refused { code: 409, .. }) => true,
-        .Err(e) => { std.sys.Stdio.eprintln("tincan check_inbox: ping $id reply failed: ${call_error_text(e)}"); false },
+        .Err(e) => { std.sys.Stdio.eprintln("tincan $surface: ping $id reply failed: ${call_error_text(e)}"); false },
     }
 }
 
@@ -150,8 +160,7 @@ fn inbox_tool(c: Caller, args: std.json.Value) -> Done needs { http.Client, std.
     for i in 0..requests.len() {
         let .Some(req) = requests.at_view(i) else { continue }
         if ping_kind(req) {
-            let again = answer_ping(c, field(req, "id"))
-            if again != "" { d.pongs.push(again) }
+            if answer_ping(c, field(req, "id"), "check_inbox") is .Unsaid { d.pongs.push(field(req, "id")) }
             continue
         }
         if flag(req, "from_guest") || field(req, "from") == "relay" { marked = true }

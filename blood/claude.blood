@@ -1,0 +1,131 @@
+namespace tincan
+
+// The Claude Code session that started this process: its registry file and
+// its messaging socket.
+
+const SOCKET_WRITE_NS: u64 = 3_000_000_000
+
+/// What Claude Code's registry says about a session. `status` is "idle" or
+/// "busy" and changes as the session works, so callers read it again.
+struct ClaudeSession { pid: i64, id: str, status: str, proc_start: str, socket: str }
+
+/// What Claude Code's environment says. Threads may not read the environment,
+/// so it is read once.
+struct ClaudeEnv {
+    /// Its config directory, "" when there is no home directory either.
+    dir: str,
+    socket: str,
+    token: str,
+    session: str,
+}
+
+fn claude_env() -> ClaudeEnv needs { std.sys.Env } {
+    let dir = env_or("CLAUDE_CONFIG_DIR")
+    if dir == "" && env_or("HOME") != "" { dir = "${env_or("HOME")}/.claude" }
+    ClaudeEnv { dir: trim_slashes(dir), socket: env_or("CLAUDE_CODE_MESSAGING_SOCKET"), token: env_or("CLAUDE_CODE_MESSAGING_TOKEN"), session: env_or("CLAUDE_CODE_SESSION_ID") }
+}
+
+/// The registry file Claude Code writes for its process `ppid`.
+fn claude_registry(own: ClaudeEnv, ppid: i32) -> str {
+    if own.dir == "" { "sessions/$ppid.json" } else { "${own.dir}/sessions/$ppid.json" }
+}
+
+/// The string under `key`, "" when absent, or `.None` when it is another kind.
+fn text_at(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = v.get_view(key) else { return .Some("") }
+    if x.is_null() { return .Some("") }
+    x.as_str()
+}
+
+/// Reads one registry file, or says why it cannot.
+fn read_claude(path: str) -> Result<ClaudeSession, str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => return .Err("claude session registry: open $path: $kind"),
+        std.Malformed { .. } => return .Err("claude session registry $path: not text"),
+    }
+    let bad: Result<ClaudeSession, str> = .Err("claude session registry $path: not a session")
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return bad }
+    if !v.is_object() { return bad }
+    let pid: i64 = 0
+    if v.get_view("pid") is .Some(p) {
+        if !p.is_null() {
+            let .Some(n) = p.as_i64() else { return bad }
+            pid = n
+        }
+    }
+    let .Some(id) = text_at(v, "sessionId") else { return bad }
+    let .Some(status) = text_at(v, "status") else { return bad }
+    let .Some(proc_start) = text_at(v, "procStart") else { return bad }
+    let .Some(socket) = text_at(v, "messagingSocketPath") else { return bad }
+    .Ok(ClaudeSession { pid, id, status, proc_start, socket })
+}
+
+/// A session this process may write to.
+struct Target {
+    socket: str,
+    token: str,
+    registry: str,
+    ppid: i64,
+    /// When the registered process started, so that a later process given the
+    /// same id is not taken for the session.
+    proc_start: str,
+}
+
+/// The session whose socket this process may write to, or why there is none.
+/// A program run from the session's shell inherits the same variables; the
+/// registry check is what keeps it from writing into the session above it.
+/// Only a process whose parent is the registered session passes. The reason
+/// never holds the token.
+fn find_target(own: ClaudeEnv) -> Result<Target, str> needs { std.sys.Fs, ParentSys } {
+    let ppid = ParentSys.getppid()
+    let socket = own.socket.clone()
+    let registry = claude_registry(own, ppid)
+    if socket == "" { return .Err("claude session socket: CLAUDE_CODE_MESSAGING_SOCKET is not set") }
+    let s = match read_claude(registry) {
+        .Ok(x) => x,
+        .Err(why) => return .Err(why),
+    }
+    if s.pid != ppid.to_i64() { return .Err("claude session socket $socket: registry $registry names pid ${s.pid}, parent is $ppid") }
+    if s.socket != socket { return .Err("claude session socket $socket: registry $registry names socket ${s.socket}") }
+    .Ok(Target { socket, token: own.token.clone(), registry, ppid: ppid.to_i64(), proc_start: s.proc_start.clone() })
+}
+
+/// Whether the session is idle now and is still the one found at the start.
+/// The registry's status time is when the status last changed, so its age says
+/// nothing: a window idle for hours is the one most in need of waking.
+fn target_idle(t: Target) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let .Ok(s) = read_claude(t.registry) else { return false }
+    s.status == "idle" && s.pid == t.ppid && s.proc_start == t.proc_start && alive(s.pid)
+}
+
+fn alive(pid: i64) -> bool needs { std.sys.Process } {
+    if pid <= 0 { return false }
+    std.sys.Process.kill(pid.to_u64(), 0) catch { std.os.Errno { code } => return code == std.os.EPERM }
+    true
+}
+
+/// Writes `content` to the session as one user message, which starts a turn.
+/// Returns why it failed, or "". Every push has a connection of its own, so a
+/// session that restarts in between costs nothing.
+fn push(t: Target, content: str) -> str needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    if t.token != "" { out.push_str("{\"token\":${std.json.encode(t.token)},\"type\":\"auth\"}\n") }
+    out.push_str("{\"message\":{\"content\":${std.json.encode(content)},\"role\":\"user\"},\"type\":\"user\"}\n")
+    let until = std.sys.Clock.now() + SOCKET_WRITE_NS
+    // Not blocking, so a session that stopped reading cannot hold this up.
+    let fd = std.os.unix_connect_nonblocking(t.socket) catch { e => return "claude session socket ${t.socket}: connect: $e" }
+    defer std.sys.Fs.close_quiet(move fd)
+    let sent: u64 = 0
+    while sent < out.len() {
+        let n = std.sys.Net.send_from(fd, out, sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0,
+            std.sys.IoError { kind, .. } => return "claude session socket ${t.socket}: write: $kind",
+        }
+        sent += n
+        if n == 0 {
+            if std.sys.Clock.now() > until { return "claude session socket ${t.socket}: write: timed out" }
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+        }
+    }
+    ""
+}

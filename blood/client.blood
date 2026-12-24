@@ -8,6 +8,14 @@ struct Caller {
     /// The Go helper's path and environment.
     go: str,
     env: Vec<str>,
+    /// Where the relay answers, which can change while this runs.
+    base: std.sync.Mutex<str>,
+    /// When a moved relay was last looked for.
+    looked: std.sync.Mutex<Option<u64>>,
+    /// Whether this session is being woken by its socket. Every call says so.
+    waking: std.sync.Atomic<bool>,
+    /// The asks this session sent, whose replies it announces itself.
+    sent: std.sync.Mutex<Set<str>>,
 }
 
 /// How a relay call failed.
@@ -30,10 +38,11 @@ const API_TIMEOUT_MS: u64 = 30_000
 
 /// Makes one relay call. `body` is JSON, "" for none.
 fn relay_call(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> Answer needs { http.Client } fails { CallError } {
-    let url = "${c.config.relay}$path"
+    let url = "${c.base.with { mut b => b.clone() }}$path"
+    let features = if c.waking.load(.Acquire) { "ping,kept-open,socket-wake" } else { "ping,kept-open" }
     let made = try {
-        let req = (if method == "GET" { http.ClientRequest.get(url) } else if method == "PUT" { http.ClientRequest.put(url) } else { http.ClientRequest.post(url) })
-            .with_header("X-Tincan-Features", "ping,kept-open")?
+        let req = (if method == "GET" { http.ClientRequest.get(url) } else if method == "PUT" { http.ClientRequest.put(url) } else if method == "DELETE" { http.ClientRequest.delete(url) } else { http.ClientRequest.post(url) })
+            .with_header("X-Tincan-Features", features)?
             .with_header("X-Tincan-Version", VERSION)?
             .with_header("X-Tincan-Platform", PLATFORM)?
             .with_max_response_bytes(MAX_RESPONSE)
@@ -86,4 +95,53 @@ fn path_id(id: str) -> str {
         }
     }
     b.finish()
+}
+
+const FIND_EVERY_NS: u64 = 30_000_000_000
+const FIND_TIMEOUT_NS: u64 = 60_000_000_000
+
+/// Looks for a relay that no longer answers where it was, at most every
+/// FIND_EVERY_NS. Only Go can search the tailnet for it. It saves what it
+/// finds in the config, where this and every later process reads it.
+fn find_relay(c: Caller) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let due = c.looked.with { mut at =>
+        let ok = if at is .Some(t) { now - t >= FIND_EVERY_NS } else { true }
+        if ok { at = .Some(now) }
+        ok
+    }
+    if !due || follow_config(c) { return }
+    let known = read_config(c.config.path, "") catch { NeedsGo { .. } => return }
+    // Without the relay's key there is no telling it from another machine.
+    if known.key != "" { ask_go(c) }
+}
+
+/// Makes Go call the relay once, which has it find a relay that moved and
+/// refresh the key and addresses it finds one by.
+fn ask_go(c: Caller) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if c.config.fixed { return }
+    let cmd = std.sys.command(c.go)
+    cmd.args.push("agents")
+    cmd.env = .Some(c.env.clone())
+    cmd.timeout_ns = FIND_TIMEOUT_NS
+    let _ = try std.sys.Process.run_status(cmd)
+    let _ = follow_config(c)
+}
+
+/// Moves to the relay address in the config. True when it is a new one.
+fn follow_config(c: Caller) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if c.config.fixed { return false }
+    let now = read_config(c.config.path, "") catch { NeedsGo { .. } => return false }
+    c.base.with { mut b =>
+        let moved = b != now.relay
+        if moved { b = now.relay.clone() }
+        moved
+    }
+}
+
+fn close_caller(move c: Caller) {
+    let Caller { config: _, session: _, project: _, go: _, env: _, base, looked, waking: _, sent } = move c
+    let _ = std.sync.Mutex.into_inner(move base)
+    let _ = std.sync.Mutex.into_inner(move looked)
+    let _ = std.sync.Mutex.into_inner(move sent)
 }

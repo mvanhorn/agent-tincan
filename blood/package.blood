@@ -2,7 +2,7 @@ Package {
     name: "tincan"
     version: "0.1.0"
     entry: "tincan.main"
-    ffi: Ffi { symbols: ["execve"] }
+    ffi: Ffi { symbols: ["execve", "getppid"] }
     deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

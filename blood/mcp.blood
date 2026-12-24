@@ -17,14 +17,21 @@ struct Session {
     launch: Launch,
     /// Set when the host speaks something only Go does, so Go keeps the session.
     pinned: bool,
+    /// Whether the host opened with server/discover, as MCP 2026-07-28 does.
+    modern: bool,
+    /// The host's open subscriptions/listen calls, as encoded JSON ids.
+    listens: Vec<str>,
+    /// Set by a signal that asks this program to end.
+    stopped: bool,
 }
 
 /// What a host line needs.
 @derive(Copy)
 enum Step { Done, Helper }
 
-/// One tool call for a worker.
-struct Job { id: str, name: str, args: str, host: str, line: Vec<u8> }
+/// One tool call for a worker. `extra` is what its result holds beside the
+/// tool's own, as JSON members. With no `line` it is work of this program's own.
+struct Job { id: str, name: str, args: str, host: str, line: Vec<u8>, extra: str }
 
 /// What the workers share: what the agent was already told, and stdout.
 struct Told {
@@ -62,26 +69,38 @@ fn finish(pool: Pool, job: Job, d: Done) needs { std.sys.Stdio, std.sys.Clock } 
         for m in d.more { content.push(m.clone()) }
         let extra = if d.is_error { ",\"isError\":true" } else { "" }
         if d.task != 0 { extra.push(",\"structuredContent\":{\"task_id\":${d.task}}") }
-        reply_result(job.id, "{\"content\":[${std.text.join(content, ",")}]$extra}") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tincan mcp: the app closed its end") }
+        reply_result(job.id, "{\"content\":[${std.text.join(content, ",")}]$extra${job.extra}}") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tincan mcp: the app closed its end") }
     }
 }
 
 /// Runs calls until there are no more. One that Go must make goes to `back`.
-fn work(c: Caller, pool: Pool) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+fn work(c: Caller, pool: Pool) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     loop {
         let job = pool.jobs.recv() catch { std.sync.ChannelClosed => return }
+        if job.line.is_empty() {
+            if job.name == "pong" { retry_pongs(c, [job.id.clone()], "channel") } else { ask_go(c) }
+            continue
+        }
         let args = std.json.Value.parse(job.args) catch { std.json.Bad { .. } => std.json.Value.Null }
         let keyed = job.name == "ask" && send_keys(c, pool)
         let r = try run_tool(c, job.name, args, keyed)
         match r {
             .Ok(d) => {
                 finish(pool, job, d)
-                retry_pongs(c, d.pongs)
+                retry_pongs(c, d.pongs, "check_inbox")
             },
-            .Err(.UseGo) => { let _ = pool.back.try_send(move job) },
+            .Err(.UseGo) => {
+                let _ = follow_config(c)
+                let _ = pool.back.try_send(move job)
+            },
         }
         let _ = pool.busy.fetch_sub(1, .AcqRel)
     }
+}
+
+/// Leaves `name` to a worker, beside the host's own calls.
+fn run_later(pool: Pool, name: str, id: str) {
+    let _ = pool.jobs.try_send(Job { id: id.clone(), name: name.clone(), args: "", host: "", line: [], extra: "" })
 }
 
 /// Whether the relay takes a key on a send. One that cannot say gets sends
@@ -98,11 +117,11 @@ fn send_keys(c: Caller, pool: Pool) -> bool needs { http.Client, std.sys.Clock }
 }
 
 /// Sends again the pings whose answer did not get through.
-fn retry_pongs(c: Caller, ids: Vec<str>) needs { http.Client, std.sys.Stdio, std.tasks.Tasks } {
+fn retry_pongs(c: Caller, ids: Vec<str>, surface: str) needs { http.Client, std.sys.Stdio, std.tasks.Tasks } {
     for id in ids {
         for ms in [200i64, 1000, 3000] {
             std.tasks.sleep(std.time.Duration { ns: ms * 1_000_000 }) catch { std.tasks.Cancelled => return }
-            if send_pong(c, id) { break }
+            if send_pong(c, id, surface) { break }
         }
     }
 }
@@ -115,11 +134,19 @@ fn reply_result(id: str, body: str) needs { std.sys.Stdio } fails { std.sys.IoEr
     write_line("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$body}")?
 }
 
+/// `reply_result` while workers may be writing too.
+fn answer(pool: Pool, id: str, body: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    pool.told.with { mut _told => reply_result(id, body)? }
+}
+
 /// Reads more from the host, waiting at most `timeout_ns`. False when nothing came.
 fn read_host(mut s: Session, mut poller: std.sys.Poller, timeout_ns: u64) -> bool needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
     if s.eof { return false }
     let events: Vec<std.sys.PollEvent> = []
     if std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))? == 0 { return false }
+    let host = false
+    for e in events { if e.token.raw == SIGNAL_TOKEN { s.stopped = true; s.eof = true } else { host = true } }
+    if s.stopped || !host { return true }
     if std.sys.Stdio.read_in(mut s.inbox)? == 0 { s.eof = true }
     true
 }
@@ -138,6 +165,75 @@ fn take_line(mut b: std.bytes.Bytes) -> Option<Vec<u8>> {
     .Some(line)
 }
 
+const META_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+const META_CLIENT: str = "io.modelcontextprotocol/clientInfo"
+const META_CAPS: str = "io.modelcontextprotocol/clientCapabilities"
+const META_SUBSCRIPTION: str = "io.modelcontextprotocol/subscriptionId"
+const MODERN: str = "2026-07-28"
+
+/// How a request says it should be answered.
+@derive(Copy)
+enum Manner {
+    /// As every protocol before 2026-07-28, by what the session agreed on.
+    Session,
+    /// As 2026-07-28, whose requests each carry their own version.
+    Modern,
+    /// In a way only Go has words for.
+    Odd,
+}
+
+/// Reads a request's manner from its params. server/discover may leave out
+/// what every other request must carry.
+fn manner_of(params: std.json.Value, discover: bool) -> Manner {
+    let meta = node(params, "_meta")
+    let version = field(meta, META_VERSION)
+    if version < MODERN && !(discover && version == "") { return .Session }
+    if version != MODERN && version != "" { return .Odd }
+    let caps = meta.get_view(META_CAPS)
+    if caps is .Some(c) { if !c.is_object() { return .Odd } } else if !discover { return .Odd }
+    if meta.get_view(META_CLIENT) is .Some(c) { if !c.is_object() { return .Odd } }
+    .Modern
+}
+
+/// Adds a request to the launch record, as Go's recorder does.
+fn note_launch(mut l: Launch, method: str, p: std.json.Value) needs { std.sys.Clock, std.sys.Fs } {
+    let about = node(node(p, "_meta"), META_CLIENT)
+    if !about.is_null() && !about.is_object() { return }
+    if method == "initialize" { l.client = client_name(node(p, "clientInfo")); l.initialized = now_text() }
+    else if method == "server/discover" { l.client = client_name(about); l.initialized = now_text() }
+    else if method == "tools/list" { l.tools_listed = now_text() }
+    else if method == "tools/call" {
+        l.tool_calls += 1
+        // Later calls change nothing that is read while this runs.
+        if l.tool_calls != 1 { return }
+    } else { return }
+    launch_save(l)
+}
+
+fn client_name(info: std.json.Value) -> str {
+    "${field(info, "name")} ${field(info, "version")}".trim()
+}
+
+/// What a 2026-07-28 result says of the server that made it, open for more.
+fn server_meta() -> str { "\"_meta\":{$SERVER_META_A$VERSION$SERVER_META_B" }
+
+fn listen_end(id: str) -> str { "{\"resultType\":\"complete\",${server_meta()},\"$META_SUBSCRIPTION\":$id}}" }
+
+/// Ends the subscription a cancel names. False when it names none.
+fn end_listen(mut s: Session, pool: Pool, line: [u8]) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if s.listens.is_empty() { return false }
+    let v = std.json.Value.parse_bytes(line) catch { std.json.Bad { .. } => return false }
+    if field(v, "method") != "notifications/cancelled" { return false }
+    let id = std.json.encode(node(node(v, "params"), "requestId"))
+    for i in 0..s.listens.len() {
+        if s.listens[i] != id { continue }
+        let _ = s.listens.remove(i) catch { std.NotFound => return false }
+        answer(pool, id, listen_end(id))?
+        return true
+    }
+    false
+}
+
 /// Handles one host line that this program can answer alone.
 fn handle_line(mut s: Session, pool: Pool, line: [u8]) -> Step needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let v = std.json.Value.parse_bytes(line) catch { std.json.Bad { .. } => { if s.hello == "" { s.pinned = true }; return .Helper } }
@@ -145,52 +241,73 @@ fn handle_line(mut s: Session, pool: Pool, line: [u8]) -> Step needs { std.sys.S
     let method = field(v, "method")
     let .Some(idv) = v.get_view("id") else {
         // A notification. Only a helper with calls in flight has a use for one.
+        let _ = end_listen(mut s, pool, line)?
         return .Done
     }
     let id = std.json.encode(idv)
-    if method == "initialize" {
-        let .Some(p) = v.get_view("params") else { return .Helper }
+    let p = node(v, "params")
+    note_launch(mut s.launch, method, p)
+    let manner = manner_of(p, method == "server/discover")
+    if method == "server/discover" {
+        if !(manner is .Modern) || !(p.is_object() || p.is_null()) || !(s.hello == "" || s.modern) {
+            if s.hello == "" { s.pinned = true }
+            return .Helper
+        }
+        if s.hello == "" { s.hello = std.bytes.to_str(line) ?? "" }
+        s.modern = true
+        answer(pool, id, "$DISCOVER_A$VERSION$DISCOVER_B$VERSION$DISCOVER_C")?
+        return .Done
+    }
+    if method == "initialize" && s.hello == "" {
         let version = field(p, "protocolVersion")
         if !(version == "2024-11-05" || version == "2025-03-26" || version == "2025-06-18" || version == "2025-11-25") {
             s.pinned = true
             return .Helper
         }
         s.hello = std.bytes.to_str(line) ?? ""
-        if p.get_view("clientInfo") is .Some(c) { s.launch.client = "${field(c, "name")} ${field(c, "version")}".trim() }
-        s.launch.initialized = now_text()
-        launch_save(s.launch)
-        reply_result(id, "$INIT_A$version$INIT_B$VERSION$INIT_C")?
+        answer(pool, id, "$INIT_A$version$INIT_B$VERSION$INIT_C")?
         return .Done
     }
     if s.hello == "" {
-        // server/discover, or a host that skips the handshake: Go's rules apply.
+        // A host that skips the handshake: Go's rules apply.
         s.pinned = true
         return .Helper
     }
-    if method == "ping" { reply_result(id, "{}")?; return .Done }
-    if method == "tools/list" {
-        s.launch.tools_listed = now_text()
-        launch_save(s.launch)
-        reply_result(id, TOOLS)?
+    let modern = manner is .Modern
+    if manner is .Odd { return .Helper }
+    // 2026-07-28 has no ping.
+    if method == "ping" && !modern { answer(pool, id, "{}")?; return .Done }
+    if method == "tools/list" && field(p, "cursor") == "" {
+        answer(pool, id, if modern { "{\"resultType\":\"complete\",${server_meta()}},${TOOLS[1..TOOLS.len()]}" } else { TOOLS })?
+        return .Done
+    }
+    if method == "subscriptions/listen" && (modern || s.modern) && node(p, "notifications").is_object() {
+        // The tools never change while this runs, so all there is to say is
+        // that the host is subscribed, and later that it no longer is. A
+        // subscription to nothing ends at once.
+        let tools = if flag(node(p, "notifications"), "toolsListChanged") { "\"toolsListChanged\":true" } else { "" }
+        pool.told.with { mut _told =>
+            write_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"_meta\":{\"$META_SUBSCRIPTION\":$id},\"notifications\":{$tools}}}")?
+        }
+        if tools != "" { s.listens.push(id) } else { answer(pool, id, listen_end(id))? }
         return .Done
     }
     if method == "tools/call" {
-        s.launch.tool_calls += 1
-        if s.launch.tool_calls == 1 { launch_save(s.launch) }
-        let p = node(v, "params")
         let args = node(p, "arguments")
         if args.is_null() { args = std.json.Value.parse("{}") catch { std.json.Bad { .. } => std.json.Value.Null } }
         if is_native(field(p, "name"), args) {
+            let extra = if s.modern { ",\"resultType\":\"complete\"" } else { "" }
+            if modern { extra.push(",${server_meta()}}") }
             let _ = pool.busy.fetch_add(1, .AcqRel)
-            let _ = pool.jobs.try_send(Job { id, name: field(p, "name"), args: std.json.encode(args), host: s.launch.client.clone(), line: line.to_vec() })
+            let _ = pool.jobs.try_send(Job { id, name: field(p, "name"), args: std.json.encode(args), host: s.launch.client.clone(), line: line.to_vec(), extra })
             return .Done
         }
     }
     .Helper
 }
 
-fn keep_alive(s: Session) needs { std.sys.Stdio, http.Client } {
-    let _ = relay_get(s.config, "/v1/whoami", s.project, s.id, 5000) catch { e => { std.sys.Stdio.eprintln("tincan mcp: keep session: the relay did not answer"); return } }
+fn keep_alive(c: Caller) needs { std.sys.Stdio, http.Client } {
+    let _ = relay_call(c, "GET", "/v1/whoami", "", 5000) catch { e => { std.sys.Stdio.eprintln("tincan mcp: keep session: the relay did not answer"); return } }
 }
 
 /// The requests a helper still owes an answer, as encoded JSON ids.
@@ -249,12 +366,13 @@ fn run_helper(mut s: Session, pool: Pool, mut poller: std.sys.Poller, first: [u8
     opts.stderr = .Inherit
     let child = std.sys.spawn_io(helper_command(s), opts)?
     let done = try pump(mut s, pool, mut poller, mut child, first, mut owed)
-    if done.is_ok() {
+    if done.is_ok() && !s.stopped {
         let _ = std.sys.IoChild.close_exit(move child)?
     } else {
         std.sys.IoChild.abort(move child)
     }
     if s.pinned { s.eof = true }
+    if s.stopped { return }
     // A helper that died owes answers. Say so rather than send anything again.
     for id in owed {
         write_line("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"tincan-go stopped before it answered; check with get_reply or check_inbox before sending again\"}}")?
@@ -264,16 +382,18 @@ fn run_helper(mut s: Session, pool: Pool, mut poller: std.sys.Poller, first: [u8
 /// Passes messages between the host and a helper until the helper is done.
 fn pump(mut s: Session, pool: Pool, mut poller: std.sys.Poller, mut child: std.sys.IoChild, first: [u8], mut owed: Vec<str>) needs { std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let from = std.bytes.Bytes.new()
-    // The helper answers the replayed initialize; the host already has one.
+    // The helper answers the replayed opening; the host already has one.
     let swallow = false
     if !s.pinned {
-        child.write_all("${s.hello}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")?
+        child.write_all("${s.hello}\n")?
+        if !s.modern { child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")? }
         swallow = true
     }
     if first.len() > 0 { child.write_all(first)?; child.write_all("\n")?; note_sent(first, mut owed) }
     let quiet = std.time.Timer.start()
     let closed = false
     loop {
+        if s.stopped { return }
         if s.pinned {
             // Everything goes through as it came, whatever its framing.
             if s.inbox.len() > 0 { child.write_all(s.inbox)?; s.inbox.clear() }
@@ -282,6 +402,7 @@ fn pump(mut s: Session, pool: Pool, mut poller: std.sys.Poller, mut child: std.s
                 if line.len() == 0 { continue }
                 // A notification such as a cancel may be about a call Go has.
                 let note = is_notification(line)
+                if note && end_listen(mut s, pool, line)? { continue }
                 if !note && !((handle_line(mut s, pool, line)?) is .Helper) { continue }
                 note_sent(line, mut owed)
                 child.write_all(line)?
@@ -342,9 +463,10 @@ fn idle(pool: Pool) -> bool {
     pool.busy.load(.Acquire) == 0 && pool.back.len() == 0
 }
 
-fn serve(mut s: Session, pool: Pool, mut poller: std.sys.Poller) needs { std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+fn serve(mut s: Session, c: Caller, pool: Pool, woken: bool, mut poller: std.sys.Poller) needs { std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } fails { std.sys.IoError } {
     let checked = false
     loop {
+        if s.stopped { return }
         if !checked && s.inbox.len() > 0 {
             checked = true
             s.launch.framing = if is_framed(s.inbox) { "content-length" } else { "newline" }
@@ -358,7 +480,8 @@ fn serve(mut s: Session, pool: Pool, mut poller: std.sys.Poller) needs { std.sys
         if pool.back.try_recv() is .Ok(job) { run_helper(mut s, pool, mut poller, job.line)?; continue }
         if idle(pool) {
             if s.eof { return }
-            if !read_host(mut s, mut poller, KEEPALIVE_NS)? { keep_alive(s) }
+            // A session woken by its socket is kept live by that.
+            if !read_host(mut s, mut poller, KEEPALIVE_NS)? && !woken { keep_alive(c) }
         } else if s.eof {
             std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
         } else {
@@ -367,10 +490,41 @@ fn serve(mut s: Session, pool: Pool, mut poller: std.sys.Poller) needs { std.sys
     }
 }
 
-/// `tincan mcp`, or `.None` when Go must run the whole session: an app whose
-/// session wakes or status only Go handles so far, or a relay only Go reaches.
-fn mcp() -> Option<u8> needs { std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client } {
-    for name in ["CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "T3CODE_THREAD_ID", "TINCAN_WORKER_REQUEST"] {
+const SIGNAL_TOKEN: u64 = 2
+
+/// The options of `tincan mcp` this program knows.
+@derive(Copy)
+struct McpFlags { wake: bool, title: bool }
+
+/// The options in `args`, or `.None` when Go must read them.
+fn mcp_flags(args: Vec<str>) -> Option<McpFlags> {
+    if args.len() == 0 || args[0] != "mcp" { return .None }
+    let f = McpFlags { wake: true, title: false }
+    for i in 1..args.len() {
+        let at = args[i].find("=") catch { std.NotFound => args[i].len() }
+        let value = if at == args[i].len() { "true" } else { args[i][at + 1..args[i].len()].clone() }
+        let on = value == "1" || value == "t" || value == "T" || value == "TRUE" || value == "true" || value == "True"
+        if !on && !(value == "0" || value == "f" || value == "F" || value == "FALSE" || value == "false" || value == "False") { return .None }
+        let name = args[i][0..at].clone()
+        if name == "--wake-socket" { f.wake = on } else if name == "--share-title" { f.title = on } else { return .None }
+    }
+    .Some(f)
+}
+
+/// The Claude Code session to wake, if this process may. It says why not only
+/// when there is a socket that does not check out, so other apps log nothing.
+fn wake_target(on: bool, own: ClaudeEnv) -> Option<Target> needs { std.sys.Fs, std.sys.Stdio, ParentSys } {
+    if !on || own.socket == "" { return .None }
+    match find_target(own) {
+        .Ok(t) => .Some(t.clone()),
+        .Err(why) => { std.sys.Stdio.eprintln("tincan mcp: socket wake off: $why"); .None },
+    }
+}
+
+/// `tincan mcp`, or `.None` when Go must run the whole session: one whose
+/// status and replies only Go routes so far, or a relay only Go reaches.
+fn mcp(flags: McpFlags) -> Option<u8> needs { std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Net, std.os.Libc, ParentSys, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client } {
+    for name in ["T3CODE_THREAD_ID", "TINCAN_WORKER_REQUEST"] {
         if env_or(name) != "" { return .None }
     }
     if !(std.sys.Fs.exists(go_path()) ?? false) { return .None }
@@ -380,23 +534,58 @@ fn mcp() -> Option<u8> needs { std.sys.Stdio, std.sys.Poll, std.sys.Process, std
         let raw = std.sys.Random.bytes(8) catch { e => return .None }
         id = "mcp-${std.enc.hex_str(raw)}"
     }
-    let cwd = working_dir()
-    let launch = launch_start(config.path, cwd)
-    let s = Session { config, id, project: project_label(repo_name(cwd)), inbox: std.bytes.Bytes.new(), eof: false, hello: "", launch, pinned: false }
     let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return .None }
     std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return .None }
-    let code: u8 = 0
-    let caller = Caller { config: s.config.clone(), session: s.id.clone(), project: s.project.clone(), go: go_path(), env: helper_env(s.id) }
-    let pool = Pool { jobs: std.sync.Channel.unbounded<Job>(), back: std.sync.Channel.unbounded<Job>(), busy: std.sync.Atomic.new(0u64), told: std.sync.Mutex.new(Told { upgrade: "", keyed: false, keyed_at: .None }) }
-    scope {
-        let workers = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..WORKERS { workers.push_linear(fork { work(caller, pool) }) }
-        serve(mut s, pool, mut poller) catch { std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("tincan mcp: $path: $kind"); code = 1 } }
-        std.sync.Channel.close(pool.jobs)
-        std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+    // An app may end its servers with a signal. That should end this one as
+    // closing its input does, with the roster told. The watch starts before
+    // the workers, which on Linux must inherit it, and lasts until the exit.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return .None }
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: SIGNAL_TOKEN }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => {} }
     }
+    let cwd = working_dir()
+    let launch = launch_start(config.path, cwd)
+    let s = Session { config, id, project: project_label(repo_name(cwd)), inbox: std.bytes.Bytes.new(), eof: false, hello: "", launch, pinned: false, modern: false, listens: [], stopped: false }
+    let code: u8 = 0
+    let caller = Caller { config: s.config.clone(), session: s.id.clone(), project: s.project.clone(), go: go_path(), env: helper_env(s.id), base: std.sync.Mutex.new(s.config.relay.clone()), looked: std.sync.Mutex.new(.None), waking: std.sync.Atomic.new(false), sent: std.sync.Mutex.new(Set.new<str>()) }
+    let pool = Pool { jobs: std.sync.Channel.unbounded<Job>(), back: std.sync.Channel.unbounded<Job>(), busy: std.sync.Atomic.new(0u64), told: std.sync.Mutex.new(Told { upgrade: "", keyed: false, keyed_at: .None }) }
+    let own = claude_env()
+    let ppid = ParentSys.getppid()
+    let registry = claude_registry(own, ppid)
+    // Only a Claude Code process has a registry file, so no other app gets a
+    // thread that reads one.
+    let claude = std.sys.Fs.exists(registry) ?? false
+    let target = wake_target(flags.wake, own)
+    let woken = target is .Some(_)
+    let stop = std.sync.WaitFlag.new()
+    let status_done = std.sync.WaitFlag.new()
+    let title_done = std.sync.WaitFlag.new()
+    scope {
+        let tasks = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..WORKERS { tasks.push_linear(fork { work(caller, pool) }) }
+        if s.config.stale { run_later(pool, "refresh", "") }
+        if claude { tasks.push_linear(fork { host_status(caller, registry, ppid.to_i64(), stop, status_done) }) }
+        if flags.title { tasks.push_linear(fork { share_title(caller, own, registry, ppid.to_i64(), stop, title_done) }) }
+        if woken { tasks.push_linear(fork { socket_wake(caller, pool, own, target, stop) }) }
+        serve(mut s, caller, pool, woken, mut poller) catch { std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("tincan mcp: $path: $kind"); code = 1 } }
+        std.sync.WaitFlag.notify_all(stop)
+        // Each says its last word to the relay, unless the relay is gone.
+        if claude { let _ = status_done.wait_timeout((STATUS_STOP_MS + 500) * 1_000_000) }
+        if flags.title { let _ = title_done.wait_timeout(TITLE_CLEAR_MS * 1_000_000) }
+        s.launch.ended = now_text()
+        launch_save(s.launch)
+        if s.stopped { code = 1 }
+        // A look at the inbox can take most of a minute to come back, and
+        // nothing waits for it, so the process ends here.
+        if claude || flags.title || woken || s.stopped { std.sys.Process.exit(code) }
+        std.sync.Channel.close(pool.jobs)
+        std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.WaitFlag.close(move stop)
+    std.sync.WaitFlag.close(move status_done)
+    std.sync.WaitFlag.close(move title_done)
+    std.sys.Signals.close(move signals) catch { std.sys.IoError { .. } => {} }
     close_pool(move pool)
-    s.launch.ended = now_text()
-    launch_save(s.launch)
+    close_caller(move caller)
     .Some(code)
 }

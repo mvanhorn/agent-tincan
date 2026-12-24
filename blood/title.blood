@@ -1,0 +1,132 @@
+namespace tincan
+
+// `tincan mcp --share-title`: shows the Claude Code session's title as this
+// agent's working_on line. It reads the transcript's title records only.
+
+/// The relay's limit on a roster line, in characters.
+const TITLE_CHARS: u64 = 120
+/// Longer transcript lines hold messages, never titles, and are skipped
+/// without being kept.
+const TITLE_LINE: u64 = 65_536
+const TITLE_CLEAR_MS: u64 = 5000
+
+/// The id of the session this server runs in. It is read every time, because
+/// /clear or a resume moves the window to a new one.
+fn session_id(own: ClaudeEnv, registry: str, ppid: i64) -> str needs { std.sys.Fs } {
+    if read_claude(registry) is .Ok(s) { if s.pid == ppid && s.id != "" { return s.id.clone() } }
+    own.session.clone()
+}
+
+/// Whether `id` can be a transcript's file name and nothing else.
+fn plain_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+        if i > 0 && (c == '.' || c == '_' || c == '-') { continue }
+        return false
+    }
+    true
+}
+
+/// The session's latest custom title, else its latest generated one, else "".
+fn session_title(projects: str, id: str) -> str needs { std.sys.Fs } {
+    if !plain_id(id) { return "" }
+    let dirs = std.sys.Fs.list(projects) catch { std.sys.IoError { .. } => return "" }
+    for d in dirs {
+        let path = "$projects/${d.name}/$id.jsonl"
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        if !(st.kind is .File || st.kind is .Symlink) { continue }
+        return title_in(path)
+    }
+    ""
+}
+
+fn title_in(path: str) -> str needs { std.sys.Fs } {
+    let made = ""
+    let custom = ""
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return "" }
+    defer std.sys.Fs.close_quiet(move fd)
+    let chunk = std.bytes.Bytes.with_capacity(65_536)
+    let line = std.bytes.Bytes.new()
+    let long = false
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_some_max(fd, mut chunk, 65_536) catch { std.sys.IoError { .. } => 0 }
+        let view = chunk.view_of()
+        let from: u64 = 0
+        for i in 0..n {
+            if view[i] != '\n' { continue }
+            if !long && line.len() + i - from <= TITLE_LINE { line.push_bytes(view[from..i]); note_title(line, mut made, mut custom) }
+            line.clear()
+            long = false
+            from = i + 1
+        }
+        if n == 0 { if !long { note_title(line, mut made, mut custom) }; break }
+        if long || line.len() + n - from > TITLE_LINE { long = true; line.clear() } else { line.push_bytes(view[from..n]) }
+    }
+    if custom != "" { custom } else { made }
+}
+
+fn note_title(line: std.bytes.Bytes, mut made: str, mut custom: str) {
+    let mark = "-title\""
+    let text = line.to_str() catch { std.Malformed { .. } => return }
+    // Most records cannot be titles, so they are not decoded.
+    if !text.contains(mark) { return }
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return }
+    let kind = field(v, "type")
+    if kind == "ai-title" { made = field(v, "aiTitle") }
+    if kind == "custom-title" { custom = field(v, "customTitle") }
+}
+
+/// Unicode's format characters, which show nothing.
+fn format_char(c: u32) -> bool {
+    c == 0xad || (c >= 0x600 && c <= 0x605) || c == 0x61c || c == 0x6dd || c == 0x70f || c == 0x890 || c == 0x891 || c == 0x8e2 || c == 0x180e || (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x2064) || (c >= 0x2066 && c <= 0x206f) || c == 0xfeff || (c >= 0xfff9 && c <= 0xfffb) || c == 0x110bd || c == 0x110cd || (c >= 0x13430 && c <= 0x1343f) || (c >= 0x1bca0 && c <= 0x1bca3) || (c >= 0x1d173 && c <= 0x1d17a) || c == 0xe0001 || (c >= 0xe0020 && c <= 0xe007f)
+}
+
+/// `title` as a line the relay takes, which refuses a line rather than trim it.
+fn roster_title(title: str) -> str {
+    let b = std.text.Builder.new()
+    for c in title.chars() {
+        if format_char(c) { continue }
+        if c < 32 || (c >= 0x7f && c <= 0x9f) { b.push_byte(32) } else { b.push_char(c) }
+    }
+    let line = one_line(b.finish())
+    let out = std.text.Builder.new()
+    let n: u64 = 0
+    for c in line.chars() {
+        if n == TITLE_CHARS { break }
+        out.push_char(c)
+        n += 1
+    }
+    out.finish().trim()
+}
+
+/// Reports the title now and every KEEPALIVE_NS, which also keeps the relay
+/// from letting it lapse, and takes the line down at `stop`.
+fn share_title(c: Caller, own: ClaudeEnv, registry: str, ppid: i64, stop: std.sync.WaitFlag, done: std.sync.WaitFlag) needs { http.Client, std.sys.Fs, std.sys.Stdio } {
+    let shown = false
+    loop {
+        let title = roster_title(session_title("${own.dir}/projects", session_id(own, registry, ppid)))
+        let sent = true
+        if title != "" {
+            sent = title_call(c, "PUT", "{\"text\":${std.json.encode(title)}}", API_TIMEOUT_MS, mut shown)
+        } else if shown {
+            sent = title_call(c, "DELETE", "", TITLE_CLEAR_MS, mut shown)
+        }
+        if !sent { break }
+        if stop.wait_timeout(KEEPALIVE_NS) {
+            if shown { let _ = title_call(c, "DELETE", "", TITLE_CLEAR_MS, mut shown) }
+            break
+        }
+    }
+    done.notify_all()
+}
+
+/// Sets or removes the line. False when the relay is too old to have one.
+fn title_call(c: Caller, method: str, body: str, timeout_ms: u64, mut shown: bool) -> bool needs { http.Client, std.sys.Stdio } {
+    let r = try relay_call(c, method, "/v1/agents/self/working-on", body, timeout_ms)
+    if unsupported(r) { shown = false; return false }
+    if r is .Err(e) { std.sys.Stdio.eprintln("tincan mcp: share title: ${call_error_text(e)}") } else { shown = method == "PUT" }
+    true
+}

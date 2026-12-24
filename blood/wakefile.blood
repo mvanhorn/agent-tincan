@@ -1,0 +1,74 @@
+namespace tincan
+
+// The record an agent's windows on this machine share, so that one item starts
+// one turn. Go's windows use the same files: <agent>.json maps the key of an
+// item to when it was delivered or last seen waiting, guarded by <agent>.lock.
+
+/// How long a delivered key stays after a look last listed it. One window's
+/// look can miss an item another window's showed, since the lists are capped.
+const RECORD_KEEP_NS: i64 = 600_000_000_000
+
+struct WakeFile { dir: str, base: str }
+
+fn wake_file(c: Config) -> WakeFile {
+    let dir = "${parent_dir(c.path)}/socket-wake"
+    let name = std.text.Builder.new()
+    for ch in c.agent.chars() {
+        let ok = (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch == 45 || ch == 95 || ch == 46
+        if ok { name.push_byte(ch.to_u8()) } else { name.push_byte(95) }
+    }
+    WakeFile { base: "$dir/${if c.agent == "" { "agent" } else { name.finish() }}", dir }
+}
+
+/// The record, empty when it is missing or cannot be read.
+fn wake_read(f: WakeFile) -> Map<str, i64> needs { std.sys.Fs } {
+    let rec = Map.new<str, i64>()
+    let raw = std.sys.Fs.read_text("${f.base}.json") catch { std.sys.IoError { .. } => return rec, std.Malformed { .. } => return rec }
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return rec }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                // A time that cannot be read is long past, as it is to Go.
+                let at = if (try std.time.parse_rfc3339(values[i].as_str() ?? "")) is .Ok(t) { t.ns } else { 0 }
+                rec.insert(keys[i].clone(), at)
+            }
+        },
+        _ => {},
+    }
+    rec
+}
+
+/// Replaces the record. The caller holds the lock, so one name for the new
+/// file is enough. Only the owner may read it.
+fn wake_write(f: WakeFile, rec: Map<str, i64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{")
+    rec.for_each { k, at =>
+        b.push_str("${if b.len() == 1 { "" } else { "," }}${std.json.encode(k)}:\"${std.time.format_rfc3339(std.time.Timestamp { ns: at })}\"")
+    }
+    b.push_str("}")
+    let tmp = "${f.base}.json.tmp"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .Truncate, 384)?
+    let wrote = try std.sys.Fs.write_all(fd, b)
+    std.sys.Fs.close_quiet(move fd)
+    match wrote {
+        .Ok(_) => std.sys.Fs.rename(tmp, "${f.base}.json")?,
+        .Err(e) => fail std.sys.IoError { kind: e.kind, path: e.path.clone() },
+    }
+}
+
+/// Takes the lock without waiting, or answers `.None` when another window
+/// holds it. The system frees it when a window dies.
+fn wake_lock(f: WakeFile) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = private_dir(f.dir)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${f.base}.lock"), .ReadWriteCreate, 384)?
+    let got = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+    match got {
+        .Ok(_) => .Some(move fd),
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            if e.kind is .WouldBlock { return .None }
+            fail std.sys.IoError { kind: e.kind, path: e.path.clone() }
+        },
+    }
+}
