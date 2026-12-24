@@ -1013,8 +1013,9 @@ func NeedsRelayInfo(c Config) bool {
 // LearnRelayKey asks the relay (whoami) for its key and advertised
 // addresses, keeps them on r, and saves them to the config file r was built
 // from (NewRelayFor or NewRelayForFile), so this client can find the relay
-// again if its address changes. It is quiet on failure: the information is
-// only needed later.
+// again if its address changes. It then gives the relay the agent's age
+// public key (SyncAgeKey). It is quiet on failure: both are only needed
+// later, and the next refresh tries again.
 func LearnRelayKey(ctx context.Context, r *Relay) {
 	var out struct {
 		RelayKey  string   `json:"relay_key"`
@@ -1033,11 +1034,14 @@ func LearnRelayKey(ctx context.Context, r *Relay) {
 	if err != nil {
 		return
 	}
-	defer unlock()
 	c, err := loadSavedConfig(r.configFile)
-	if err != nil || strings.TrimRight(c.Relay, "/") != r.Base() {
-		return
+	same := err == nil && strings.TrimRight(c.Relay, "/") == r.Base()
+	if same {
+		c.RelayKey, c.RelayURLs, c.RelayInfoAt = out.RelayKey, out.RelayURLs, time.Now().UTC()
+		_ = SaveConfigTo(r.configFile, c)
 	}
-	c.RelayKey, c.RelayURLs, c.RelayInfoAt = out.RelayKey, out.RelayURLs, time.Now().UTC()
-	_ = SaveConfigTo(r.configFile, c)
+	unlock()
+	if same {
+		_ = SyncAgeKey(ctx, r)
+	}
 }
