@@ -1,0 +1,453 @@
+namespace tincan
+
+// The shared task list. Texts match internal/client/tasks.go.
+
+const NO_DUE: str = "this relay does not support task due dates; upgrade the relay"
+const NO_DELEGATION: str = "this relay does not support task host delegation; upgrade the relay"
+/// Where a task names the owner, or the relay, instead of an agent.
+const TASK_OWNER: str = "@owner"
+const TASK_RELAY: str = "@relay"
+
+/// Whether this program handles a call to a task tool itself.
+fn task_native(name: str, args: std.json.Value) -> bool {
+    if name == "add_task" {
+        return args_ok(args, ["title", "detail", "to", "key", "source", "due", "every", "mine", "for_owner"], [.Text, .Text, .Text, .Text, .Text, .Text, .Text, .Truth, .Truth], 1) && !(flag(args, "for_owner") && field(args, "to") != "")
+    }
+    if name == "list_tasks" { return args_ok(args, ["include_quiet", "closed"], [.Truth, .Truth], 0) }
+    if name == "get_task" { return args_ok(args, ["task_id"], [.Number], 1) }
+    if name == "update_task" {
+        let action = field(args, "action")
+        return args_ok(args, ["task_id", "action", "to", "message", "when"], [.Number, .Text, .Text, .Text, .Text], 2) && (action == "comment" || action == "drop" || action == "due" || (action == "assign" && field(args, "to") != ""))
+    }
+    if name == "decide_task" {
+        let d = field(args, "decision")
+        let spoken = field(args, "owner_words") != ""
+        return args_ok(args, ["task_id", "decision", "to", "when", "owner_words", "result", "reason"], [.Number, .Text, .Text, .Text, .Text, .Text, .Text], 2) && !(spoken && (d == "complete" || d == "retry" || (d == "done" && field(args, "reason") != "")))
+    }
+    if name == "tell_task_notices" { return args_ok(args, ["notice_ids"], [.Texts], 1) }
+    false
+}
+
+/// What a relay with a task list says it can do, and the zone its dates are in.
+struct Tasks { caps: std.json.Value, zone: Option<Zone> }
+
+fn task_relay(c: Caller) -> Result<Tasks, Done> needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ToolError } {
+    let caps = match checked_capabilities(c)? { .Ok(v) => v.clone(), .Err(d) => return .Err(d.clone()) }
+    if !flag(caps, "tasks") { return .Err(failed("this relay has no task list; upgrade the relay")) }
+    let name = field(caps, "task_zone")
+    let zone = load_zone(if name == "" { "America/Los_Angeles" } else { name })
+    // Go carries its own copy of the zones.
+    if zone is .None { fail .UseGo }
+    .Ok(Tasks { caps, zone })
+}
+
+/// A due date: a day, and the moment when a time was named.
+struct Due { day: str, at: Option<i64> }
+
+fn due_of(v: std.json.Value) -> Due {
+    Due { day: field(v, "due_day"), at: if v.get_view("due_at") is .Some(x) { x.as_i64() } else { .None } }
+}
+
+fn due_members(d: Due) -> str {
+    let out = if d.day == "" { "" } else { ",\"due_day\":${std.json.encode(d.day)}" }
+    if d.at is .Some(t) { out.push(",\"due_at\":$t") }
+    out
+}
+
+/// A clock time such as `3pm`, `3:04pm` or `15:04`, in seconds past midnight.
+fn wall_clock(text: str) -> Option<i64> {
+    let s = text.clone()
+    let half = s.ends_with("am") || s.ends_with("pm")
+    let late = s.ends_with("pm")
+    if half { s = s[0..s.len() - 2].clone() }
+    let at = s.find(":") catch { std.NotFound => s.len() }
+    if at == s.len() && !half { return .None }
+    let hour = s[0..at].clone()
+    if !short_number(hour) { return .None }
+    let minute = "00"
+    if at < s.len() { minute = s[at + 1..s.len()].clone(); if minute.len() != 2 || !short_number(minute) { return .None } }
+    let h = std.num.parse_i64(hour) ?? 99
+    let m = std.num.parse_i64(minute) ?? 99
+    if m > 59 || h > 23 || (half && h > 12) { return .None }
+    if half && late && h < 12 { h += 12 } else if half && !late && h == 12 { h = 0 }
+    .Some(h * 3600 + m * 60)
+}
+
+fn short_number(s: str) -> bool { s.len() > 0 && s.len() <= 2 && all_digits(s) }
+
+fn all_digits(s: str) -> bool {
+    for c in std.bytes.of_str(s) { if c < '0' || c > '9' { return false } }
+    true
+}
+
+fn timed(z: Zone, at: i64) -> Due { Due { day: std.time.format_date(in_zone(z, at).date), at: .Some(at) } }
+
+/// Reads a due date in the relay's zone. Go words one that cannot be read.
+fn parse_due(text: str, t: Tasks) -> Due needs { std.sys.Clock } fails { ToolError } {
+    let .Some(zone) = t.zone.clone() else { fail .UseGo }
+    let phrase = std.text.ascii_lower_str(one_line(text)).clone()
+    if phrase == "clear" { return Due { day: "", at: .None } }
+    let now_ns = std.sys.Clock.wall().ns
+    let now = now_ns / SECOND
+    if phrase.contains("t") && phrase.len() >= 20 && phrase.byte(0) >= '0' && phrase.byte(0) <= '9' {
+        if (try std.time.parse_rfc3339(phrase.replace("t", "T").replace("z", "Z"))) is .Ok(at) { return timed(zone, at.ns / SECOND) }
+        fail .UseGo
+    }
+    if phrase.starts_with("in ") {
+        if go_duration(phrase[3..phrase.len()].clone()) is .Some(d) { if d > 0 { return timed(zone, (now_ns + d) / SECOND) } }
+        fail .UseGo
+    }
+    let cut = phrase.find(" ") catch { std.NotFound => phrase.len() }
+    let day = phrase[0..cut].clone()
+    let clock = if cut == phrase.len() { "" } else { phrase[cut + 1..phrase.len()].clone().replace(" ", "").clone() }
+    let today = date_days(in_zone(zone, now).date)
+    let days: Option<i64> = .None
+    let weekday = false
+    if day == "today" { days = .Some(today) } else if day == "tomorrow" { days = .Some(today + 1) }
+    else if day.len() == 10 && day.byte(4) == '-' { if (try std.time.parse_date(day)) is .Ok(d) { days = .Some(date_days(d)) } }
+    else {
+        for i in 0i64..7 {
+            let name = std.text.ascii_lower_str(std.time.weekday_long(std.time.weekday(std.time.civil_from_days(today + i)))).clone()
+            if day == name || day == name[0..3] { days = .Some(today + i); weekday = true; break }
+        }
+    }
+    let .Some(d) = days else { fail .UseGo }
+    if clock == "" { return Due { day: std.time.format_date(std.time.civil_from_days(d)), at: .None } }
+    let .Some(wall) = wall_clock(clock) else { fail .UseGo }
+    let at = from_wall(zone, d, wall)
+    if weekday && at * SECOND < now_ns { d += 7; at = from_wall(zone, d, wall) }
+    // A clock that skips an hour never shows the times in it.
+    if at + offset_at(zone, at).seconds != d * 86400 + wall { fail .UseGo }
+    timed(zone, at)
+}
+
+/// The due date an update names, once the relay is known to take one.
+fn asked_due(text: str, t: Tasks) -> Result<Due, Done> needs { std.sys.Clock } fails { ToolError } {
+    if field(t.caps, "task_zone") == "" { return .Err(failed(NO_DUE)) }
+    .Ok(parse_due(text, t)?)
+}
+
+/// A due day, with the time and zone when there is one.
+fn due_text(d: Due, t: Tasks) -> str {
+    if d.at is .Some(at) {
+        if t.zone is .Some(z) {
+            let w = in_zone(z, at)
+            return "${std.time.format_date(w.date)} ${two(w.time.hour.to_i64())}:${two(w.time.minute.to_i64())} ${offset_at(z, at).name}"
+        }
+    }
+    d.day.clone()
+}
+
+/// 0 for an overdue task, 1 for one due today, else 2.
+fn due_rank(task: std.json.Value, t: Tasks, now: i64) -> i64 {
+    let d = due_of(task)
+    let status = field(task, "status")
+    if d.day == "" || status == "done" || status == "dropped" { return 2 }
+    let .Some(z) = t.zone.clone() else { return 2 }
+    let today = std.time.format_date(in_zone(z, now / SECOND).date)
+    let late = if d.at is .Some(at) { at < now / SECOND } else { false }
+    if d.day < today || late { 0 } else if d.day == today { 1 } else { 2 }
+}
+
+/// Whether `a` is listed before `b`: what is late, then what is due today,
+/// each by its date, and the rest as the relay gave them.
+fn due_before(a: std.json.Value, b: std.json.Value, t: Tasks, now: i64) -> bool {
+    let ar = due_rank(a, t, now)
+    let br = due_rank(b, t, now)
+    if ar != br || ar == 2 { return ar < br }
+    let ad = due_of(a)
+    let bd = due_of(b)
+    if ad.day != bd.day { return ad.day < bd.day }
+    if bd.at is .Some(y) { if ad.at is .Some(x) { x < y } else { true } } else { false }
+}
+
+/// A list of tasks as the relay showed them. `served` is whether it gave the
+/// task host's view, and `why` its reason when it would not.
+struct TaskList { tasks: Vec<std.json.Value>, done: i64, dropped: i64, served: bool, why: str }
+
+/// Reads every page of the task list. `host` asks for the task host's view.
+fn list_tasks(c: Caller, t: Tasks, closed: bool, quiet: bool, host: bool) -> Result<TaskList, Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+    let path = "/v1/tasks?${if closed { "closed=1&" } else { "" }}${if host && flag(t.caps, "task_hosts") { "host=1&" } else { "" }}${if quiet { "include_quiet=1&" } else { "" }}"
+    let l = TaskList { tasks: [], done: 0, dropped: 0, served: true, why: "" }
+    let after: i64 = 0
+    let now = std.sys.Clock.wall().ns
+    loop {
+        let page = match first(c, "GET", "${path}after=$after", "", API_TIMEOUT_MS)? { .Ok(a) => a.body.clone(), .Err(d) => return .Err(d.clone()) }
+        if page.get_view("tasks") is .Some(list) {
+            for i in 0..items(page, "tasks") {
+                let .Some(x) = list.at_view(i) else { continue }
+                // A stable place among those read so far.
+                let at = l.tasks.len()
+                while at > 0 && due_before(x, l.tasks[at - 1], t, now) { at -= 1 }
+                let _ = try l.tasks.insert(at, x.to_owned())
+                if closed && field(x, "status") == "done" { l.done += 1 }
+                if closed && field(x, "status") == "dropped" { l.dropped += 1 }
+            }
+        }
+        let counts = node(page, "closed")
+        if !closed && !counts.is_null() { l.done = num(counts, "done"); l.dropped = num(counts, "dropped") }
+        l.served = l.served && flag(page, "host")
+        if field(page, "host_refused") != "" { l.why = field(page, "host_refused") }
+        let next = num(page, "next_after")
+        if next == 0 { return .Ok(l) }
+        if next <= after { return .Err(failed("relay repeated a task page")) }
+        after = next
+    }
+}
+
+/// One task with its whole history.
+struct TaskStory { task: std.json.Value, events: Vec<std.json.Value> }
+
+fn read_task(c: Caller, t: Tasks, id: i64, host: bool) -> Result<TaskStory, Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+    let path = "/v1/tasks/$id?${if host && flag(t.caps, "task_hosts") { "host=1&" } else { "" }}"
+    let s = TaskStory { task: .Null, events: [] }
+    let after: i64 = 0
+    loop {
+        let page = match first(c, "GET", "${path}after=$after", "", API_TIMEOUT_MS)? { .Ok(a) => a.body.clone(), .Err(d) => return .Err(d.clone()) }
+        s.task = node(page, "task")
+        if page.get_view("events") is .Some(list) { for i in 0..items(page, "events") { if list.at_view(i) is .Some(x) { s.events.push(x.to_owned()) } } }
+        let next = num(page, "next_after")
+        if next == 0 { return .Ok(s) }
+        if next <= after { return .Err(failed("relay repeated a task history page")) }
+        after = next
+    }
+}
+
+/// Posts to a task route and returns the whole answer.
+fn task_post(c: Caller, path: str, body: str) -> Result<std.json.Value, Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+    match first(c, "POST", path, body, API_TIMEOUT_MS)? { .Ok(a) => .Ok(a.body.clone()), .Err(d) => .Err(d.clone()) }
+}
+
+/// A task to file, in the words it was asked for.
+struct NewTask { mine: bool, title: str, detail: str, to: str, key: str, source: str, due: str, every: str }
+
+fn add_task(c: Caller, t: Tasks, a: NewTask) -> Result<std.json.Value, Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+    if a.mine && !flag(t.caps, "task_host_delegation") { return .Err(failed(NO_DELEGATION)) }
+    let b = std.text.Builder.from_str("{")
+    json_field(mut b, "title", std.json.encode(a.title))
+    if a.mine { json_field(mut b, "mine", "true") }
+    for (name, value) in [("detail", a.detail.clone()), ("assignee", a.to.clone()), ("key", a.key.clone()), ("source", a.source.clone())] {
+        if value != "" { json_field(mut b, name, std.json.encode(value)) }
+    }
+    if a.every != "" {
+        let .Some(d) = go_duration(a.every) else { fail .UseGo }
+        if d < SECOND || a.to == "" { fail .UseGo }
+        json_field(mut b, "every_seconds", "${d / SECOND}")
+    }
+    if a.due != "" {
+        match asked_due(a.due, t)? { .Ok(d) => b.push_str(due_members(d)), .Err(d) => return .Err(d.clone()) }
+    }
+    b.push_str("}")
+    task_post(c, "/v1/tasks", b.finish())?
+}
+
+/// A task host's decision. `more` is the rest of it as JSON members.
+fn decide_task(c: Caller, t: Tasks, id: i64, decision: str, words: str, more: str) -> Result<std.json.Value, Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+    if !flag(t.caps, "task_host_decisions") { return .Err(failed("this relay does not take a task host's decisions; upgrade the relay")) }
+    if decision == "assign" && !flag(t.caps, "task_host_delegation") { return .Err(failed(NO_DELEGATION)) }
+    match task_post(c, "/v1/tasks/$id/decide", "{\"decision\":${std.json.encode(decision)},\"owner_words\":${std.json.encode(words)}$more}")? {
+        .Ok(v) => .Ok(node(v, "task")),
+        .Err(d) => .Err(d.clone()),
+    }
+}
+
+fn text_member(name: str, value: str) -> str {
+    if value == "" { "" } else { ",\"$name\":${std.json.encode(value)}" }
+}
+
+fn task_tool(c: Caller, name: str, args: std.json.Value) -> Done needs { Work } fails { ToolError } {
+    if name == "tell_task_notices" {
+        return match task_post(c, "/v1/tasks/told", "{\"notice_ids\":${std.json.encode(node(args, "notice_ids"))}}")? {
+            .Ok(_) => done("Task notice acknowledgment recorded."),
+            .Err(d) => d.clone(),
+        }
+    }
+    let t = match task_relay(c)? { .Ok(x) => x.clone(), .Err(d) => return d.clone() }
+    let id = num(args, "task_id")
+    let now = std.sys.Clock.wall().ns
+    if name == "list_tasks" {
+        return match list_tasks(c, t, flag(args, "closed"), flag(args, "include_quiet"), true)? { .Ok(l) => done(host_tasks_text(l, t, now)), .Err(d) => d.clone() }
+    }
+    if name == "get_task" {
+        return match read_task(c, t, id, true)? { .Ok(s) => done(task_text(s, t, now)), .Err(d) => d.clone() }
+    }
+    if name == "add_task" {
+        let a = NewTask { mine: flag(args, "mine"), title: field(args, "title"), detail: field(args, "detail"), to: if flag(args, "for_owner") { TASK_OWNER } else { field(args, "to") }, key: field(args, "key"), source: field(args, "source"), due: field(args, "due"), every: field(args, "every") }
+        if a.every != "" && flag(args, "for_owner") { fail .UseGo }
+        return match add_task(c, t, a)? { .Ok(v) => done(added_text(v, t)), .Err(d) => d.clone() }
+    }
+    if name == "update_task" { return update_tool(c, t, id, args)? }
+    decide_tool(c, t, id, args)?
+}
+
+/// Where an ask for a task just assigned stands, and where its result goes.
+fn assigned_text(task: std.json.Value) -> str {
+    "assigned to ${field(task, "assignee")} (request ${field(task, "current_request")}). The reply comes to you like any other, and the owner decides when the task is done.${held_ask_text(task)}"
+}
+
+fn held_ask_text(task: std.json.Value) -> str {
+    if field(task, "ask_status") != "held" { return "" }
+    " The ask is held for the owner's approval: ${field(task, "assignee")} gets the task only once the owner approves it."
+}
+
+fn repeat_text(task: std.json.Value) -> str {
+    let every = num(task, "repeat_every_seconds")
+    if every == 0 { return "" }
+    " It repeats ${every_text(every)} for ${field(task, "repeat_to")} until it is done or dropped; stop only the repeat with tincan unschedule ${num(task, "repeat_schedule")} or cancel_schedule."
+}
+
+fn added_text(v: std.json.Value, t: Tasks) -> str {
+    let task = node(v, "task")
+    let id = num(task, "id")
+    let status = field(task, "status")
+    if flag(v, "existing") { return "Task #$id already has that key and is $status; nothing was added." }
+    let who = field(task, "assignee")
+    let out = "Added task #$id, now $status"
+    if field(v, "assign_error") != "" { out.push(". It was not assigned: ${field(v, "assign_error")}") }
+    else if status == "proposed" { out.push(". It waits for the owner's approval; nothing was sent, and the owner must approve it before anyone works it.") }
+    else if who != "" && who != TASK_OWNER { out.push(", ${assigned_text(task)}") }
+    else { out.push(".") }
+    let due = due_text(due_of(task), t)
+    if due != "" { out.push(" Due $due.") }
+    "$out${repeat_text(task)}"
+}
+
+fn due_change_text(task: std.json.Value, t: Tasks) -> str {
+    let due = due_text(due_of(task), t)
+    if due == "" { "Cleared the due date for task #${num(task, "id")}." } else { "Task #${num(task, "id")} is due $due." }
+}
+
+fn update_tool(c: Caller, t: Tasks, id: i64, args: std.json.Value) -> Done needs { http.Client, std.sys.Clock } fails { ToolError } {
+    let action = field(args, "action")
+    let message = std.json.encode(field(args, "message"))
+    let body = if action == "assign" { "{\"to\":${std.json.encode(field(args, "to"))}}" }
+        else if action == "comment" { "{\"body\":$message}" }
+        else if action == "drop" { "{\"note\":$message}" }
+        else {
+            match asked_due(field(args, "when"), t)? { .Err(d) => return d.clone(), .Ok(d) => { let m = due_members(d); if m == "" { "{}" } else { "{${m[1..m.len()]}}" } } }
+        }
+    let v = match task_post(c, "/v1/tasks/$id/$action", body)? { .Ok(x) => x.clone(), .Err(d) => return d.clone() }
+    let task = node(v, "task")
+    let status = field(task, "status")
+    let n = num(task, "id")
+    if action == "assign" { return done("Task #$n is now $status, ${assigned_text(task)}") }
+    if action == "due" { return done(due_change_text(task, t)) }
+    if action == "drop" { return done("Task #$n is now $status.") }
+    let out = "Commented on task #$n, which is $status."
+    if field(task, "current_request") != "" { out.push(" An ask is open under it, and a comment wakes nobody: ${field(task, "assignee")} gets this one with the next attempt at the task.") }
+    done(out)
+}
+
+fn closed_text(task: std.json.Value) -> str {
+    "Closed task #${num(task, "id")} as answered. Tell the owner the result in one plain sentence and include the task number."
+}
+
+fn decide_tool(c: Caller, t: Tasks, id: i64, args: std.json.Value) -> Done needs { http.Client, std.sys.Clock } fails { ToolError } {
+    let d = field(args, "decision")
+    let reason = field(args, "reason")
+    let words = field(args, "owner_words")
+    let more = ""
+    if d == "complete" { more = text_member("result", field(args, "result")) }
+    if d == "retry" { more = "${text_member("reason", reason)}${text_member("to", field(args, "to"))}" }
+    if d == "done" { more = text_member("reason", reason) }
+    if d == "assign" { more = text_member("to", field(args, "to")) }
+    if d == "due" {
+        if !flag(t.caps, "task_host_decisions") { fail .UseGo }
+        more = match asked_due(field(args, "when"), t)? { .Ok(x) => due_members(x), .Err(e) => return e.clone() }
+    }
+    let task = match decide_task(c, t, id, d, words, more)? { .Ok(x) => x.clone(), .Err(e) => return e.clone() }
+    if d == "complete" || (d == "done" && reason != "") { return done(closed_text(task)) }
+    if d == "retry" { return done("Task #${num(task, "id")} assigned to ${field(task, "assignee")} for retry ${num(task, "host_retries")} of 2.${held_ask_text(task)}") }
+    done(decision_text(task, d, t))
+}
+
+/// Where a task stands after a decision for the owner, and how to undo it.
+fn decision_text(task: std.json.Value, decision: str, t: Tasks) -> str {
+    let id = num(task, "id")
+    if decision == "due" { return due_change_text(task, t) }
+    if decision == "assign" { return "Assigned task #$id to ${field(task, "assignee")} for the owner. The owner's words are in its history.${held_ask_text(task)}" }
+    let undo = if decision == "reopen" { "mark it done or drop it the same way" } else { "reopen it the same way" }
+    "Task #$id (${task_title(task)}) is now ${field(task, "status")}, done for the owner under your name with the owner's words in its history. Tell the owner what changed; if they did not mean it, $undo."
+}
+
+fn task_title(task: std.json.Value) -> str {
+    if flag(task, "withheld") { return if field(task, "source") == "" { "task text withheld" } else { "text withheld until the owner approves it" } }
+    plain_line(field(task, "title"))
+}
+
+fn task_who(who: str) -> str {
+    if who == TASK_OWNER { "the owner" } else if who == TASK_RELAY { "the relay" } else { who.clone() }
+}
+
+fn task_line(task: std.json.Value, t: Tasks) -> str {
+    let out = "#${num(task, "id")} ${task_title(task)} (filed by ${task_who(field(task, "filer"))}"
+    let who = field(task, "assignee")
+    if who == TASK_OWNER { out.push(", the owner's own") }
+    else if who != "" { out.push(", with $who") }
+    else if field(task, "suggested_assignee") != "" { out.push(", suggested for ${task_who(field(task, "suggested_assignee"))}") }
+    if field(task, "ask_status") != "" { out.push(", ask ${field(task, "ask_status")}") }
+    if flag(task, "quiet") { out.push(", quiet") }
+    if field(task, "source") != "" { out.push(", source ${field(task, "source")}") }
+    if num(task, "repeat_every_seconds") != 0 { out.push(", repeats ${every_text(num(task, "repeat_every_seconds"))}") }
+    let due = due_text(due_of(task), t)
+    if due != "" { out.push(", due $due") }
+    "$out)"
+}
+
+fn host_tasks_text(l: TaskList, t: Tasks, now: i64) -> str {
+    let head = ""
+    if l.served { head = "You are the owner's task host: this view shows overdue and due-today tasks first, then work waiting on the owner.\n" }
+    else if l.why != "" { head = "This is your ordinary view, not the task host view: ${plain_line(l.why)}.\n" }
+    "$head${tasks_text(l, t, now)}"
+}
+
+fn tasks_text(l: TaskList, t: Tasks, now: i64) -> str {
+    if l.tasks.is_empty() && l.done == 0 && l.dropped == 0 { return "No tasks.\n" }
+    let out = ""
+    for (rank, label) in [(0i64, "Overdue"), (1i64, "Due today")] {
+        let lines: Vec<str> = []
+        for task in l.tasks { if due_rank(task, t, now) == rank { lines.push("  ${task_line(task, t)} [${field(task, "status")}]\n") } }
+        if !lines.is_empty() { out.push("$label (${lines.len()})\n${std.text.join(lines, "")}") }
+    }
+    for (status, title) in [("proposed", "Proposed, waiting for the owner's approval"), ("question", "Question, waiting for an answer"), ("returned", "Returned"), ("working", "Working"), ("open", "Open"), ("done", "Done"), ("dropped", "Dropped")] {
+        let lines: Vec<str> = []
+        for task in l.tasks { if field(task, "status") == status && due_rank(task, t, now) == 2 { lines.push("  ${task_line(task, t)}\n") } }
+        let n = if status == "done" { l.done } else if status == "dropped" { l.dropped } else { lines.len().to_i64() }
+        if n != 0 { out.push("$title ($n)\n${std.text.join(lines, "")}") }
+    }
+    out
+}
+
+fn due_value(v: std.json.Value, t: Tasks) -> str {
+    let d = due_of(v)
+    if d.day == "" { "no deadline" } else { due_text(d, t) }
+}
+
+fn task_text(s: TaskStory, t: Tasks, now: i64) -> str needs { std.sys.Clock } {
+    let k = s.task
+    let out = "Task #${num(k, "id")}: ${task_title(k)}\nStatus: ${field(k, "status")}\nFiled by: ${task_who(field(k, "filer"))} at ${clock_at(k, "created_at", now)}\n"
+    if flag(k, "quiet") { out.push("Quiet task.\n") }
+    let due = due_text(due_of(k), t)
+    if due != "" { out.push("${if due_rank(k, t, now) == 0 { "Overdue" } else { "Due" }}: $due\n") }
+    if field(k, "assignee") != "" { out.push("Assignee: ${task_who(field(k, "assignee"))}\n") }
+    if field(k, "suggested_assignee") != "" { out.push("Suggested assignee: ${task_who(field(k, "suggested_assignee"))}\n") }
+    if field(k, "current_request") != "" { out.push("Open ask: ${field(k, "current_request")} ${field(k, "ask_status")}\n") }
+    if field(k, "source") != "" { out.push("Source: ${field(k, "source")}\n") }
+    if field(k, "key") != "" { out.push("Key: ${plain_line(field(k, "key"))}\n") }
+    if num(k, "host_retries") > 0 { out.push("Host retries used: ${num(k, "host_retries")} of 2\n") }
+    if num(k, "agent_assigns") > 0 { out.push("Agent assigns: ${num(k, "agent_assigns")}\n") }
+    if num(k, "repeat_every_seconds") != 0 { out.push("Repeats: ${every_text(num(k, "repeat_every_seconds"))} for ${field(k, "repeat_to")} (schedule #${num(k, "repeat_schedule")})\n") }
+    if field(k, "detail") != "" { out.push("\nWhat is wanted:\n${field(k, "detail")}\n") }
+    if field(k, "result") != "" { out.push("\nResult (request ${field(k, "result_request")}):\n${field(k, "result")}\n") }
+    if !s.events.is_empty() { out.push("\nHistory:\n") }
+    for e in s.events {
+        out.push("${clock_at(e, "at", now)} ${task_who(field(e, "actor"))} ${field(e, "kind")}")
+        if field(e, "status") != "" { out.push(" (${field(e, "status")})") }
+        let change = node(e, "due_change")
+        if !change.is_null() { out.push(" changed from ${due_value(node(change, "before"), t)} to ${due_value(node(change, "after"), t)}") }
+        if flag(e, "for_owner") { out.push(" for the owner, who said") }
+        if field(e, "body") != "" { out.push(": ${field(e, "body")}") }
+        out.push("\n")
+    }
+    out
+}

@@ -270,7 +270,7 @@ fn note_push(d: Delivery, mut fails: u64) -> bool needs { std.sys.Stdio } {
 }
 
 /// Answers the pings a look lists. False when one could not be answered.
-fn answer_pings(c: Caller, pool: Pool, ids: Vec<str>) -> bool needs { http.Client, std.sys.Stdio } {
+fn answer_pings(c: Caller, pool: Pool, ids: Vec<str>) -> bool needs { http.Client, std.sys.Clock, std.sys.Stdio } {
     let ok = true
     for id in ids {
         match answer_ping(c, id, "channel") {

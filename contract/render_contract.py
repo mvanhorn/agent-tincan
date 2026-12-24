@@ -4,7 +4,7 @@ Usage: render_contract.py GO_BINARY OTHER_BINARY
 A fake relay on loopback answers from tables, so guests, relay notices, wake
 hints and old or odd fields are covered without setting each one up.
 """
-import atexit, datetime as dt, http.server, json, os, re, select, shutil, subprocess, sys, tempfile, threading, time
+import atexit, datetime as dt, hashlib, http.server, json, os, re, select, shutil, subprocess, sys, tempfile, threading, time
 
 tempfile.tempdir = os.environ["TMPDIR"] = tempfile.mkdtemp(prefix="tincan-contract-")
 atexit.register(shutil.rmtree, tempfile.tempdir, ignore_errors=True)
@@ -67,23 +67,29 @@ class H(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         state["calls"].append((self.command, self.path, body.decode()))
         code, out = 200, {}
-        if path == "/v1/agents": out = {"agents": AGENTS}
+        if path in state.get("routes", {}): code, out = state["routes"][path]
+        elif path == "/v1/agents": out = {"agents": AGENTS}
         elif path == "/v1/capabilities": out = {"needs_input": True, "progress": True, "watches": True}
         elif path == "/v1/poll": out = state["inbox"]
         elif path.endswith("/claim"): code, out = state.get("claim", (200, {}))
         elif path == "/v1/send": out = {**R(**{"from": "instinct", "to": "muse"}), **state["result"].get("send", {}), "target": state["result"].get("target")}
         elif path.startswith("/v1/requests/"): out = state["result"]
-        raw = json.dumps(out).encode()
+        raw = json.dumps(out).encode(); extra = {}
+        if path.startswith("/v1/attachments/"):
+            mime, raw, sha = FILES.get(path.split("/")[-1], (None, b'{"error": "no such file"}', None)); code = 200 if mime is not None else 404
+            extra = {"X-Tincan-SHA256": sha or hashlib.sha256(raw).hexdigest(), **({"Content-Type": mime} if mime else {})}
         self.send_response(code)
+        for k, v in extra.items(): self.send_header(k, v)
         self.send_header("Content-Length", str(len(raw)))
         if state.get("held"): self.send_header("X-Tincan-Held", json.dumps(state["held"]))
         self.end_headers(); self.wfile.write(raw)
 
-    do_GET = do_POST = do_PUT = answer
+    do_GET = do_POST = do_PUT = do_DELETE = answer
     def log_message(self, *a): pass
 
 
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+srv.handle_error = lambda *a: None  # a client may hang up on a file that is too large
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 
@@ -127,18 +133,46 @@ cases += [
     ("held send", "ask", {"to": "muse", "message": "m", "wait_seconds": -1}, {"result": {"send": {"status": "held"}}}), ("filed task", "ask", {"to": "muse", "message": "m", "wait_seconds": -1}, {"result": {"send": {"task_id": 5}}}),
     ("notify held", "ask", {"to": "muse", "message": "m", "notify": True}, {"result": {"send": {"status": "held"}, "target": {"signed_out_site": "x.ai", "project_match": "none"}}}),
 ]
+# The team's tools, with data a small relay seldom holds, and older relays.
+ALL = {k: True for k in ("tasks", "task_hosts", "task_host_decisions", "task_host_delegation", "rooms", "leases", "schedules", "then", "groups", "attachments", "needs_input", "idempotency_key")}
+CAPS = (200, {**ALL, "task_zone": "America/New_York"}); NONE = (404, {"error": "404 page not found"})
+K = lambda n, **k: {"id": n, "title": f"task  {n}\t\u202e", "status": "open", "filer": "muse", "created_at": ago(days=9), **k}
+day = lambda n: (now + dt.timedelta(days=n)).date().isoformat(); at = lambda **k: int((now + dt.timedelta(**k)).timestamp())
+TASKS = [K(1), K(2, status="working", assignee="grok", ask_status="held", current_request="r1"), K(3, status="proposed", withheld=True, source="mail", title=""), K(4, status="proposed", withheld=True, title=""), K(5, status="returned", assignee="@owner", result="r\n\n s", result_request="r9", quiet=True),
+         K(6, due_day=day(-3)), K(7, due_day=day(-2), due_at=at(days=-2)), K(8, due_day=day(-3), due_at=at(days=-3)), K(9, due_day=day(30), due_at=at(days=30), suggested_assignee="@owner"), K(10, status="done", due_day=day(-9)), K(11, status="odd"), K(12, status="question", filer="@relay", suggested_assignee="x", key="a\n b", agent_assigns=3, host_retries=1), K(13, repeat_every_seconds=5400, repeat_to="grok", repeat_schedule=4, filer="@owner"), K(14, created_at=ZERO, detail="d\n e", due_day=day(-3))]
+EVENTS = [{"id": 1, "actor": "@relay", "kind": "added", "at": ago(days=9), "status": "open"}, {"id": 2, "actor": "grok", "kind": "status", "at": ago(minutes=5), "status": "done", "for_owner": True, "body": "yes\nplease"}, *[{"id": 3, "actor": "@owner", "kind": "due", "at": ago(), "due_change": c} for c in ({"before": {}, "after": {"due_day": "2030-07-01"}}, {"before": {"due_day": "2030-07-01", "due_at": 1909166400}, "after": {}}, {"before": {"due_day": "2030-01-01", "due_at": 1893528000}, "after": {"due_day": "2052-07-04", "due_at": 2603563200}})]]
+team = lambda name, tool, args, **routes: cases.append((f"{tool} {name}", tool, args, {"routes": {"/v1/capabilities": CAPS, **{k.replace("_", "/"): v if isinstance(v, tuple) else (200, v) for k, v in routes.items()}}}))
+for zone in ("", "UTC", "Europe/London", "Asia/Kolkata", "America/New_York", "Australia/Lord_Howe", "America/Sao_Paulo", "Africa/Casablanca", "No/Where", "Asia/Tehran", "Pacific/Apia"):
+    caps = (200, {**ALL, **({"task_zone": zone} if zone else {})})
+    cases.append((f"tasks in {zone}", "list_tasks", {}, {"routes": {"/v1/capabilities": caps, "/v1/tasks": (200, {"tasks": TASKS, "host": True, "closed": {"done": 4, "dropped": 1}})}}))
+    cases.append((f"task in {zone}", "get_task", {"task_id": 7}, {"routes": {"/v1/capabilities": caps, "/v1/tasks/7": (200, {"task": TASKS[6], "events": EVENTS})}}))
+    for when in ("friday 3pm", "2031-07-01 02:30", "2031-03-30 2:30", "2031-10-26 1:30", "2031-04-06 1:45"): cases.append((f"due {when} in {zone}", "update_task", {"task_id": 7, "action": "due", "when": when}, {"routes": {"/v1/capabilities": caps, "/v1/tasks/7/due": (200, {"task": K(7, due_day="2031-07-01", due_at=1940650200)})}}))
+for t in TASKS: team(str(t["id"]), "get_task", {"task_id": 1}, _v1_tasks_1={"task": t}); team(str(t["id"]), "add_task", {"title": "x"}, _v1_tasks={"task": t}); team(str(t["id"]), "decide_task", {"task_id": 1, "decision": "drop", "owner_words": "w"}, _v1_tasks_1_decide={"task": t})
+for d in ("retry", "assign", "complete", "due", "done", "reopen"): team(d, "decide_task", {"task_id": 1, "decision": d, "to": "grok", "when": "clear", "reason": "why"}, _v1_tasks_1_decide={"task": TASKS[1]})
+team("not host", "list_tasks", {}, _v1_tasks={"tasks": None, "host_refused": "node  changed\n"}); team("refused add", "add_task", {"title": "x", "to": "y"}, _v1_tasks={"task": K(3), "assign_error": "relay said\nno"}); team("same page twice", "list_tasks", {}, _v1_tasks={"tasks": TASKS[:1], "next_after": 1}); team("same page twice", "get_task", {"task_id": 1}, _v1_tasks_1={"task": TASKS[0], "next_after": 1})
+team("told", "tell_task_notices", {"notice_ids": ["a", "b"]}, _v1_tasks_told={}); team("page", "list_schedules", {}, _v1_schedules={"schedules": [{"id": 4, "from": "a", "to": "b", "body": " x\n\x1b[1m" + "é" * 90, "next_at": ago(days=-400), "every_seconds": 90061, "blocked": True}, {"id": 5, "from": "a", "to": "b", "body": "", "next_at": ago(minutes=-70)}]}); team("page twice", "list_schedules", {}, _v1_schedules={"schedules": [], "next_after": 3})
+POSTS = [{"id": 1, "room": "l", "author": "a", "body": "x\n y", "created_at": ago(minutes=2), "mentions": [{"agent": "b", "request_id": "r", "status": s} for s in ("answered", "expired", "cancelled", "needs_input", "queued", "held")] + [{"agent": "b", "status": "needs_input"}]}, *[{"id": 2, "author": "b", "body": "", "created_at": ago(days=200), "status": s, "reply_to": "r"} for s in ("needs_input", "failed", "declined", "answered")], {"id": 9, "author": "b", "status": "needs_input", "body": "z", "created_at": ZERO}]
+team("posts", "room_read", {"room": "l"}, _v1_rooms_l_posts={"room": "l", "members": ["a", "b"], "posts": POSTS, "next": 9}); team("nobody", "room_read", {"room": "l"}, _v1_rooms_l_posts={"room": "l", "posts": [], "next": 9}); team("sent", "room_post", {"room": "l", "message": "x"}, _v1_rooms_l_posts={"post": POSTS[0], "notices": ["b was not asked", "c"]}); team("two", "list_rooms", {}, _v1_rooms={"rooms": [{"name": "l", "members": ["a"], "last_post": 4}, {"name": "m", "members": []}]}); team("none", "list_rooms", {}, _v1_rooms={"rooms": None})
+L = {"resource": 'a "b"\n', "holder": "x", "expires_at": ago(minutes=-90), "note": "é\t\u202e"}; team("two", "list_leases", {}, _v1_leases={"leases": [L, {**L, "note": "", "expires_at": ago(days=-3)}]}); team("renewed", "lease", {"action": "acquire", "resource": "x"}, _v1_leases={**L, "renewed": True}); team("released", "lease", {"action": "release", "resource": "x"}, _v1_leases=L)
+team("steps", "trace", {"trace_id": "t"}, _v1_trace_t={"steps": [{**S(), "progress": {"by": "x", "at": ago(hours=3), "note": "a\n\x1b b"}}, S(reply=None, status="queued")], "events": [{"seq": 12, "at": "2026-01-02T03:04:05.9999Z", "event": "é", "actor": "a long actor name", "request_id": "r"}, {"seq": 1, "at": "2026-01-02T03:04:05+05:30", "event": "requeued by relay", "actor": "", "request_id": ""}, {"seq": 0, "at": ZERO}]}); team("empty", "trace", {"trace_id": "t"}, _v1_trace_t={})
+team("odd text", "search", {"query": "a b&c=d/é+%"}, _v1_search={"results": [{"request_id": "r", "trace_id": "t", "from": "a", "to": "b", "status": "answered", "created_at": ago(days=2), "snippet": "<b>&\u2028\u2029\x07\x08\x0c\x1f\x7f \"q\" \\ é世", "attachment_names": ["x&y"]}]}); team("none", "search", {"query": "x", "limit": 3}, _v1_search={"results": None})
+for name, caps in (("no capabilities", NONE), ("nothing", (200, {})), ("failing", (500, {"error": "boom"})), ("no due dates", (200, ALL)), ("no host work", (200, {"tasks": True, "task_host_decisions": True, "task_zone": "UTC"}))):
+    for tool, args in (("list_tasks", {}), ("get_task", {"task_id": 1}), ("add_task", {"title": "x", "due": "friday"}), ("add_task", {"title": "x", "mine": True}), ("update_task", {"task_id": 1, "action": "due", "when": "friday"}), ("update_task", {"task_id": 1, "action": "drop"}), ("decide_task", {"task_id": 1, "decision": "assign", "to": "x"}), ("decide_task", {"task_id": 1, "decision": "due", "when": "friday"}), ("decide_task", {"task_id": 1, "decision": "done"}), ("list_schedules", {}), ("cancel_schedule", {"schedule_id": 1}), ("ask", {"to": "muse", "message": "x", "every": "1h"}), ("list_rooms", {}), ("room_post", {"room": "x", "message": "y"}), ("list_leases", {}), ("lease", {"action": "release", "resource": "x"}), ("search", {"query": "x"}), ("get_reply", {"request_id": "group-" + "A" * 26}), ("ask", {"to": "muse", "message": "x", "attach": ["/etc/hosts"]}), ("ask", {"to": "muse", "message": "x", "wait_seconds": -1, "then": {"to": "b", "message": "y"}}), ("reply", {"request_id": "x", "message": "y", "attach": ["/etc/hosts"]})):
+        cases.append((f"{name}: {tool} {json.dumps(args)[:50]}", tool, args, {"routes": {"/v1/capabilities": caps, **{p: NONE for p in ("/v1/groups/group-" + "A" * 26, "/v1/tasks", "/v1/tasks/1", "/v1/tasks/1/drop", "/v1/tasks/1/due", "/v1/tasks/1/decide", "/v1/schedules", "/v1/schedules/1", "/v1/rooms", "/v1/rooms/x/posts", "/v1/leases", "/v1/search", "/v1/attachments")}}}))
+IMG = bytes.fromhex("89504e470d0a1a0a0000"); FILES = {"png": ("image/png", IMG, None), "liar": ("image/png", b"text", None), "jpg": ("IMAGE/JPEG; q=1", b"\xff\xd8\xffx", None), "gif": ("image/gif", b"GIF89a", None), "webp": ("image/webp", b"RIFF1234WEBPVP8 ", None), "wrong": ("text/plain", b"abc", "0" * 64), "right": ("text/plain; charset=utf-8", b"abc", hashlib.sha256(b"abc").hexdigest().upper()), "none": ("", b"abc", None), "odd": ("application/x-odd", b"", None), "zip": ("application/zip", b"PK", None), "swap": ("image/gif", IMG, None), "big": ("text/plain", b"0" * ((10 << 20) + 1), None), "full": ("text/plain", b"0" * (10 << 20), None)}
+for f in FILES: cases.append((f"file {f}", "get_attachment", {"id": f}, {})); cases.append((f"file {f} on a reply", "get_reply", {"request_id": "x"}, {"result": S(reply=P(attachments=[{"id": f, "name": "n \"x\".txt", "mime": "text/plain", "size": 3}, {"id": "gone", "name": "", "mime": "", "size": 0}]))}))
 # Whole seconds move between the two calls; everything coarser must agree.
-scrub = lambda x: re.sub(r"\b(\d+[hm])*\d+s ago", "<age>", re.sub(r'(tincan )[^\\"]*?(\)|:)', r"\1V\2", json.dumps(x, sort_keys=True)))
+scrub = lambda x: re.sub(r"group-[A-Z2-7]{26}", "<group>", re.sub(r"\b(\d+[hm])*\d+s ago", "<age>", re.sub(r'(tincan )[^\\"]*?(\)|:)', r"\1V\2", json.dumps(x, sort_keys=True).replace(hosts[0].home, "<home>").replace(hosts[1].home, "<home>"))))
 bad = 0
 for name, tool, args, st in cases:
     got = []
     for h in hosts:
-        state.pop("held", None); state.pop("claim", None); state.update({"calls": [], "inbox": EMPTY, "result": {}, **st})
+        state.pop("held", None); state.pop("claim", None); state.pop("routes", None); state.update({"calls": [], "inbox": EMPTY, "result": {}, **st})
         x = h.ask("tools/call", {"name": tool, "arguments": args})
         if isinstance(x, dict): x.pop("id", None)
         time.sleep(0.01)
         acks = [json.loads(b) for m, p, b in state["calls"] if p == "/v1/replies/ack"]
-        got.append((scrub(x), sorted({(m, p) for m, p, b in state["calls"]}), acks))
+        got.append((scrub(x), sorted({(m, p) for m, p, b in state["calls"] if p != "/v1/whoami"}), acks))
     if got[0] != got[1] or "<timeout>" in got[0][0] or "<eof>" in got[0][0]:
         bad += 1
         print("FAIL", name)

@@ -1,0 +1,204 @@
+namespace tincan
+
+// Time zones by name, from the system's zone files, and durations as Go
+// writes them. The relay names the zone task dates are in, which need not be
+// the one this machine keeps.
+
+/// A zone's history, and the rule for times after the last change in it.
+struct Zone { times: Vec<i64>, kinds: Vec<u8>, offsets: Vec<i64>, names: Vec<str>, rule: str }
+
+/// One moment's offset from UTC in seconds, and the zone's name for it.
+struct Offset { seconds: i64, name: str }
+
+fn be(data: [u8], at: u64, n: u64) -> i64 {
+    let v: i64 = if data[at] >= 0x80 { -1 } else { 0 }
+    for i in 0..n { v = v * 256 + data[at + i].to_i64() }
+    v
+}
+
+/// The zone called `name`, or `.None` when this machine has no file for it.
+fn load_zone(name: str) -> Option<Zone> needs { std.sys.Fs } {
+    if name == "" || name.starts_with("/") || name.contains("..") || name == "Local" { return .None }
+    for dir in ["/usr/share/zoneinfo", "/usr/share/lib/zoneinfo", "/usr/lib/locale/TZ", "/etc/zoneinfo"] {
+        if (try std.sys.Fs.read("$dir/$name")) is .Ok(data) { return read_zone(data) }
+    }
+    .None
+}
+
+fn count(data: [u8], at: u64) -> u64 { be(data, at, 4).to_u64() }
+
+/// Reads a zone file (RFC 9636), whose second part has 64-bit times.
+fn read_zone(data: [u8]) -> Option<Zone> {
+    if data.len() < 88 || !has_prefix(data, 0, "TZif") || data[4] < '2' { return .None }
+    let at = 44 + count(data, 32) * 5 + count(data, 36) * 6 + count(data, 40) + count(data, 28) * 8 + count(data, 24) + count(data, 20)
+    if data.len() < at + 44 || !has_prefix(data, at, "TZif") { return .None }
+    let times = count(data, at + 32)
+    let types = count(data, at + 36)
+    let chars = count(data, at + 40)
+    let body = at + 44
+    let rest = body + times * 9 + types * 6 + chars + count(data, at + 28) * 12 + count(data, at + 24) + count(data, at + 20)
+    if data.len() < rest || types == 0 { return .None }
+    let z = Zone { times: [], kinds: [], offsets: [], names: [], rule: "" }
+    for i in 0..times { z.times.push(be(data, body + i * 8, 8)); z.kinds.push(data[body + times * 8 + i]) }
+    let kinds = body + times * 9
+    for i in 0..types {
+        z.offsets.push(be(data, kinds + i * 6, 4))
+        let from = kinds + types * 6 + data[kinds + i * 6 + 5].to_u64()
+        let to = from
+        while to < rest && data[to] != 0 { to += 1 }
+        z.names.push(std.bytes.to_str(data[from..to]) ?? "")
+    }
+    let end = rest + 1
+    while end < data.len() && data[end] != '\n' { end += 1 }
+    if end < data.len() { z.rule = std.bytes.to_str(data[rest + 1..end]) ?? "" }
+    .Some(z)
+}
+
+fn offset_at(z: Zone, t: i64) -> Offset {
+    let n = z.times.len()
+    if n > 0 && t < z.times[0] || n == 0 && z.rule == "" { return Offset { seconds: z.offsets[0], name: z.names[0].clone() } }
+    if (n == 0 || t >= z.times[n - 1]) && z.rule != "" {
+        if rule_offset(z.rule, t) is .Some(o) { return o.clone() }
+    }
+    let lo: u64 = 0
+    let hi = n
+    while hi - lo > 1 { let mid = (lo + hi) / 2; if z.times[mid] <= t { lo = mid } else { hi = mid } }
+    let k = if n == 0 { 0 } else { z.kinds[lo].to_u64() }
+    Offset { seconds: z.offsets[k], name: z.names[k].clone() }
+}
+
+/// Reads a rule such as `PST8PDT,M3.2.0,M11.1.0`.
+struct RuleReader { s: Vec<u8>, at: u64 }
+
+fn peek(r: RuleReader) -> u8 { if r.at < r.s.len() { r.s[r.at] } else { 0 } }
+
+fn rule_name(mut r: RuleReader) -> str {
+    let from = r.at
+    if peek(r) == '<' {
+        while peek(r) != 0 && peek(r) != '>' { r.at += 1 }
+        r.at += 1
+        return std.bytes.to_str(r.s[from + 1..std.num.max(r.at - 1, from + 1)]) ?? ""
+    }
+    while (peek(r) >= 'a' && peek(r) <= 'z') || (peek(r) >= 'A' && peek(r) <= 'Z') { r.at += 1 }
+    std.bytes.to_str(r.s[from..r.at]) ?? ""
+}
+
+fn rule_number(mut r: RuleReader) -> i64 {
+    let n: i64 = 0
+    while peek(r) >= '0' && peek(r) <= '9' && n < 100000 { n = n * 10 + (peek(r) - '0').to_i64(); r.at += 1 }
+    n
+}
+
+/// A signed `h[:m[:s]]` in seconds.
+fn rule_time(mut r: RuleReader) -> i64 {
+    let less = peek(r) == '-'
+    if less || peek(r) == '+' { r.at += 1 }
+    let t = rule_number(mut r) * 3600
+    for unit in [60i64, 1] { if peek(r) == ':' { r.at += 1; t += rule_number(mut r) * unit } }
+    if less { -t } else { t }
+}
+
+/// `M<month>.<week>.<day>[/time]` in `year`, in seconds of local time.
+fn rule_change(mut r: RuleReader, year: i32) -> Option<i64> {
+    if peek(r) != ',' { return .None }
+    r.at += 1
+    if peek(r) != 'M' { return .None }
+    r.at += 1
+    let month = rule_number(mut r); r.at += 1
+    let week = rule_number(mut r); r.at += 1
+    let day = rule_number(mut r)
+    if month < 1 || month > 12 || week < 1 || week > 5 || day > 6 { return .None }
+    let time: i64 = 7200
+    if peek(r) == '/' { r.at += 1; time = rule_time(mut r) }
+    let first = days_of(year, month, 1)
+    // Day 0 of the count is a Thursday; the rule counts from Sunday.
+    let weekday = (first % 7 + 7 + 4) % 7
+    let d = first + (day - weekday + 7) % 7 + (week - 1) * 7
+    let next = if month == 12 { days_of(year + 1, 1, 1) } else { days_of(year, month + 1, 1) }
+    while d >= next { d -= 7 }
+    .Some(d * 86400 + time)
+}
+
+/// Days from 1970-01-01 to a date.
+fn days_of(year: i32, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year.to_i64() - 1 } else { year.to_i64() }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let doy = (153 * (month + (if month > 2 { -3 } else { 9 })) + 2) / 5 + day - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+fn rule_offset(rule: str, t: i64) -> Option<Offset> {
+    let r = RuleReader { s: std.bytes.of_str(rule), at: 0 }
+    let name = rule_name(mut r)
+    let base = -rule_time(mut r)
+    if peek(r) == 0 { return .Some(Offset { seconds: base, name }) }
+    let summer = rule_name(mut r)
+    let ahead = base + 3600
+    if peek(r) != ',' && peek(r) != 0 { ahead = -rule_time(mut r) }
+    let year = std.time.utc(std.time.Timestamp { ns: (t + base) * SECOND }).date.year
+    let .Some(from) = rule_change(mut r, year) else { return .None }
+    let .Some(to) = rule_change(mut r, year) else { return .None }
+    let start = from - base
+    let end = to - ahead
+    let on = if start < end { t >= start && t < end } else { t >= start || t < end }
+    .Some(if on { Offset { seconds: ahead, name: summer } } else { Offset { seconds: base, name } })
+}
+
+/// The date and time of `t` in `z`.
+fn in_zone(z: Zone, t: i64) -> std.time.DateTime {
+    std.time.utc(std.time.Timestamp { ns: (t + offset_at(z, t).seconds) * SECOND })
+}
+
+/// The moment a clock in `z` shows `seconds` past midnight on day `days`,
+/// chosen as Go's time.Date chooses when it shows it twice or never.
+fn from_wall(z: Zone, days: i64, seconds: i64) -> i64 {
+    let wall = days * 86400 + seconds
+    let guess = offset_at(z, wall).seconds
+    if guess == 0 { return wall }
+    wall - offset_at(z, wall - guess).seconds
+}
+
+fn date_days(d: std.time.Date) -> i64 { std.time.days_from_civil(d) }
+
+/// Reads a duration as Go's time.ParseDuration does, as nanoseconds, or
+/// `.None` when it is not one or is too long to count.
+fn go_duration(text: str) -> Option<i64> {
+    let s = std.bytes.of_str(text)
+    let at: u64 = 0
+    let less = false
+    if s.len() > 0 && (s[0] == '-' || s[0] == '+') { less = s[0] == '-'; at = 1 }
+    if s.len() == at + 1 && s[at] == '0' { return .Some(0) }
+    if s.len() == at { return .None }
+    let total: f64 = 0.0
+    let whole: i64 = 0
+    while at < s.len() {
+        let n: i64 = 0
+        let digits: u64 = 0
+        while at < s.len() && s[at] >= '0' && s[at] <= '9' {
+            if n > 100_000_000_000_000_000 { return .None }
+            n = n * 10 + (s[at] - '0').to_i64()
+            at += 1; digits += 1
+        }
+        let part: i64 = 0
+        let scale: i64 = 1
+        if at < s.len() && s[at] == '.' {
+            at += 1
+            while at < s.len() && s[at] >= '0' && s[at] <= '9' {
+                if scale < 1_000_000 { part = part * 10 + (s[at] - '0').to_i64(); scale *= 10 }
+                at += 1; digits += 1
+            }
+        }
+        if digits == 0 { return .None }
+        let from = at
+        while at < s.len() && s[at] != '.' && !(s[at] >= '0' && s[at] <= '9') { at += 1 }
+        let unit: i64 = match std.bytes.to_str(s[from..at]) ?? "" {
+            "ns" => 1, "us" | "µs" | "μs" => 1000, "ms" => 1_000_000,
+            "s" => SECOND, "m" => MINUTE, "h" => HOUR, _ => return .None,
+        }
+        total += n.to_f64() * unit.to_f64()
+        if total > 4.0e18 { return .None }
+        whole += n * unit + part * (unit / scale) + part * (unit % scale) / scale
+    }
+    .Some(if less { -whole } else { whole })
+}

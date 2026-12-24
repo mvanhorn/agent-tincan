@@ -45,6 +45,24 @@ with Relay() as r:
 assert not os.path.exists(os.path.dirname(exe) + "/ran"), open(os.path.dirname(exe) + "/ran").read()
 print("ok   everyday work never starts Go")
 
+# The rest of the tools, in normal use, and calls the relay refuses.
+exe = install(None)
+with Relay(TINCAN_TESTRELAY_TEAM="1") as r:
+    m, i, k = Host(exe, r.muse), Host(gobin, r.instinct), Host(exe, r.grokbot); m.hello(); i.hello(); k.hello(); open(m.home + "/notes.txt", "w").write("hello"); png = bytes.fromhex("89504e470d0a1a0a0000000d49484452"); open(m.home + "/a.png", "wb").write(png); files = [m.home + "/notes.txt", m.home + "/a.png"]
+    def use(h, tool, refused=False, **a):
+        x = h.tool(tool, **a); assert "result" in x and bool(x["result"].get("isError")) == refused, (tool, a, x); return h.text(x)
+    id = ident(use(m, "ask", to="instinct", message="see", attach=files, wait_seconds=1)); i.tool("check_inbox"); i.tool("reply", request_id=id, message="same", attach=files); x = use(m, "check_inbox"); assert "saved to" in x and "shown as an image" in x, x
+    for a in re.findall(r"Attachment (\S+) \"", x): use(m, "get_attachment", id=a)
+    use(m, "get_attachment", refused=True, id="nope"); id = ident(i.text(i.tool("ask", to="muse", message="file?", wait_seconds=1))); use(m, "check_inbox"); use(m, "reply", request_id=id, message="here", attach=files)
+    g = re.search(r"group-\w+", use(m, "ask", to="instinct", also=["grokbot"], message="both", wait_seconds=1)).group(); use(m, "get_reply", request_id=g); use(k, "get_reply", refused=True, request_id=g)
+    use(m, "ask", to="instinct", message="first", then={"to": "grokbot", "message": "next"}, wait_seconds=1); use(m, "ask", to="instinct", message="later", at="2h"); use(m, "ask", to="instinct", message="often", every="24h"); use(m, "list_schedules"); use(m, "cancel_schedule", schedule_id=1); use(m, "cancel_schedule", refused=True, schedule_id=1)
+    use(m, "list_rooms"); use(m, "room_post", room="launch", message="hi @instinct"); use(m, "room_read", room="launch"); use(k, "room_read", refused=True, room="launch"); use(m, "lease", action="acquire", resource="x"); use(k, "lease", refused=True, action="acquire", resource="x"); use(m, "list_leases"); use(m, "lease", action="release", resource="x")
+    use(m, "trace", trace_id=json.loads(use(m, "search", query="first"))[0]["trace_id"]); use(m, "add_task", title="one", due="friday 3pm"); use(m, "add_task", title="two", to="instinct", every="24h"); use(m, "list_tasks"); use(k, "list_tasks", closed=True, include_quiet=True); n = int(re.search(r"#(\d+)", use(m, "add_task", title="three")).group(1))
+    use(m, "get_task", task_id=n); use(m, "update_task", task_id=n, action="comment", message="note"); use(m, "update_task", task_id=n, action="due", when="2030-07-01 9am"); use(m, "update_task", task_id=n, action="assign", to="instinct"); use(k, "decide_task", task_id=n, decision="done", owner_words="done"); use(k, "decide_task", task_id=n, decision="reopen", owner_words="open it"); use(m, "update_task", task_id=n, action="drop"); use(k, "tell_task_notices", refused=True, notice_ids=["0" * 20])
+    assert m.close() == 0 and i.close() == 0 and k.close() == 0
+assert not os.path.exists(os.path.dirname(exe) + "/ran"), open(os.path.dirname(exe) + "/ran").read()
+print("ok   the other tools never start Go")
+
 # A Claude Code session as Claude Code opens one: found by server/discover,
 # woken, answered and reported, with a companion that only records that it ran.
 exe = install(None); meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": {"name": "claude-code", "version": "2.1"}, "io.modelcontextprotocol/clientCapabilities": {}}
@@ -79,12 +97,13 @@ print("ok   a moved relay is followed, and Go refreshes what finds it")
 # A tool only Go has: one helper, recovery when it dies, none left behind.
 exe = install(gobin)
 with Relay() as r:
-    h = Host(exe, r.instinct); h.hello(); h.tool("list_rooms"); k = kids(h.p.pid); assert len(k) == 1, k
+    h = Host(exe, r.instinct); h.hello(); h.tool("onboard"); k = kids(h.p.pid); assert len(k) == 1, k
     h.tool("list_agents"); assert kids(h.p.pid) == k, "an everyday call disturbed the helper"
-    os.kill(int(k[0]), 9); time.sleep(.3); assert "result" in h.tool("list_rooms"), "no recovery"
-    k = kids(h.p.pid); h.send({"jsonrpc": "2.0", "id": "owed", "method": "tools/call", "params": {"name": "ask", "arguments": {"to": "muse", "also": ["grokbot"], "message": "x", "wait_seconds": 15}}}); time.sleep(1)
+    os.kill(int(k[0]), 9); time.sleep(.3); assert "result" in h.tool("onboard"), "no recovery"
+    # Go decides what a key given twice means.
+    k = kids(h.p.pid); h.raw(b'{"jsonrpc":"2.0","id":"owed","method":"tools/call","params":{"name":"ask","arguments":{"to":"grokbot","to":"muse","message":"x","wait_seconds":15}}}\n'); time.sleep(1)
     os.kill(int(k[0]), 9); e = h.read(); assert e["id"] == "owed" and "stopped" in e["error"]["message"], e
-    h.tool("list_rooms"); k = kids(h.p.pid); assert h.close() == 0; time.sleep(.3)
+    h.tool("onboard"); k = kids(h.p.pid); assert h.close() == 0; time.sleep(.3)
     assert not any(subprocess.run(["ps", "-o", "comm=", "-p", x], capture_output=True, text=True).stdout.strip().endswith("tincan-go") for x in k), "left a helper behind"
 print("ok   the helper starts once, recovers and leaves")
 

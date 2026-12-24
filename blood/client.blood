@@ -16,6 +16,12 @@ struct Caller {
     waking: std.sync.Atomic<bool>,
     /// The asks this session sent, whose replies it announces itself.
     sent: std.sync.Mutex<Set<str>>,
+    /// The groups this session asked, newest last.
+    groups: std.sync.Mutex<Vec<Group>>,
+    /// The claimed asks the relay's last answer named, as its header.
+    held: std.sync.Mutex<str>,
+    /// Set once the relay has said it has rooms.
+    rooms: std.sync.Atomic<bool>,
 }
 
 /// How a relay call failed.
@@ -26,6 +32,8 @@ enum CallError {
     Refused { code: u16, message: str, held: str },
     /// The relay may have taken the call; its answer never came.
     Lost,
+    /// The relay's answer is longer than the caller takes.
+    TooLarge,
 }
 
 /// What the relay said, and the asks it says this agent holds.
@@ -36,8 +44,43 @@ struct Answer {
 
 const API_TIMEOUT_MS: u64 = 30_000
 
-/// Makes one relay call. `body` is JSON, "" for none.
-fn relay_call(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> Answer needs { http.Client } fails { CallError } {
+/// What a tool or command may use.
+bundle Work = { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc }
+
+/// How long Go waits between tries of a call that never connected: long
+/// enough for a tailnet path or a sandbox's tunnel to come back.
+const CONNECT_RETRY_MS: [u64; 4] = [1000, 2000, 4000, 8000]
+const CONNECT_MS: u64 = 5000
+
+/// Makes one relay call with a JSON answer. `body` is JSON, "" for none.
+fn relay_call(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> Answer needs { http.Client, std.sys.Clock } fails { CallError } {
+    let r = raw_call(c, method, path, if body == "" { .None } else { .Some(std.bytes.of_str(body)) }, "application/json", timeout_ms, MAX_RESPONSE)?
+    let held = r.header("X-Tincan-Held") ?? ""
+    if r.status == 204 || r.body.len() == 0 { return Answer { body: .Null, held } }
+    let v = std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => fail .Lost }
+    Answer { body: v, held }
+}
+
+/// Makes one relay call and returns an answer that is not an error. A call
+/// that found no way to the relay is made again, as Go does, while a caller
+/// with a short limit has time. A refused one is not: something answered where
+/// the relay was, so the relay has likely moved.
+fn raw_call(c: Caller, method: str, path: str, body: Option<Vec<u8>>, mime: str, timeout_ms: u64, max: u64) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { CallError } {
+    let tries: u64 = 0
+    loop {
+        let blip = false
+        let r = try raw_once(c, method, path, body, mime, timeout_ms, max, mut blip)
+        if !blip || tries >= CONNECT_RETRY_MS.len() || timeout_ms < CONNECT_RETRY_MS[tries] + CONNECT_MS {
+            match move r { .Ok(x) => return x, .Err(e) => fail e }
+        }
+        std.sys.Clock.sleep(std.time.millis(CONNECT_RETRY_MS[tries].to_i64()))
+        tries += 1
+    }
+}
+
+/// `raw_call` without its retries. `blip` is set when the connection never
+/// opened and nothing refused it.
+fn raw_once(c: Caller, method: str, path: str, body: Option<Vec<u8>>, mime: str, timeout_ms: u64, max: u64, mut blip: bool) -> http.ClientResponse needs { http.Client } fails { CallError } {
     let url = "${c.base.with { mut b => b.clone() }}$path"
     let features = if c.waking.load(.Acquire) { "ping,kept-open,socket-wake" } else { "ping,kept-open" }
     let made = try {
@@ -45,33 +88,43 @@ fn relay_call(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> 
             .with_header("X-Tincan-Features", features)?
             .with_header("X-Tincan-Version", VERSION)?
             .with_header("X-Tincan-Platform", PLATFORM)?
-            .with_max_response_bytes(MAX_RESPONSE)
-            .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms })
+            .with_max_response_bytes(max)
+            .with_timeout(http.ClientTimeout { connect_ms: CONNECT_MS, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms })
         if c.config.agent != "" { req = req.with_header("X-Tincan-Agent", c.config.agent)? }
         if c.project != "" { req = req.with_header("X-Tincan-Project", c.project)? }
         if c.session != "" { req = req.with_header("X-Tincan-Session", c.session)? }
-        if body != "" { req = req.with_header("Content-Type", "application/json")?.with_bytes_body(std.bytes.of_str(body)) }
+        if body is .Some(b) {
+            if mime != "" { req = req.with_header("Content-Type", mime)? }
+            req = req.with_bytes_body(b.clone())
+        }
         req
     }
     let .Ok(req) = made else { fail .Unsent }
     let resp = http.Client.execute(req) catch {
-        http.ClientError.Request { kind: .Connect { .. }, .. } => fail .Unsent,
-        http.ClientError.Request { kind: .Dns { .. }, .. } => fail .Unsent,
-        http.ClientError.Request { kind: .Timeout { phase: .Connect }, .. } => fail .Unsent,
+        http.ClientError.Request { kind: .Connect { detail }, .. } => { blip = !refused(detail); fail .Unsent },
+        http.ClientError.Request { kind: .Dns { .. }, .. } => { blip = true; fail .Unsent },
+        http.ClientError.Request { kind: .Timeout { phase: .Connect }, .. } => { blip = true; fail .Unsent },
         http.ClientError.Request { .. } => fail .Lost,
+        http.ClientError.Response { kind: .BodyTooLarge { .. }, .. } => fail .TooLarge,
         http.ClientError.Response { .. } => fail .Lost,
     }
     let held = resp.header("X-Tincan-Held") ?? ""
-    if resp.status == 204 { return Answer { body: .Null, held } }
-    if resp.status >= 300 {
-        let message = ""
-        if (try std.json.Value.parse_bytes(resp.body)) is .Ok(v) { message = field(v, "error") }
-        if message == "" { message = (std.bytes.to_str(resp.body) ?? "").trim() }
-        fail .Refused { code: resp.status, message, held }
-    }
-    if resp.body.len() == 0 { return Answer { body: .Null, held } }
-    let v = std.json.Value.parse_bytes(resp.body) catch { std.json.Bad { .. } => fail .Lost }
-    Answer { body: v, held }
+    c.held.with { mut h => h = held.clone() }
+    if resp.status < 300 { return resp }
+    let message = ""
+    if (try std.json.Value.parse_bytes(resp.body)) is .Ok(v) { message = field(v, "error") }
+    if message == "" { message = (std.bytes.to_str(resp.body) ?? "").trim() }
+    fail .Refused { code: resp.status, message, held }
+}
+
+/// Whether a failed connection was turned away: ECONNREFUSED on macOS or Linux.
+fn refused(detail: str) -> bool {
+    detail.contains("code: 61") || detail.contains("code: 111") || detail.contains("refused")
+}
+
+/// Whether the relay does not know this machine, which Go explains.
+fn not_joined(e: CallError) -> bool {
+    match e { .Refused { message, .. } => message.contains("not a joined agent"), _ => false }
 }
 
 /// The text of a failed call, as Go words it where Go has words for it.
@@ -80,6 +133,7 @@ fn call_error_text(e: CallError) -> str {
         .Unsent => "the relay cannot be reached",
         .Refused { code, message, .. } => "relay: $message (HTTP $code)",
         .Lost => "the relay did not answer in time",
+        .TooLarge => "the relay's answer is too long",
     }
 }
 
@@ -90,6 +144,20 @@ fn path_id(id: str) -> str {
         if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || c == '$' || c == '&' || c == '+' || c == '=' || c == ':' || c == '@' {
             b.push_byte(c)
         } else {
+            b.push_byte('%')
+            b.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+    b.finish()
+}
+
+/// `s` as one value in a query.
+fn query_text(s: str) -> str {
+    let b = std.text.Builder.new()
+    for c in std.bytes.of_str(s) {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+            b.push_byte(c)
+        } else if c == ' ' { b.push_byte('+') } else {
             b.push_byte('%')
             b.push_hex(c.to_u64(), 2, .Upper)
         }
@@ -140,8 +208,10 @@ fn follow_config(c: Caller) -> bool needs { std.sys.Fs, std.sys.Clock } {
 }
 
 fn close_caller(move c: Caller) {
-    let Caller { config: _, session: _, project: _, go: _, env: _, base, looked, waking: _, sent } = move c
+    let Caller { config: _, session: _, project: _, go: _, env: _, base, looked, waking: _, sent, groups, held, rooms: _ } = move c
     let _ = std.sync.Mutex.into_inner(move base)
     let _ = std.sync.Mutex.into_inner(move looked)
     let _ = std.sync.Mutex.into_inner(move sent)
+    let _ = std.sync.Mutex.into_inner(move groups)
+    let _ = std.sync.Mutex.into_inner(move held)
 }

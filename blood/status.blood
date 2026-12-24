@@ -54,6 +54,6 @@ fn unsupported(r: Result<Answer, CallError>) -> bool {
 /// How long the last report may hold up the exit.
 const STATUS_STOP_MS: u64 = 2000
 
-fn report_status(c: Caller, busy: bool, timeout_ms: u64) -> Answer needs { http.Client } fails { CallError } {
+fn report_status(c: Caller, busy: bool, timeout_ms: u64) -> Answer needs { http.Client, std.sys.Clock } fails { CallError } {
     relay_call(c, "PUT", "/v1/agents/self/status", "{\"busy\":$busy}", timeout_ms)?
 }

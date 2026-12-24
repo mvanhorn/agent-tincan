@@ -101,7 +101,7 @@ enum Pong {
 
 /// Claims and answers a ping without the model, for the part of the program
 /// named by `surface`.
-fn answer_ping(c: Caller, id: str, surface: str) -> Pong needs { http.Client, std.sys.Stdio } {
+fn answer_ping(c: Caller, id: str, surface: str) -> Pong needs { http.Client, std.sys.Clock, std.sys.Stdio } {
     let claimed = try relay_call(c, "POST", "/v1/requests/${path_id(id)}/claim", "", API_TIMEOUT_MS)
     if claimed is .Err(e) {
         if e is .Refused { code: 409, .. } { return .Answered }
@@ -111,7 +111,7 @@ fn answer_ping(c: Caller, id: str, surface: str) -> Pong needs { http.Client, st
     if send_pong(c, id, surface) { .Answered } else { .Unsaid }
 }
 
-fn send_pong(c: Caller, id: str, surface: str) -> bool needs { http.Client, std.sys.Stdio } {
+fn send_pong(c: Caller, id: str, surface: str) -> bool needs { http.Client, std.sys.Clock, std.sys.Stdio } {
     let body = "{\"body\":${std.json.encode("pong (answered by $surface, tincan $VERSION)")},\"status\":\"answered\"}"
     let r = try relay_call(c, "POST", "/v1/requests/${path_id(id)}/reply", body, API_TIMEOUT_MS)
     match r {
@@ -123,7 +123,7 @@ fn send_pong(c: Caller, id: str, surface: str) -> bool needs { http.Client, std.
 
 /// Reads the inbox: replies first, then new requests, each claimed so no one
 /// else takes it. Replies are marked read only after they are in the text.
-fn inbox_tool(c: Caller, args: std.json.Value) -> Done needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { ToolError } {
+fn inbox_tool(c: Caller, args: std.json.Value) -> Done needs { Work } fails { ToolError } {
     let wait = clamp_wait(num(args, "wait_seconds"))
     let a = match first(c, "GET", "/v1/poll?hold=$wait&replies=take&task_host=1", "", API_TIMEOUT_MS + 25_000)? {
         .Ok(x) => x,
