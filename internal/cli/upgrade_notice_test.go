@@ -162,20 +162,26 @@ func TestListenUpgradeRetriesAndDeduplicates(t *testing.T) {
 	oldVersion, oldCooldown := client.Version, listenCooldown
 	client.Version, listenCooldown = "0.5.4", time.Millisecond
 	t.Cleanup(func() { client.Version, listenCooldown = oldVersion, oldCooldown })
+	const want = "failed\n0:98.0.0\n"
+	path := filepath.Join(t.TempDir(), "attempts")
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The listener looks again only once its command has finished, so a
+		// look after both runs means the notice was handled.
+		if got, _ := os.ReadFile(path); string(got) == want {
+			cancel()
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"waiting": 0, "upgrade_available": "98.0.0"})
 	}))
 	defer srv.Close()
 	r, _ := client.NewRelay(srv.URL, "")
-	path := filepath.Join(t.TempDir(), "attempts")
-	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-	defer cancel()
 	command := `if [ ! -e ` + path + ` ]; then echo failed > ` + path + `; exit 1; fi; echo "$TINCAN_WAITING:$TINCAN_UPGRADE_AVAILABLE" >> ` + path
-	if err := listen(ctx, r, command, false); !errors.Is(err, context.DeadlineExceeded) {
+	if err := listen(ctx, r, command, false); !errors.Is(err, context.Canceled) {
 		t.Fatalf("listen error = %v", err)
 	}
 	got, err := os.ReadFile(path)
-	if err != nil || string(got) != "failed\n0:98.0.0\n" {
+	if err != nil || string(got) != want {
 		t.Fatalf("attempts = %q, %v", got, err)
 	}
 	if err := client.ReportUpgradeOn(client.UpgradeSurfaceListen, "98.0.0", func(string) error {
