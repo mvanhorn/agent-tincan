@@ -235,6 +235,8 @@ def team(run):
         for args in [["find <this>"], ["find", "<this>", "--json"], ["found", "--limit", "1"], ["nothing like it"], ["nothing like it", "--json"]]: run("search", *args, relay=m, code=0)
         run("search", "x", "--limit", "0", relay=m, code=1); run("search", relay=m, code=1); trace = json.loads(run("search", "--json", "found it", relay=m, code=0))[0]["trace_id"]
         for args in [[], ["--limit", "2"], [trace], [trace, "--format", "json"], [trace, "--format", "md"], [trace, "--out", "t.md"], [trace, "--out", "t.md"], ["--pings"], ["nope"], [trace, "--format", "odd"], ["--force"]]: run("trace", *args, relay=m)
+        # The last and first days a date can be written for.
+        for due in ("9999-12-31T23:59:59Z", "9999-12-31 11pm", "9999-12-30 9am", "0001-01-02T00:00:00Z", "2262-04-12 1am"): run("tasks", "add", "far", "--due", due, relay=m, code=0)
 
 
 def configs(run):
