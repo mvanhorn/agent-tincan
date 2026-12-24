@@ -157,7 +157,7 @@ On every site, a send tab the site sends to another host is not typed into: Goog
 
 | Role | www.perplexity.ai |
 | --- | --- |
-| message box | `div#ask-input[contenteditable="true"]` (checked live; text lands only through `insertText`, not synthetic key events), `#ask-input[contenteditable="true"]`, `textarea#ask-input` |
+| message box | `div#ask-input[contenteditable="true"]` (checked live; text lands only through `insertText`, not synthetic key events), `#ask-input[contenteditable="true"]`, `textarea#ask-input`, then `div[contenteditable="true"][data-lexical-editor="true"]` for the current Lexical composer, which has no id and a localized `aria-label` |
 | send button (appears once there is text) | `button[aria-label="Submit"]` (checked live; a visible match is preferred), `button[data-testid="submit-button"]`, `button[aria-label*="Submit" i]` (else Enter) |
 | startup dialogs (closed before typing) | "Maybe later" inside `[role="dialog"]` or `[role="alertdialog"]` (the promo); "Decline optional" inside a dialog, `[role="region"]` or a cookie or consent container (the cookie banner). Only these exact button texts are clicked, never "Get started" or "Got it". |
 | answering | `button[aria-label*="Stop" i]`, `button[data-testid="stop-generating-response-button"]` |
