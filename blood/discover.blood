@@ -15,6 +15,7 @@ fn learn_relay(c: Caller) needs { Net } {
     let limit = time_left(c, LEARN_TIMEOUT_MS)
     if limit == 0 { return }
     let asked = c.base.with { mut b => b.clone() }
+    let before = c.key.with { mut k => k.clone() }
     let r = raw_once(c, "GET", "/v1/whoami", .None, "", limit, MAX_RESPONSE, mut blip) catch { e => return }
     let v = std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => return }
     let key = field(v, "relay_key")
@@ -22,7 +23,7 @@ fn learn_relay(c: Caller) needs { Net } {
     // An answer from an address this caller has since left says nothing of the
     // relay it uses now.
     if key == "" || c.config.fixed || now_at != asked { return }
-    let before = c.key.with { mut k => std.mem.replace(mut k, key.clone()) }
+    c.key.with { mut k => k = key.clone() }
     let urls = node(v, "relay_urls")
     let _ = change_config(c, asked, before, [
         ("relay_key", std.json.encode(key)),
@@ -32,7 +33,7 @@ fn learn_relay(c: Caller) needs { Net } {
 }
 
 /// Changes members of the config, if it still names this agent and `relay`, and
-/// no key but `key`. An empty value removes one. False when nothing was saved.
+/// still has the key `key`, "" for none. An empty value removes one. False when nothing was saved.
 fn change_config(c: Caller, relay: str, key: str, changes: Vec<(str, str)>) -> bool needs { Net } {
     let path = c.config.path.clone()
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$path.lock"), .ReadWriteCreate, 384) catch { std.sys.IoError { .. } => return false }
@@ -54,7 +55,9 @@ fn write_changes(path: str, agent: str, relay: str, key: str, changes: Vec<(str,
     let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return false }
     if !v.is_object() || trim_slashes(field(v, "relay")) != relay || field(v, "agent") != agent { return false }
     let saved = field(v, "relay_key")
-    if saved != "" && saved != key { return false }
+    let same = saved == key
+    for (name, value) in changes { if name == "relay_key" && value == std.json.encode(saved) { same = true } }
+    if !same { return false }
     let m = members(v)
     for (name, value) in changes { put_member(mut m, name, value) }
     let raw = std.bytes.of_str(pretty(object(m)))
@@ -103,7 +106,7 @@ fn search_known(c: Caller, old: str) -> bool needs { Net } {
         if proves(c, old, key) { return false }
         c.base.with { mut b => b = url.clone() }
         let saved = !c.config.fixed && change_config(c, old, key, [("relay", std.json.encode(url))])
-        std.sys.Stdio.eprintln("tincan: the relay moved from $old to $url${if saved { "; updated ${c.config.path}" } else { "" }}")
+        complain("tincan: the relay moved from $old to $url${if saved { "; updated ${c.config.path}" } else { "" }}")
         if saved { learn_relay(c) }
         return true
     }

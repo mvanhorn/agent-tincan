@@ -25,7 +25,12 @@ The suites in this folder hold everything else equal.
 - Two looks at the inbox at once do not show the same reply twice.
 - A relay address that appears in the config while a session runs is used only
   if the config still names this agent and the relay there proves its key.
-- An empty answer to an ask or a reply is not taken for a yes.
+- An empty answer to a call that makes something (an ask, a reply, a task, a
+  schedule, a room post) is not taken for a yes.
+- `check_inbox` never hands over to Go once it has asked the relay, so two
+  programs do not show one reply twice. It words a refusal itself.
+- A session keeps its agent and relay. When its config is given to another, the
+  tools that need Go are refused until the server is started again.
 - A look at the inbox that is cancelled after it began to claim requests is
   still answered, with what it claimed. Its replies stay unread.
 - A call the app cancels is answered in Blood's words, and says that something

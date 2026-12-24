@@ -144,16 +144,20 @@ fn clamp_wait(n: i64) -> i64 {
 /// be reached, since it can look for a moved one, or does not know this
 /// machine, since Go explains how to rejoin.
 fn first(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> Result<Answer, Done> needs { Net } fails { ToolError } {
-    let r = try relay_call(c, method, path, body, timeout_ms)
+    first_of(c, method, try relay_call(c, method, path, body, timeout_ms))?
+}
+
+fn first_of(c: Caller, method: str, r: Result<Answer, CallError>) -> Result<Answer, Done> fails { ToolError } {
     match r {
-        .Ok(a) => if method != "GET" || readable(a.body) { .Ok(a) } else { .Err(failed(UNREADABLE)) },
+        .Ok(a) => if method != "GET" || readable(a.body) { .Ok(a.clone()) } else { .Err(failed(UNREADABLE)) },
         .Err(.Unsent) => fail .UseGo,
         .Err(.Refused { code, message, held }) => {
-            if message.contains("not a joined agent") { fail .UseGo }
-            let d = failed("relay: $message (HTTP $code)")
+            if message.contains("not a joined agent") && c.hint == "" { fail .UseGo }
+            let d = failed(refusal_text(c, code, message))
             d.held = held.clone()
             .Err(d)
         },
+        .Err(.Lost) if method != "GET" => .Err(failed("the relay did not answer, so it is not known whether it did this; look before you try again")),
         .Err(e) => .Err(failed(call_error_text(e))),
     }
 }
@@ -167,21 +171,26 @@ fn readable(v: std.json.Value) -> bool {
         let list = node(v, key)
         if !list.is_null() && !list.is_array() { return false }
         for i in 0..items(v, key) {
-            if list.at_view(i) is .Some(x) { if !message_ok(x) || !readable(x) { return false } }
+            if list.at_view(i) is .Some(x) { if !x.is_object() || !readable(x) || (key == "requests" && !request_ok(x)) { return false } }
         }
     }
-    message_ok(node(v, "request")) && message_ok(node(v, "reply"))
+    request_ok(node(v, "request")) && reply_ok(node(v, "reply"))
 }
 
-/// Whether `v` is absent or an object whose id and body are text.
-fn message_ok(v: std.json.Value) -> bool {
+/// Whether `v` is absent or a request with an id, whose body is text.
+fn request_ok(v: std.json.Value) -> bool {
     if v.is_null() { return true }
-    if !v.is_object() { return false }
-    for key in ["id", "body"] {
-        let x = node(v, key)
-        if !x.is_null() && x.as_str() is .None { return false }
-    }
-    true
+    if field(v, "id") == "" { return false }
+    if v.get_view("body") is .Some(b) { b.as_str() is .Some(_) } else { true }
+}
+
+/// Whether `v` is absent or a reply with a text and, if any, a proper generation.
+/// Without one the reply is marked read by its id, whichever is newest then.
+fn reply_ok(v: std.json.Value) -> bool {
+    if v.is_null() { return true }
+    let text = if v.get_view("body") is .Some(b) { b.as_str() is .Some(_) } else { false }
+    let counted = if v.get_view("generation") is .Some(g) { (g.as_i64() ?? -1) >= 0 } else { true }
+    text && counted
 }
 
 /// `r`, unless it says the relay took something without naming it. Whatever
@@ -273,7 +282,7 @@ fn run_tool(c: Caller, name: str, args: std.json.Value, keyed: bool) -> Done nee
 fn id_of(args: std.json.Value) -> str { field(args, "id") }
 
 fn simple(c: Caller, path: str, body: str, text: str) -> Done needs { Net } fails { ToolError } {
-    match first(c, "POST", path, body, API_TIMEOUT_MS)? {
+    match first_of(c, "POST", try tell_relay(c, "POST", path, body, API_TIMEOUT_MS))? {
         .Ok(a) => { let d = done(text); d.held = a.held.clone(); d },
         .Err(d) => d.clone(),
     }
@@ -402,8 +411,8 @@ fn send_ask(c: Caller, a: Ask, keyed: bool) -> Result<Answer, Done> needs { Net 
             // This refuses the second try. The first may have been taken, so
             // Go must not send it again under a key of its own.
             if unsure { return .Err(failed("relay: $message (HTTP $code) when asked again, so $ASK_UNSURE")) }
-            if message.contains("not a joined agent") && a.files.is_empty() { fail .UseGo }
-            .Err(failed("relay: $message (HTTP $code)"))
+            if message.contains("not a joined agent") && a.files.is_empty() && c.hint == "" { fail .UseGo }
+            .Err(failed(refusal_text(c, code, message)))
         },
         .Err(_) => .Err(failed("the relay did not answer, so $ASK_UNSURE")),
     }

@@ -90,7 +90,7 @@ fn parse_due(text: str, t: Tasks) -> Due needs { std.sys.Clock } fails { ToolErr
     let now_ns = std.sys.Clock.wall().ns
     let now = now_ns / SECOND
     if phrase.contains("t") && phrase.len() >= 20 && phrase.byte(0) >= '0' && phrase.byte(0) <= '9' {
-        if (try std.time.parse_rfc3339(phrase.replace("t", "T").replace("z", "Z"))) is .Ok(at) { return timed(zone, at.ns / SECOND) }
+        if (try std.time.parse_rfc3339(phrase.replace("t", "T").replace("z", "Z"))) is .Ok(at) { return timed(zone, (at.ns - (at.ns % SECOND + SECOND) % SECOND) / SECOND) }
         fail .UseGo
     }
     if phrase.starts_with("in ") {

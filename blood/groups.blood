@@ -107,7 +107,7 @@ fn send_group(c: Caller, a: Ask, targets: Vec<str>, paths: Vec<str>) -> Group ne
                     continue
                 },
                 .Err(e) => {
-                    if !sent && (e is .Unsent || not_joined(e)) { fail .UseGo }
+                    if !sent && (e is .Unsent || (not_joined(e) && c.hint == "")) { fail .UseGo }
                     why = call_error_text(e)
                     if !(e is .Refused { .. }) { sent = true }
                 },

@@ -10,6 +10,8 @@ struct Caller {
     env: Vec<str>,
     /// Where the relay answers, which can change while this runs.
     base: std.sync.Mutex<str>,
+    /// The relay as a hint to rejoin names it, or "" when Go must give the hint.
+    hint: str,
     /// What that relay proves itself with, "" until it is known.
     key: std.sync.Mutex<str>,
     /// When a moved relay was last looked for.
@@ -67,11 +69,22 @@ bundle Net = { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.S
 const CONNECT_RETRY_MS: [u64; 4] = [1000, 2000, 4000, 8000]
 const CONNECT_MS: u64 = 5000
 
-/// Makes one relay call with a JSON answer. `body` is JSON, "" for none.
+/// Makes one relay call with a JSON answer. `body` is JSON, "" for none. An
+/// answer with nothing in it, but for a 204 that says so, is none.
 fn relay_call(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> Answer needs { Net } fails { CallError } {
+    ask_relay(c, method, path, body, timeout_ms, false)?
+}
+
+/// `relay_call` for a caller to whom the relay's yes is enough.
+fn tell_relay(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> Answer needs { Net } fails { CallError } {
+    ask_relay(c, method, path, body, timeout_ms, true)?
+}
+
+fn ask_relay(c: Caller, method: str, path: str, body: str, timeout_ms: u64, empty_ok: bool) -> Answer needs { Net } fails { CallError } {
     let r = raw_call(c, method, path, if body == "" { .None } else { .Some(std.bytes.of_str(body)) }, "application/json", timeout_ms, MAX_RESPONSE)?
     let held = r.header("X-Tincan-Held") ?? ""
-    if r.status == 204 || r.body.len() == 0 { return Answer { body: .Null, held } }
+    if r.body.len() == 0 && r.status != 204 && !empty_ok { fail .Lost }
+    if r.body.len() == 0 { return Answer { body: .Null, held } }
     let v = std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => fail .Lost }
     Answer { body: v, held }
 }
@@ -161,6 +174,14 @@ fn not_joined(e: CallError) -> bool {
     match e { .Refused { message, .. } => message.contains("not a joined agent"), _ => false }
 }
 
+/// The text of a refusal. One that does not know this machine says how to
+/// rejoin, as Go does.
+fn refusal_text(c: Caller, code: u16, message: str) -> str {
+    let text = "relay: $message (HTTP $code)"
+    if message.contains("not a joined agent") { text.push("\nIf this machine was rebuilt or lost its config, run `tincan rejoin --relay ${c.hint}` yourself (add --proxy <url> if you reach the relay through a proxy). Only a machine that was never joined needs an invite from an admin.") }
+    text
+}
+
 /// The text of a failed call, as Go words it where Go has words for it.
 fn call_error_text(e: CallError) -> str {
     match e {
@@ -224,7 +245,7 @@ fn ask_go(c: Caller) needs { Net, std.sys.Process } {
     if c.config.fixed || limit == 0 { return }
     let cmd = std.sys.command(c.go)
     cmd.args.push("agents")
-    cmd.env = .Some(c.env.clone())
+    cmd.env = .Some(bound_env(c))
     cmd.timeout_ns = limit * 1_000_000
     let _ = try std.sys.Process.run_status(cmd)
     let _ = follow_config(c)
@@ -257,14 +278,14 @@ fn known_key(c: Caller, now: Config) -> str {
 /// A caller for `config`, with nothing asked yet.
 fn new_caller(config: Config, session: str, project: str, until: u64) -> Caller needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     Caller {
-        config: config.clone(), session: session.clone(), project: project.clone(), go: go_path(), env: helper_env(session),
+        config: config.clone(), session: session.clone(), project: project.clone(), go: go_path(), env: helper_env(session, config.path), hint: "",
         base: std.sync.Mutex.new(config.relay.clone()), key: std.sync.Mutex.new(if config.fixed { "" } else { config.key.clone() }), looked: std.sync.Mutex.new(.None), probed: std.sync.Mutex.new(.None), waking: std.sync.Atomic.new(false),
         sent: std.sync.Mutex.new(Set.new<str>()), shown: std.sync.Mutex.new(Map.new<str, u64>()), groups: std.sync.Mutex.new([]), held: std.sync.Mutex.new(""), until: std.sync.Atomic.new(until), tried: std.sync.Atomic.new(false), rooms: std.sync.Atomic.new(false),
     }
 }
 
 fn close_caller(move c: Caller) {
-    let Caller { config: _, session: _, project: _, go: _, env: _, base, key, looked, probed, waking: _, sent, shown, groups, held, until: _, tried: _, rooms: _ } = move c
+    let Caller { config: _, session: _, project: _, go: _, env: _, hint: _, base, key, looked, probed, waking: _, sent, shown, groups, held, until: _, tried: _, rooms: _ } = move c
     let _ = std.sync.Mutex.into_inner(move base)
     let _ = std.sync.Mutex.into_inner(move key)
     let _ = std.sync.Mutex.into_inner(move shown)

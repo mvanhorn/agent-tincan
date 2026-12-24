@@ -971,9 +971,8 @@ func (r *Relay) retrySave(old, found string) {
 }
 
 // updateSavedRelay rewrites the relay URL in the config file at path, but
-// only while it still says old and, when agent and key are known, names that
-// agent and no other relay's key, so a config someone changed meanwhile is
-// kept.
+// only while it still says old and names agent and key, so a config someone
+// changed meanwhile is kept.
 func updateSavedRelay(path, old, found, agent, key string) error {
 	unlock, err := lockConfig(path)
 	if err != nil {
@@ -984,7 +983,7 @@ func updateSavedRelay(path, old, found, agent, key string) error {
 	if err != nil {
 		return err
 	}
-	if strings.TrimRight(c.Relay, "/") != old || !savedFor(c, agent, key) {
+	if strings.TrimRight(c.Relay, "/") != old || c.Agent != agent || c.RelayKey != key {
 		return nil
 	}
 	c.Relay = found
@@ -996,12 +995,6 @@ func (r *Relay) updateSavedRelay(old, found string) error {
 	key := r.key
 	r.findMu.Unlock()
 	return updateSavedRelay(r.configFile, old, found, r.agent, key)
-}
-
-// savedFor reports whether a saved config still belongs to agent and to the
-// relay with key. Either may be unknown, and so match anything.
-func savedFor(c Config, agent, key string) bool {
-	return (agent == "" || c.Agent == agent) && (key == "" || c.RelayKey == "" || c.RelayKey == key)
 }
 
 // loadSavedConfig reads the config file at path without environment
@@ -1035,11 +1028,13 @@ func LearnRelayKey(ctx context.Context, r *Relay) {
 		RelayURLs []string `json:"relay_urls"`
 	}
 	asked := r.Base()
+	r.findMu.Lock()
+	before := r.key
+	r.findMu.Unlock()
 	if r.callOnce(ctx, r.api, "GET", "/v1/whoami", nil, &out) != nil || out.RelayKey == "" || r.Base() != asked {
 		return
 	}
 	r.findMu.Lock()
-	before := r.key
 	r.key, r.known = out.RelayKey, out.RelayURLs
 	r.findMu.Unlock()
 	if r.configFile == "" {
@@ -1051,7 +1046,7 @@ func LearnRelayKey(ctx context.Context, r *Relay) {
 	}
 	defer unlock()
 	c, err := loadSavedConfig(r.configFile)
-	if err != nil || strings.TrimRight(c.Relay, "/") != asked || !savedFor(c, r.agent, before) {
+	if err != nil || strings.TrimRight(c.Relay, "/") != asked || c.Agent != r.agent || (c.RelayKey != before && c.RelayKey != out.RelayKey) {
 		return
 	}
 	c.RelayKey, c.RelayURLs, c.RelayInfoAt = out.RelayKey, out.RelayURLs, time.Now().UTC()

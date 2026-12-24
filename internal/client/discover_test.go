@@ -1447,3 +1447,33 @@ func TestTailnetSelvesCLISocket(t *testing.T) {
 		t.Fatalf("got %+v", got)
 	}
 }
+
+// A config that names another agent, or a relay with another key or none, was
+// given to someone else meanwhile, and is left as it is.
+func TestUpdateSavedRelayLeavesAnothersConfig(t *testing.T) {
+	const old, found = "http://old:8787", "http://new:8787"
+	for _, tc := range []struct {
+		agent, key   string
+		saved        Config
+		wantFollowed bool
+	}{
+		{"muse", "k", Config{Agent: "muse", RelayKey: "k"}, true},
+		{"muse", "k", Config{Agent: "muse"}, false},
+		{"muse", "", Config{Agent: "muse", RelayKey: "k"}, false},
+		{"muse", "k", Config{Agent: "muse", RelayKey: "other"}, false},
+		{"muse", "k", Config{Agent: "ann", RelayKey: "k"}, false},
+		{"", "k", Config{Agent: "ann", RelayKey: "k"}, false},
+	} {
+		path := filepath.Join(t.TempDir(), "client.json")
+		tc.saved.Relay = old
+		if err := SaveConfigTo(path, tc.saved); err != nil {
+			t.Fatal(err)
+		}
+		if err := updateSavedRelay(path, old, found, tc.agent, tc.key); err != nil {
+			t.Fatal(err)
+		}
+		if got := readConfig(t, path).Relay == found; got != tc.wantFollowed {
+			t.Errorf("agent %q key %q, saved %+v: followed %v", tc.agent, tc.key, tc.saved, got)
+		}
+	}
+}

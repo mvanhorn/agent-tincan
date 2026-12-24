@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -30,6 +31,9 @@ func connect() (*client.Relay, client.Config, error) {
 	if err != nil {
 		return nil, cfg, err
 	}
+	if err := boundTo(os.Getenv(BoundEnv), cfg); err != nil {
+		return nil, cfg, err
+	}
 	if cfg.Relay == "" {
 		return nil, cfg, errors.New("no relay configured: run `tincan join <code> --relay http://tincan-relay` or set TINCAN_RELAY")
 	}
@@ -45,6 +49,23 @@ func connect() (*client.Relay, client.Config, error) {
 		cancel()
 	}
 	return r, cfg, err
+}
+
+// BoundEnv is set by the Blood client on the helpers it starts: the agent and
+// the relay addresses its session works with, separated by spaces. A helper
+// reads the config again, which may have been given to another agent or relay
+// since, and must not send the session's messages there.
+const BoundEnv = "TINCAN_BOUND"
+
+func boundTo(bound string, cfg client.Config) error {
+	if bound == "" {
+		return nil
+	}
+	agent, relays, _ := strings.Cut(bound, " ")
+	if cfg.Agent != agent || !slices.ContainsFunc(strings.Fields(relays), func(r string) bool { return strings.TrimRight(r, "/") == strings.TrimRight(cfg.Relay, "/") }) {
+		return errors.New("the config now names another agent or relay than the session that started this")
+	}
+	return nil
 }
 
 // learnRelayInfo asks the relay for its key and addresses and saves them to

@@ -27,7 +27,7 @@ fn host_status(c: Caller, registry: str, ppid: i64, stop: std.sync.WaitFlag, don
                     match r {
                         .Ok(_) => { told = .Some(busy); told_at = now; fails = 0 },
                         .Err(e) => {
-                            if fails == 0 { std.sys.Stdio.eprintln("tincan mcp: host status: ${call_error_text(e)}") }
+                            if fails == 0 { complain("tincan mcp: host status: ${call_error_text(e)}") }
                             if e is .Unsent { find_relay(c) }
                             fails += 1
                             let wait = STATUS_CHECK_NS
@@ -55,5 +55,5 @@ fn unsupported(r: Result<Answer, CallError>) -> bool {
 const STATUS_STOP_MS: u64 = 2000
 
 fn report_status(c: Caller, busy: bool, timeout_ms: u64) -> Answer needs { Net } fails { CallError } {
-    relay_call(c, "PUT", "/v1/agents/self/status", "{\"busy\":$busy}", timeout_ms)?
+    tell_relay(c, "PUT", "/v1/agents/self/status", "{\"busy\":$busy}", timeout_ms)?
 }

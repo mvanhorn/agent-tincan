@@ -198,7 +198,7 @@ fn go_duration(text: str) -> Option<i64> {
         if at < s.len() && s[at] == '.' {
             at += 1
             while at < s.len() && s[at] >= '0' && s[at] <= '9' {
-                if scale < 1_000_000 { part = part * 10 + (s[at] - '0').to_i64(); scale *= 10 }
+                if scale < 1_000_000 { part = part * 10 + (s[at] - '0').to_i64(); scale *= 10 } else if s[at] != '0' { return .None }
                 at += 1; digits += 1
             }
         }

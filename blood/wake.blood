@@ -202,7 +202,7 @@ fn deliver_shared(t: Target, f: WakeFile, l: Look, replies: Vec<ReplyItem>, look
     let tried = queued > 0 || !fresh.is_empty()
     if tried { error = push(t, wake_notice(pending, fresh, queued, l.urgent)) }
     if !tried || error != "" {
-        if changed { wake_write(f, rec) catch { e => std.sys.Stdio.eprintln("tincan socket wake: record: $e") } }
+        if changed { wake_write(f, rec) catch { e => complain("tincan socket wake: record: $e") } }
         return Delivery { tried, error }
     }
     for k in keys { rec.insert(k.clone(), now) }
@@ -233,7 +233,7 @@ fn wake_session(c: Caller, pool: Pool, t: Target, f: WakeFile, mut own: Set<str>
         let l = match got {
             .Ok(a) => look_of(a.body),
             .Err(e) => {
-                std.sys.Stdio.eprintln("tincan socket wake: ${call_error_text(e)}")
+                complain("tincan socket wake: ${call_error_text(e)}")
                 if e is .Unsent { find_relay(c) }
                 if stop.wait_timeout(jitter(backoff)) { return true }
                 backoff = std.num.min(backoff * 2, 30_000_000_000)
@@ -267,10 +267,10 @@ fn sent_here(c: Caller, id: str) -> bool {
 }
 
 /// Counts failed writes in a row. True when there were too many.
-fn note_push(d: Delivery, mut fails: u64) -> bool needs { std.sys.Stdio } {
+fn note_push(d: Delivery, mut fails: u64) -> bool needs { std.sys.Stdio, std.sys.Fs } {
     if d.error != "" {
         fails += 1
-        std.sys.Stdio.eprintln("tincan socket wake: push: ${d.error}")
+        complain("tincan socket wake: push: ${d.error}")
     } else if d.tried {
         fails = 0
     }
@@ -300,7 +300,7 @@ fn socket_wake(c: Caller, pool: Pool, claude: ClaudeEnv, first: Option<Target>, 
     loop {
         if target is .Some(t) {
             if wake_session(c, pool, t, f, mut own, stop) { return }
-            std.sys.Stdio.eprintln("tincan socket wake: session socket keeps failing; keeping the session live and trying again in 5m")
+            complain("tincan socket wake: session socket keeps failing; keeping the session live and trying again in 5m")
         }
         let left = PUSH_RETRY_NS
         while left > 0 {
@@ -311,7 +311,7 @@ fn socket_wake(c: Caller, pool: Pool, claude: ClaudeEnv, first: Option<Target>, 
         }
         match find_target(claude) {
             .Ok(t) => target = .Some(t.clone()),
-            .Err(why) => { std.sys.Stdio.eprintln("tincan socket wake: $why"); target = .None },
+            .Err(why) => { complain("tincan socket wake: $why"); target = .None },
         }
     }
 }

@@ -125,8 +125,8 @@ fn share_title(c: Caller, own: ClaudeEnv, registry: str, ppid: i64, stop: std.sy
 
 /// Sets or removes the line. False when the relay is too old to have one.
 fn title_call(c: Caller, method: str, body: str, timeout_ms: u64, mut shown: bool) -> bool needs { Net } {
-    let r = try relay_call(c, method, "/v1/agents/self/working-on", body, timeout_ms)
+    let r = try tell_relay(c, method, "/v1/agents/self/working-on", body, timeout_ms)
     if unsupported(r) { shown = false; return false }
-    if r is .Err(e) { std.sys.Stdio.eprintln("tincan mcp: share title: ${call_error_text(e)}") } else { shown = method == "PUT" }
+    if r is .Err(e) { complain("tincan mcp: share title: ${call_error_text(e)}") } else { shown = method == "PUT" }
     true
 }

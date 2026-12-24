@@ -105,7 +105,7 @@ fn answer_ping(c: Caller, id: str, surface: str) -> Pong needs { Net } {
     let claimed = try relay_call(c, "POST", "/v1/requests/${path_id(id)}/claim", "", API_TIMEOUT_MS)
     if claimed is .Err(e) {
         if e is .Refused { code: 409, .. } { return .Answered }
-        std.sys.Stdio.eprintln("tincan $surface: ping $id claim failed: ${call_error_text(e)}")
+        complain("tincan $surface: ping $id claim failed: ${call_error_text(e)}")
         return .Unclaimed
     }
     if send_pong(c, id, surface) { .Answered } else { .Unsaid }
@@ -117,14 +117,14 @@ fn send_pong(c: Caller, id: str, surface: str) -> bool needs { Net } {
     match r {
         .Ok(_) => true,
         .Err(.Refused { code: 409, .. }) => true,
-        .Err(e) => { std.sys.Stdio.eprintln("tincan $surface: ping $id reply failed: ${call_error_text(e)}"); false },
+        .Err(e) => { complain("tincan $surface: ping $id reply failed: ${call_error_text(e)}"); false },
     }
 }
 
 /// Marks replies read, once they are shown, with a body from `take_inbox`.
 fn ack_replies(c: Caller, body: str) -> Option<CallError> needs { Net } {
     if body == "" { return .None }
-    match try relay_call(c, "POST", "/v1/replies/ack", body, API_TIMEOUT_MS) { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+    match try tell_relay(c, "POST", "/v1/replies/ack", body, API_TIMEOUT_MS) { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
 }
 
 /// What marks `replies` read: by generation, or by id for a relay without them.

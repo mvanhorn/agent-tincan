@@ -215,8 +215,11 @@ fn command(args: Vec<str>, mut tried: bool) -> Option<u8> needs { Work, std.sys.
     }
     let hook = name == "hook claude-code"
     let c = new_caller(config, if hook || over != "" { "" } else { env_or("TINCAN_SESSION") }, if hook { project_label(repo_name(working_dir())) } else { "" }, until)
+    if over == "" { c.hint = c.config.relay.clone() }
     if config.stale && !hook { learn_relay(c) }
     let r = if hook { hook_command(c, g) } else { try run_command(c, name, g) }
+    // Go would start its time again.
+    if r is .Err(.UseGo) && !hook && time_left(c, 1) == 0 { r = .Ok(End { code: 1, error: TIME_UP }) }
     let held = c.held.with { mut h => h.clone() }
     tried = c.tried.load(.Acquire)
     close_caller(move c)
@@ -679,7 +682,10 @@ fn wait_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
         }
         if time_left(c, 1) == 0 { return End { code: 1, error: TIME_UP } }
         // This machine is not a joined agent, which Go explains.
-        if got is .Err(.Refused { code: 403, .. }) { fail .UseGo }
+        if got is .Err(.Refused { code: 403, message, .. }) {
+            if c.hint == "" { fail .UseGo }
+            return End { code: 1, error: refusal_text(c, 403, message) }
+        }
         if got is .Err(.Unsent) { find_relay(c) }
         // Half the pause and a random part of the rest, so that waits the
         // relay ended together do not all come back together.
@@ -832,7 +838,7 @@ fn hook_peek(c: Caller) -> str needs { Net } {
         .Ok(x) => if x.status == 204 { std.json.Value.Null } else { std.json.Value.parse_bytes(x.body) catch { std.json.Bad { .. } => return HOOK_GO } },
         .Err(e) => {
             if time_left(c, 1) > 0 { return HOOK_GO }
-            std.sys.Stdio.eprintln("tincan hook claude-code: the relay at ${c.config.relay} did not answer in time")
+            complain("tincan hook claude-code: the relay at ${c.config.relay} did not answer in time")
             return ""
         },
     }

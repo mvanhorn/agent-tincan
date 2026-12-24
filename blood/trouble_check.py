@@ -24,6 +24,18 @@ call = lambda h, id, name, **a: h.send({"jsonrpc": "2.0", "id": id, "method": "t
 one = {"requests": [], "replies": [{"request": {"id": "r", "to": "bob", "kind": "ask"}, "reply": {"generation": 1, "body": "b"}}]}
 two = {"requests": [{"id": x * 20, "from": "ann", "to": "muse", "kind": "notify", "body": f"news {x}"} for x in "ab"], "replies": one["replies"]}
 def drop(): raise ConnectionResetError
+dead = "http://127.0.0.1:1"
+class Fake:
+    "A relay that holds `key`."
+    def __init__(self, key, **who):
+        def script(m, p, b):
+            if "/v1/hello" in p: n = urllib.parse.parse_qs(p.split("?")[1])["nonce"][0]; return J(200, {"service": "agent-tincan-relay", "proof": hmac.new(key.encode(), f"tincan-relay-hello:{n}".encode(), hashlib.sha256).hexdigest()})
+            return J(200, {"agents": [{"name": "found"}], **who} if "/whoami" not in p else {"relay_key": key, "relay_urls": [], **who})
+        self.front = Front("", script); self.url = self.front.url
+def shell(answer, *args, companion=None, stdin=-3, **env):
+    front = Front("", lambda m, p, b: answer(m, p, b) or (J(200, {"idempotency_key": True, "tasks": True}) if p == "/v1/capabilities" else J(200, {"id": "a" * 20, "to": "bob", "status": "queued"})))
+    f = config(relay=front.url, agent="muse", relay_key="k", relay_info_at=now)
+    t = time.time(); p = subprocess.run([install(companion), *args], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f, **env}, stdin=stdin, capture_output=True, text=True, timeout=60); p.front, p.took = front, time.time() - t; return p
 
 sections(own); sys.exit()
 
@@ -42,8 +54,8 @@ assert x["result"]["isError"] and "not known" in h.text(x) and len(keys) == 2 an
 for end in ("cancel", "leave", "queued"):
     gate = threading.Event(); h = scripted_host(lambda m, p, b: gate.wait(20) and None if p == "/v1/capabilities" or "/poll" in p else None)
     if end == "queued":
-        for k in range(8): call(h, f"look{k}", "check_inbox")
-        assert until(lambda: len(h.front.seen("/v1/poll")) == 8, 5)
+        for k in range(64): call(h, f"look{k}", "check_inbox")
+        assert until(lambda: len(h.front.seen("/v1/poll")) == 64, 5)
     call(h, "ask", "ask", to="bob", message="stop me", wait_seconds=1)
     if end != "queued": assert until(lambda: h.front.seen("/v1/capabilities"), 5)
     if end == "leave": t = time.time(); assert h.close() == 0 and time.time() - t < 3
@@ -51,11 +63,12 @@ for end in ("cancel", "leave", "queued"):
         h.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "ask"}}); x = h.read(5); assert x["id"] == "ask" and "cancelled" in h.text(x), x
     gate.set(); time.sleep(.5); assert not posts(h), (end, posts(h))
     if end == "cancel": assert "result" in h.tool("list_agents") and h.close() == 0
-    if end == "queued": assert sorted(h.read(5)["id"] for _ in range(8)) == [f"look{k}" for k in range(8)] and h.close() == 0
+    if end == "queued": assert sorted(h.read(5)["id"] for _ in range(64)) == sorted(f"look{k}" for k in range(64)) and h.close() == 0
 
-# A reply is read once the app has it, and not before.
+# A reply is read once the app has it, and not before. An app can have it start with SIGPIPE ignored, so that only the write says the app is gone.
+real = subprocess.Popen; subprocess.Popen = lambda *a, **k: real(*a, **k, restore_signals=False)
 gate = threading.Event(); h = scripted_host(lambda m, p, b: gate.wait(20) and J(200, one) if "/poll" in p else None)
-call(h, 5, "check_inbox"); assert until(lambda: h.front.seen("/v1/poll"), 5); h.p.stdout.close(); gate.set(); time.sleep(1); assert not posts(h, "/ack"), "marked a reply read that nobody saw"; h.p.kill()
+call(h, 5, "check_inbox"); assert until(lambda: h.front.seen("/v1/poll"), 5); h.p.stdout.close(); subprocess.Popen = real; gate.set(); x = h.p.wait(5); assert x == 1 and not posts(h, "/ack"), ("marked a reply read that nobody saw, or went on with no one there", x, posts(h, "/ack"))
 h = scripted_host(lambda m, p, b: J(200, {"requests": [], "replies": [] if posts(h, "/ack") else one["replies"]}) if "/poll" in p else (time.sleep(.3), J(200, {}))[1] if "/ack" in p else None)
 assert "reply" in h.text(h.tool("check_inbox")).lower() and "No requests" in h.text(h.tool("check_inbox")) and len(posts(h, "/ack")) == 1 and h.close() == 0
 
@@ -140,16 +153,81 @@ for k in range(260): h.send({"jsonrpc": "2.0", "id": f"s{k}", "method": "subscri
 x = [h.read(10) for _ in range(260)]; assert sum("error" in y for y in x) == 4, x[-1]; assert h.close() == 0
 print("ok   a helper that fails is answered for, and the limit holds for all")
 
+#: writes
+# An app that is slow to read, while more is said to it.
+big = {"requests": [], "replies": [{**one["replies"][0], "reply": {"generation": 1, "body": "z" * 900000}}]}
+h = scripted_host(lambda m, p, b: J(200, big) if "/poll" in p else None); call(h, "slow", "check_inbox"); assert select.select([h.p.stdout], [], [], 5)[0]; time.sleep(.3)
+h.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "slow"}}); time.sleep(.3); x = h.read(5); time.sleep(.5)
+assert x["id"] == "slow" and len(h.text(x)) > 900000 and not posts(h, "/ack"), "marked read what the app had cancelled"; assert "result" in h.tool("list_agents") and h.close() == 0
+h = scripted_host(lambda m, p, b: J(200, big) if "/poll" in p else None); call(h, "slow", "check_inbox"); assert select.select([h.p.stdout], [], [], 5)[0]
+call(h, "go", "onboard"); time.sleep(1)
+try: x = [h.read(10) for _ in range(2)]; whole = {y["id"] for y in x} == {"slow", "go"}
+except ValueError: whole = False
+assert whole, "two answers were written into each other"; h.p.kill()
+
+# A helper that does not read is given up, and the session goes on.
+h = scripted_host(lambda *a: None, None); exe = install(None, "exec sleep 60"); h = Host(exe, h.front.url); h.hello(); t = time.time(); call(h, 1, "onboard", x="y" * 300000); x = h.read(12)
+assert x != "<timeout>" and "stopped" in x["error"]["message"] and time.time() - t < 8, x; assert "result" in h.ask("tools/list") and h.close() == 0
+
+# Cancelled looks that hang leave room for other calls.
+gate = threading.Event(); h = scripted_host(lambda m, p, b: gate.wait(20) and None if "/poll" in p else None)
+for k in range(12): call(h, k, "check_inbox")
+assert until(lambda: len(h.front.seen("/poll")) == 12, 5)
+for k in range(12): h.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": k}}); h.read(5)
+call(h, "after", "list_agents"); x = h.read(3); assert x != "<timeout>" and x["id"] == "after", x; gate.set(); assert h.close() == 0
+
+# Nothing gets past the limit by how it asks.
+gate = threading.Event(); h = scripted_host(lambda m, p, b: gate.wait(20) and None if "/poll" in p else None)
+for k in range(256): call(h, k, "check_inbox")
+h.send({"jsonrpc": "2.0", "id": "odd", "method": "tools/list", "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2099-01-01"}}}); x = h.read(5); assert x["id"] == "odd" and x["error"]["code"] == -32000, x
+gate.set(); h.p.kill()
+print("ok   each answer is written whole, and nothing that hangs holds up the rest")
+
+#: refusals
+# A relay that does not know this machine, or is gone: one program looks at the inbox, not two.
+no = lambda m, p, b: J(403, {"error": "not a joined agent"})
+h = scripted_host(no); x = h.tool("check_inbox"); assert x["result"]["isError"] and "tincan rejoin --relay <relay url>" in h.text(x) and "403" in h.text(x) and h.close() == 0, x
+h = Host(install(None), dead); h.hello(); x = h.tool("check_inbox"); assert "result" in x and x["result"]["isError"] and "cannot be reached" in h.text(x) and h.close() == 0, x
+p = shell(no, "wait", "--timeout", "5s"); assert p.returncode == 1 and f"tincan rejoin --relay {p.front.url}" in p.stderr, p
+
+# An empty yes to what should name what it made is not one.
+for name, a in (("room_post", dict(room="r", message="m")), ("add_task", dict(title="x"))):
+    h = scripted_host(lambda m, p, b: (200, [("Content-Type", "application/json")], b"") if m == "POST" else J(200, {"idempotency_key": True, "tasks": True}) if "capab" in p else None, tasks=True)
+    x = h.tool(name, **a); assert "result" in x and x["result"]["isError"] and "not known" in h.text(x) and len([c for c in h.front.calls if c[0] == "POST"]) == 1, (name, x); assert h.close() == 0
+h = scripted_host(lambda m, p, b: (200, [], b"") if m == "POST" else None); x = h.tool("cancel", request_id="a" * 20); assert "result" in x and not x["result"].get("isError") and h.close() == 0, x
+for rep in ({"generation": 1}, {"generation": 1, "body": None}, {"generation": "1", "body": "b"}):
+    h = scripted_host(lambda m, p, b: J(200, {"requests": [], "replies": [{**one["replies"][0], "reply": rep}]}) if "/poll" in p else None); x = h.tool("check_inbox"); assert x["result"]["isError"] and not posts(h, "/ack"), (rep, x); h.close()
+
+# Finding the relay again uses the config the command was given.
+f = config(relay=dead, agent="muse", relay_key="k", relay_info_at=now); exe = install(None, 'echo "$TINCAN_CONFIG|$TINCAN_BOUND" >> "$0.env"; exit 1')
+subprocess.run([exe, "wait", "--timeout", "3s", "--config", f], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": "/nowhere"}, stdin=-3, capture_output=True, timeout=60)
+said = open(exe + "-go.env").read().split("\n"); assert f"{f}|muse {dead} {dead}" in said, said
+
+# A finer time than this keeps is Go's to read, before anything is done.
+p = shell(lambda *a: None, "wait", "--timeout", "1.0000001s"); assert p.returncode == 99 and not p.front.seen("/poll"), p
+# What the relay says of a ping must not drive the terminal either.
+a, b_ = pty.openpty(); front = Front("", lambda m, p, b: J(200, {"requests": [{"id": "a" * 20, "from": "ann", "to": "muse", "kind": "ping", "body": ""}], "replies": []}) if "/poll" in p else J(500, {"error": "bad \x1b]0;title\x07 end"})); f = config(relay=front.url, agent="muse", relay_key="k", relay_info_at=now)
+subprocess.run([install(None), "inbox"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f}, stdin=-3, stdout=-3, stderr=b_); said = os.read(a, 4096); assert b"claim failed" in said and b"\x1b" not in said and b"\x07" not in said, said
+print("ok   a refusal is told by the program that got it")
+
+#: bound
+# The real companion, with a config that was given to another while the session ran.
+def bound_session():
+    mine, other = Fake("k"), Fake("other"); f = config(relay=mine.url, agent="muse", relay_key="k", relay_info_at=now)
+    h = Host.__new__(Host); h.home, h.framed, h.buf, h.n = tempfile.mkdtemp(), False, b"", 0
+    h.p = subprocess.Popen([install(gobin), "mcp"], env={"HOME": h.home, "PATH": os.environ["PATH"], "TINCAN_CONFIG": f}, stdin=-1, stdout=-1, stderr=-3); h.hello(); return h, f, mine, other
+h, f, mine, other = bound_session(); x = h.tool("onboard"); assert "now names another" not in json.dumps(x), x; h.close()
+for agent in ("muse", "ann"):
+    h, f, mine, other = bound_session(); json.dump({"relay": other.url, "agent": agent, "relay_key": "other", "relay_info_at": now}, open(f, "w"))
+    x = h.tool("onboard"); assert "another agent or relay" in json.dumps(x), x; assert not [c for c in other.front.calls if "/v1/hello" not in c[1]], other.front.calls; assert "result" in h.ask("tools/list") and h.close() == 0
+# The companion looks for itself too, as the config can change while it starts.
+mine = Fake("k"); f = config(relay=mine.url, agent="muse", relay_key="k", relay_info_at=now); e = {"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f}
+for bound, code in ((f"muse {mine.url}", 0), (f"muse {dead} {mine.url}", 0), (f"ann {mine.url}", 1), (f"muse {dead}", 1)):
+    n = len(mine.front.calls); p = subprocess.run([gobin, "agents"], env={**e, "TINCAN_BOUND": bound}, stdin=-3, capture_output=True, text=True, timeout=60); assert p.returncode == code and (len(mine.front.calls) > n) == (code == 0), (bound, p)
+print("ok   a helper works for the agent and relay its session has")
+
 #: configs
 # A config that was given to another agent or relay is not followed or changed.
-class Fake:
-    "A relay that holds `key`."
-    def __init__(self, key, **who):
-        def script(m, p, b):
-            if "/v1/hello" in p: n = urllib.parse.parse_qs(p.split("?")[1])["nonce"][0]; return J(200, {"service": "agent-tincan-relay", "proof": hmac.new(key.encode(), f"tincan-relay-hello:{n}".encode(), hashlib.sha256).hexdigest()})
-            return J(200, {"agents": [{"name": "found"}], **who} if "/whoami" not in p else {"relay_key": key, "relay_urls": [], **who})
-        self.front = Front("", script); self.url = self.front.url
-dead = "http://127.0.0.1:1"
 for name, key, agent, follows in (("same", "k", "muse", True), ("impostor", "other", "muse", False), ("other agent", "k", "ann", False)):
     relay = Fake(key); f = config(relay=dead, agent="muse", relay_key="k", relay_info_at=now); exe = install(None, "exit 1")
     env = {"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f}; h = Host.__new__(Host); h.home, h.framed, h.buf, h.n = env["HOME"], False, b"", 0
@@ -166,10 +244,6 @@ print("ok   another agent's or relay's config is left alone")
 
 #: commands
 # Shell commands.
-def shell(answer, *args, companion=None, stdin=-3, **env):
-    front = Front("", lambda m, p, b: answer(m, p, b) or (J(200, {"idempotency_key": True, "tasks": True}) if p == "/v1/capabilities" else J(200, {"id": "a" * 20, "to": "bob", "status": "queued"})))
-    f = config(relay=front.url, agent="muse", relay_key="k", relay_info_at=now)
-    t = time.time(); p = subprocess.run([install(companion), *args], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f, **env}, stdin=stdin, capture_output=True, text=True, timeout=60); p.front, p.took = front, time.time() - t; return p
 # The limit of a wait does not cut off what the wait brought.
 p = shell(lambda m, p, b: (time.sleep(.6), J(200, {"requests": two["requests"][:1], "replies": []}))[1] if "/poll" in p else (time.sleep(1.5), J(200, two["requests"][0]))[1] if "/claim" in p else None, "wait", "--timeout", "1s"); assert p.returncode == 0 and "news a" in p.stdout, p
 # Asking oneself among others sends nothing.
