@@ -170,8 +170,9 @@ fn on_relay_host() -> bool needs { std.sys.Env, std.sys.Fs } {
     std.sys.Fs.exists("${parent_dir(parent_dir(p))}/tincan-relay/admin.sock") ?? false
 }
 
-/// Runs a command, or returns `.None` when Go must.
-fn command(args: Vec<str>) -> Option<u8> needs { Work, std.sys.Env, std.sys.FsSys } {
+/// Runs a command, or returns `.None` when Go must. `tried` is set when Go need
+/// not wait for the relay again.
+fn command(args: Vec<str>, mut tried: bool) -> Option<u8> needs { Work, std.sys.Env, std.sys.FsSys } {
     // --config and --agent may come before the command.
     let i: u64 = 0
     while i < args.len() && args[i].starts_with("-") {
@@ -210,6 +211,7 @@ fn command(args: Vec<str>) -> Option<u8> needs { Work, std.sys.Env, std.sys.FsSy
     if config.stale && !hook { learn_relay(c) }
     let r = if hook { hook_command(c, g) } else { try run_command(c, name, g) }
     let held = c.held.with { mut h => h.clone() }
+    tried = c.tried.load(.Acquire)
     close_caller(move c)
     let .Ok(end) = r else { return .None }
     if names_held(name, g) {

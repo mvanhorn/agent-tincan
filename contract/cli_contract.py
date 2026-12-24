@@ -4,7 +4,7 @@ Usage: cli_contract.py GO_BINARY OTHER_BINARY RELAY_TEST_BINARY
 Covers the help of every command in inventory.json, usage errors, and one
 conversation between two agents, each binary against its own fresh relay.
 """
-import atexit, json, os, re, shutil, subprocess, sys, tempfile, time
+import atexit, hmac, http.server, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 
 # Everything this run writes goes here and is removed when it ends.
 tempfile.tempdir = os.environ["TMPDIR"] = tempfile.mkdtemp(prefix="tincan-contract-")
@@ -173,6 +173,30 @@ def unread(run):
         run("inbox", relay=r.muse, code=0); run("inbox", relay=r.muse, code=0)
 
 
+class Moved(http.server.BaseHTTPRequestHandler):
+    "A relay at a new address, which proves itself with server.key."
+    def do_GET(self):
+        path, _, query = self.path.partition("?")
+        out = {"service": "agent-tincan-relay", "proof": hmac.new(self.server.key, b"tincan-relay-hello:" + query.split("=")[-1].encode(), "sha256").hexdigest()} if path == "/v1/hello" else {"agents": [{"name": "muse", "online": True, "wake": "none"}]}
+        raw = json.dumps(out).encode(); self.server.calls.append(path); self.send_response(200); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+    def log_message(self, *a): pass
+
+
+def moved(run):
+    "A relay that answers at another address it named, one that cannot prove itself, and how long a call keeps trying."
+    # Go would look through this machine's own tailnet: give it an empty one.
+    tools = run.home + "/tools"; os.makedirs(tools); open(tools + "/tailscale", "w").write("#!/bin/sh\necho '{}'\n"); os.chmod(tools + "/tailscale", 0o755)
+    alone = {"PATH": tools + ":/usr/bin:/bin", "TS_SOCKET": "/nope"}; now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    for key in (b"right", b"wrong"):
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Moved); srv.key, srv.calls = key, []; threading.Thread(target=srv.serve_forever, daemon=True).start(); there = f"http://127.0.0.1:{srv.server_port}"
+        f = f"{run.home}/{key.decode()}.json"; json.dump({"relay": "http://127.0.0.1:1", "agent": "muse", "relay_key": "right", "relay_urls": ["http://127.0.0.1:2", there], "relay_info_at": now}, open(f, "w"))
+        for _ in range(2):
+            run("agents", TINCAN_CONFIG=f, code=0 if key == b"right" else 1, **alone); name, code, out, err = run.log.pop(); run.log.append((name, code, out, "moved" if "the relay moved from http://<addr> to http://<addr>" in err else re.sub(r"(?m)^.*(did not answer|slow to answer).*\n", "", err)))
+        run.log.append(("saved", json.load(open(f))["relay"] == there, sorted(set(srv.calls)), "")); srv.shutdown()
+    start = time.time(); run("agents", relay="http://nope.invalid", code=1, **alone); run.log.append(("tries for", round((time.time() - start) / 3), "", ""))
+    start = time.time(); run("agents", relay="http://127.0.0.1:1", code=1, **alone); run.log.append(("a refusal is final", time.time() - start < 3, "", ""))
+
+
 def files(run):
     "Attachments from the shell: sent, saved where Go saves them, or written elsewhere."
     with Relay() as r:
@@ -231,7 +255,7 @@ def configs(run):
 
 bad = 0
 only = sys.argv[4:]
-for case in [help_text, usage, conversation, everyday, listening, unread, files, team, configs]:
+for case in [help_text, usage, conversation, everyday, listening, unread, files, team, configs, moved]:
     if only and case.__name__ not in only: continue
     logs = []
     for binary in (go, other):

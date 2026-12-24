@@ -16,3 +16,6 @@ The suites in this folder hold everything else equal.
   beside it.
 - With the relay named by TINCAN_RELAY, Blood does not ask it for the key and
   addresses that find a moved relay, since it saves neither.
+- A call that found no way to the relay on its whole schedule goes to Go, which
+  tries once more, then searches the tailnet and words the error. Blood itself
+  looks only at the addresses the relay named.

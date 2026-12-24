@@ -329,11 +329,13 @@ fn note_answered(line: [u8], mut owed: Vec<str>) {
     }
 }
 
-fn helper_command(s: Session) -> std.sys.Command needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+fn helper_command(s: Session, tried: bool) -> std.sys.Command needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     let cmd = std.sys.command(go_path())
     cmd.args.push("mcp")
     cmd.args.push("--wake-socket=false")
-    cmd.env = .Some(helper_env(s.id))
+    let env = helper_env(s.id)
+    if tried { env.push("$CONNECT_TRIED=1") }
+    cmd.env = .Some(env)
     cmd
 }
 
@@ -359,12 +361,12 @@ fn close_pool(move pool: Pool) {
 }
 
 /// Runs a Go helper for `first` and what follows, until it has been quiet for
-/// a while or the host is gone.
-fn run_helper(mut s: Session, pool: Pool, mut poller: std.sys.Poller, first: [u8]) needs { std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+/// a while or the host is gone. `tried` is as for `hand_off`.
+fn run_helper(mut s: Session, pool: Pool, mut poller: std.sys.Poller, first: [u8], tried: bool) needs { std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let owed: Vec<str> = []
     let opts = std.sys.SpawnOptions.piped()
     opts.stderr = .Inherit
-    let child = std.sys.spawn_io(helper_command(s), opts)?
+    let child = std.sys.spawn_io(helper_command(s, tried), opts)?
     let done = try pump(mut s, pool, mut poller, mut child, first, mut owed)
     if done.is_ok() && !s.stopped {
         let _ = std.sys.IoChild.close_exit(move child)?
@@ -475,13 +477,13 @@ fn serve(mut s: Session, c: Caller, pool: Pool, woken: bool, mut poller: std.sys
             checked = true
             s.launch.framing = if is_framed(s.inbox) { "content-length" } else { "newline" }
             launch_save(s.launch)
-            if s.launch.framing == "content-length" { s.pinned = true; run_helper(mut s, pool, mut poller, [])?; return }
+            if s.launch.framing == "content-length" { s.pinned = true; run_helper(mut s, pool, mut poller, [], false)?; return }
         }
         while take_line(mut s.inbox) is .Some(line) {
             if line.len() == 0 { continue }
-            if (handle_line(mut s, pool, line)?) is .Helper { run_helper(mut s, pool, mut poller, line)? }
+            if (handle_line(mut s, pool, line)?) is .Helper { run_helper(mut s, pool, mut poller, line, false)? }
         }
-        if pool.back.try_recv() is .Ok(job) { run_helper(mut s, pool, mut poller, job.line)?; continue }
+        if pool.back.try_recv() is .Ok(job) { run_helper(mut s, pool, mut poller, job.line, c.tried.load(.Acquire))?; continue }
         if idle(pool) {
             if s.eof { return }
             // A session woken by its socket is kept live by that.

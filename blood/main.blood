@@ -2,15 +2,20 @@ namespace tincan
 
 const HOOK_TIMEOUT_MS: u64 = 3000
 const MAX_RESPONSE: u64 = 4194304
+/// Go's ConnectTriedEnv.
+const CONNECT_TRIED: str = "TINCAN_CONNECT_TRIED"
 
 /// Replaces this process with the Go companion next to it, same arguments.
-/// Only returns when that fails.
-fn hand_off(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.Stdio } {
+/// Only returns when that fails. `tried` tells Go that the relay could not be
+/// reached on its whole schedule, so it looks for a moved one at once.
+fn hand_off(args: Vec<str>, tried: bool) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.Stdio } {
     let go = go_path()
     let argv: Vec<str> = []
     argv.push(go.clone())
     for a in args { argv.push(a.clone()) }
-    std.sys.exec_replace(go, argv, std.sys.Env.snapshot()) catch { e => {} }
+    let env = std.sys.Env.snapshot()
+    if tried { env = std.sys.EnvMap.set(move env, CONNECT_TRIED, "1") catch { std.Malformed { .. } => std.sys.Env.snapshot() } }
+    std.sys.exec_replace(go, argv, env) catch { e => {} }
     std.sys.Stdio.eprintln("tincan: this command needs tincan-go, which is missing at $go. Reinstall with: curl -fsSL https://raw.githubusercontent.com/mvanhorn/agent-tincan/main/install.sh | sh")
     1
 }
@@ -25,6 +30,7 @@ fn go_path() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, std.sys.FsSys, std.os.Libc, ParentSys, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         let args = std.os.args()
+        let tried = false
         if (std.sys.Env.var("TINCAN_ENGINE") ?? "") != "go" {
             if args.len() == 1 && args[0] == "version" {
                 std.sys.Stdio.write_out("$VERSION\n") catch { std.sys.IoError { .. } => return 1 }
@@ -33,8 +39,8 @@ pub fn main() -> u8 {
             if mcp_flags(args) is .Some(flags) {
                 if mcp(flags) is .Some(code) { return code }
             }
-            if command(args) is .Some(code) { return code }
+            if command(args, mut tried) is .Some(code) { return code }
         }
-        hand_off(args)
+        hand_off(args, tried)
     }
 }

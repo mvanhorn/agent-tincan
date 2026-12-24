@@ -3,7 +3,7 @@ everyday work without its Go companion, and survives a companion that dies.
 
 Usage: native_check.py BLOOD_TINCAN GO_TINCAN RELAY_TEST_BINARY
 """
-import os, re, shutil, subprocess, sys, time
+import os, re, shutil, subprocess, sys, time, urllib.request
 
 here = os.path.dirname(os.path.abspath(__file__))
 blood, gobin, relaybin = map(os.path.abspath, sys.argv[1:4])
@@ -116,6 +116,9 @@ with Relay() as r:
     w = Window(exe, "", env={"TINCAN_RELAY": None, "TINCAN_CONFIG": f}); i = Host(gobin, r.instinct); i.hello(); w.hello()
     i.tool("ask", to="muse", message="found you?", wait_seconds=1); assert until(lambda: w.turns, 20), w.said()
     assert "found you" in w.text(w.tool("check_inbox")) and w.close() == 0 and open(os.path.dirname(exe) + "/ran").read() == "agents\n"
+    # An address the relay named itself needs no search.
+    key = json.load(urllib.request.urlopen(urllib.request.Request(r.muse + "/v1/whoami", headers={"X-Tincan-Agent": "muse"})))["relay_key"]
+    exe = install(None); f = config(relay="http://127.0.0.1:1", relay_key=key, relay_urls=["http://127.0.0.1:2", r.muse], relay_info_at=fresh); w = Window(exe, "", env={"TINCAN_RELAY": None, "TINCAN_CONFIG": f}); w.hello(); assert "instinct" in w.text(w.tool("list_agents")) and w.close() == 0 and json.load(open(f))["relay"] == r.muse and not os.path.exists(os.path.dirname(exe) + "/ran"), w.said()
     # What is known of the relay is a day old: it is learned again, without Go.
     for known in (dict(relay_key="k", relay_info_at=fresh), dict(relay_key="k", relay_info_at="2026-01-01T00:00:00Z"), {}):
         exe = install(None); f = config(relay=r.muse, **known); w = Window(exe, "", env={"TINCAN_RELAY": None, "TINCAN_CONFIG": f}); w.hello(); w.tool("list_agents"); time.sleep(1); assert w.close() == 0

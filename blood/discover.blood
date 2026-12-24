@@ -64,18 +64,24 @@ fn proves(base: str, key: str) -> bool needs { Net } {
     field(v, "service") == "agent-tincan-relay" && field(v, "proof") == want
 }
 
-/// Moves to an address the relay named, if it answers there and no longer
-/// where it was. At most every FIND_EVERY_NS. True when it moved.
-fn follow_known(c: Caller) -> bool needs { Net } {
-    let now = std.sys.Clock.now()
-    let due = c.probed.with { mut at =>
-        let ok = if at is .Some(t) { now - t >= FIND_EVERY_NS } else { true }
-        if ok { at = .Some(now) }
-        ok
+/// Moves to an address the relay named, if it answers there and no longer at
+/// `old`, where a call just failed. At most every FIND_EVERY_NS, one search at
+/// a time: calls that failed together wait for its answer. True when the relay
+/// is now somewhere else.
+fn follow_known(c: Caller, old: str) -> bool needs { Net } {
+    c.probed.with { mut at =>
+        let now = std.sys.Clock.now()
+        let due = if at is .Some(t) { now - t >= FIND_EVERY_NS } else { true }
+        let elsewhere = c.base.with { mut b => b != old }
+        if elsewhere { true } else if !due { false } else {
+            at = .Some(now)
+            search_known(c, old)
+        }
     }
-    if !due { return false }
+}
+
+fn search_known(c: Caller, old: str) -> bool needs { Net } {
     let known = read_config(c.config.path, "") catch { NeedsGo { .. } => c.config.clone() }
-    let old = c.base.with { mut b => b.clone() }
     if !c.config.fixed && known.relay != old && known.relay != "" {
         c.base.with { mut b => b = known.relay.clone() }
         return true
@@ -89,6 +95,7 @@ fn follow_known(c: Caller) -> bool needs { Net } {
         c.base.with { mut b => b = url.clone() }
         let saved = !c.config.fixed && change_config(c.config.path, old, [("relay", std.json.encode(url))])
         std.sys.Stdio.eprintln("tincan: the relay moved from $old to $url${if saved { "; updated ${c.config.path}" } else { "" }}")
+        if saved { learn_relay(c) }
         return true
     }
     false

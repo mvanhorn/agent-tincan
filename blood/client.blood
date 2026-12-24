@@ -24,6 +24,9 @@ struct Caller {
     held: std.sync.Mutex<str>,
     /// When this caller's time is up, on the monotonic clock, or 0.
     until: u64,
+    /// Whether the last call gave up on a relay it could not reach after all
+    /// its tries, which Go need not make again.
+    tried: std.sync.Atomic<bool>,
     /// Set once the relay has said it has rooms.
     rooms: std.sync.Atomic<bool>,
 }
@@ -79,9 +82,11 @@ fn raw_call(c: Caller, method: str, path: str, body: Option<Vec<u8>>, mime: str,
         let timeout_ms = time_left(c, limit_ms)
         if timeout_ms == 0 { fail .Lost }
         let blip = false
+        let from = c.base.with { mut b => b.clone() }
         let r = try raw_once(c, method, path, body, mime, timeout_ms, max, mut blip)
         if !blip || tries >= CONNECT_RETRY_MS.len() || timeout_ms < CONNECT_RETRY_MS[tries] + CONNECT_MS {
-            let lost = r is .Err(.Unsent) && timeout_ms >= API_TIMEOUT_MS && follow_known(c)
+            c.tried.store(blip && tries >= CONNECT_RETRY_MS.len(), .Release)
+            let lost = r is .Err(.Unsent) && timeout_ms >= API_TIMEOUT_MS && follow_known(c, from)
             if lost { return raw_once(c, method, path, body, mime, timeout_ms, max, mut blip)? }
             match move r { .Ok(x) => return x, .Err(e) => fail e }
         }
@@ -197,7 +202,7 @@ fn find_relay(c: Caller) needs { Net, std.sys.Process } {
         if ok { at = .Some(now) }
         ok
     }
-    if !due || follow_config(c) || follow_known(c) { return }
+    if !due || follow_config(c) || follow_known(c, c.base.with { mut b => b.clone() }) { return }
     let known = read_config(c.config.path, "") catch { NeedsGo { .. } => return }
     // Without the relay's key there is no telling it from another machine.
     if known.key != "" { ask_go(c) }
@@ -230,12 +235,12 @@ fn new_caller(config: Config, session: str, project: str, until: u64) -> Caller 
     Caller {
         config: config.clone(), session: session.clone(), project: project.clone(), go: go_path(), env: helper_env(session),
         base: std.sync.Mutex.new(config.relay.clone()), looked: std.sync.Mutex.new(.None), probed: std.sync.Mutex.new(.None), waking: std.sync.Atomic.new(false),
-        sent: std.sync.Mutex.new(Set.new<str>()), groups: std.sync.Mutex.new([]), held: std.sync.Mutex.new(""), until, rooms: std.sync.Atomic.new(false),
+        sent: std.sync.Mutex.new(Set.new<str>()), groups: std.sync.Mutex.new([]), held: std.sync.Mutex.new(""), until, tried: std.sync.Atomic.new(false), rooms: std.sync.Atomic.new(false),
     }
 }
 
 fn close_caller(move c: Caller) {
-    let Caller { config: _, session: _, project: _, go: _, env: _, base, looked, probed, waking: _, sent, groups, held, until: _, rooms: _ } = move c
+    let Caller { config: _, session: _, project: _, go: _, env: _, base, looked, probed, waking: _, sent, groups, held, until: _, tried: _, rooms: _ } = move c
     let _ = std.sync.Mutex.into_inner(move base)
     let _ = std.sync.Mutex.into_inner(move looked)
     let _ = std.sync.Mutex.into_inner(move probed)
