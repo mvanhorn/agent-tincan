@@ -668,6 +668,31 @@ func (in Inbox) TaskNoticeGuidance(req envelope.Request) string {
 		req.TaskNoticeID, req.TaskNoticeID)
 }
 
+func writeTaskNotice(b *strings.Builder, in Inbox, req envelope.Request) bool {
+	guidance := in.TaskNoticeGuidance(req)
+	if guidance == "" {
+		return false
+	}
+	b.WriteString(guidance + "\n")
+	message := TaskNoticeOwnerMessage(req)
+	if message == "" {
+		return false
+	}
+	fmt.Fprintf(b, "owner_message (notice request ID %s): %s\n", req.ID, message)
+	return true
+}
+
+// FormatClaimedRequest renders an exact claim, including posting instructions
+// when the relay marks it as a task notice awaiting acknowledgment.
+func FormatClaimedRequest(req envelope.Request) string {
+	var b strings.Builder
+	b.WriteString(FormatRequest(req))
+	if writeTaskNotice(&b, Inbox{TaskHost: req.TaskNoticeReceipt}, req) {
+		b.WriteString(TaskNoticePostingInstructions + "\n")
+	}
+	return b.String()
+}
+
 // FormatInbox renders what a poll picked up: replies to this agent's own
 // requests first, under RepliesHeading, then the new requests, each claimed
 // through c so no one else handles it. The caller acknowledges the replies
@@ -712,12 +737,8 @@ func FormatInbox(ctx context.Context, c Claimer, in Inbox) string {
 			req.Body = claimed.Body
 		}
 		b.WriteString(FormatRequest(req))
-		if guidance := in.TaskNoticeGuidance(req); guidance != "" {
-			b.WriteString(guidance + "\n")
-			if msg := TaskNoticeOwnerMessage(req); msg != "" {
-				fmt.Fprintf(&b, "owner_message (notice request ID %s): %s\n", req.ID, msg)
-				hasOwnerMessages = true
-			}
+		if writeTaskNotice(&b, in, req) {
+			hasOwnerMessages = true
 		}
 		b.WriteString(hints[req.ID])
 	}
