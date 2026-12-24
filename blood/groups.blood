@@ -126,25 +126,38 @@ fn send_group(c: Caller, a: Ask, targets: Vec<str>, paths: Vec<str>) -> Group ne
         let res = json_value("{\"request\":${b.finish()},\"status\":\"failed\",\"reply\":{\"generation\":0,\"from\":${std.json.encode(to)},\"status\":\"failed\",\"body\":${std.json.encode(why)}}}")
         g.members.push(Member { to: to.clone(), id: "", res, target, problem: "" })
     }
-    summarize(mut g)
     keep_group(c, g)
-    g
 }
 
-fn keep_group(c: Caller, g: Group) needs { std.sys.Clock } {
+/// Keeps `g` and returns it with what this session already knew of it. A
+/// finished result is final: a slow look that still saw it open must not undo
+/// it. Both happen under one lock, as two looks can end together.
+fn keep_group(c: Caller, g: Group) -> Group needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     c.groups.with { mut list =>
         let kept: Vec<Group> = []
+        let own = g.clone()
         let at = g.at
         for old in list {
-            if old.id == g.id { at = old.at; continue }
+            if old.id == g.id { at = old.at; recall(mut own, old); continue }
             if now - old.at < GROUP_KEEP_NS { kept.push(old.clone()) }
         }
-        let own = g.clone()
         own.at = at
-        kept.push(own)
+        summarize(mut own)
+        kept.push(own.clone())
         while kept.len() > MAX_GROUPS { let _ = kept.remove(0) catch { std.NotFound => break } }
         list = kept
+        own
+    }
+}
+
+/// Puts back into `g` the results `old` has that a look since did not better.
+fn recall(mut g: Group, old: Group) {
+    for i in 0..g.members.len() {
+        for m in old.members {
+            if m.id == "" || m.id != g.members[i].id { continue }
+            if g.members[i].problem != "" || (is_final(member_status(m)) && !is_final(member_status(g.members[i]))) { g.members[i].res = m.res.clone() }
+        }
     }
 }
 
@@ -162,24 +175,7 @@ fn wait_group(c: Caller, g: Group, wait: i64) -> Group needs { Work } {
             }
         }
     }
-    // A finished result is final: a slow look that still saw it open must not
-    // undo it.
-    let before = c.groups.with { mut list =>
-        let found: Option<Group> = .None
-        for old in list { if old.id == g.id { found = .Some(old.clone()) } }
-        found
-    }
-    if before is .Some(old) {
-        for i in 0..out.members.len() {
-            for m in old.members {
-                if m.id == "" || m.id != out.members[i].id { continue }
-                if out.members[i].problem != "" || (is_final(member_status(m)) && !is_final(member_status(out.members[i]))) { out.members[i].res = m.res.clone() }
-            }
-        }
-    }
-    summarize(mut out)
     keep_group(c, out)
-    out
 }
 
 /// The group `id`, from the relay and what this session knows of it.

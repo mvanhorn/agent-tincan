@@ -987,14 +987,16 @@ fn mcp(flags: McpFlags) -> Option<u8> needs { Net, std.sys.Poll, std.sys.Process
     let stop = std.sync.WaitFlag.new()
     let status_done = std.sync.WaitFlag.new()
     let title_done = std.sync.WaitFlag.new()
+    let said = std.sync.Atomic.new(false)
+    let up = std.sync.Atomic.new(false)
     scope {
         let tasks = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         tasks.push_linear(fork { speak(pool) })
         tasks.push_linear(fork { hire(caller, pool) })
         for _ in 0..FIRST_WORKERS { tasks.push_linear(fork { work(caller, pool) }) }
         if s.config.stale { run_later(pool, "refresh", "") }
-        if claude { tasks.push_linear(fork { host_status(caller, registry, ppid.to_i64(), stop, status_done) }) }
-        if flags.title { tasks.push_linear(fork { share_title(caller, own, registry, ppid.to_i64(), stop, title_done) }) }
+        if claude { tasks.push_linear(fork { host_status(caller, registry, ppid.to_i64(), said, stop, status_done) }) }
+        if flags.title { tasks.push_linear(fork { share_title(caller, own, registry, ppid.to_i64(), up, stop, title_done) }) }
         if woken { tasks.push_linear(fork { socket_wake(caller, pool, own, target, stop) }) }
         // A session woken by its socket is kept live by that.
         else { tasks.push_linear(fork { keep_session(caller, stop) }) }
@@ -1004,8 +1006,15 @@ fn mcp(flags: McpFlags) -> Option<u8> needs { Net, std.sys.Poll, std.sys.Process
         cancel_all(pool)
         std.sync.WaitFlag.notify_all(stop)
         // Each says its last word to the relay, unless the relay is gone.
-        if claude { let _ = status_done.wait_timeout((STATUS_STOP_MS + 500) * 1_000_000) }
-        if flags.title { let _ = title_done.wait_timeout(TITLE_CLEAR_MS * 1_000_000) }
+        // One that still waits for an answer to the word before has it said here.
+        let rest = std.sys.Clock.now() + LAST_CALL_MS * 1_000_000
+        if claude && !status_done.wait_timeout(LAST_CALL_MS * 1_000_000) {
+            if said.swap(false, .AcqRel) { let _ = try report_status(caller, false, STATUS_STOP_MS) } else { let _ = status_done.wait_timeout(STATUS_STOP_MS * 1_000_000) }
+        }
+        let now = std.sys.Clock.now()
+        if flags.title && !title_done.wait_timeout(if now < rest { rest - now } else { 0 }) {
+            if up.swap(false, .AcqRel) { let _ = title_call(caller, "DELETE", "", TITLE_CLEAR_MS, up) } else { let _ = title_done.wait_timeout(TITLE_CLEAR_MS * 1_000_000) }
+        }
         s.launch.ended = now_text()
         launch_save(s.launch)
         if s.stopped { code = 1 }
@@ -1020,6 +1029,8 @@ fn mcp(flags: McpFlags) -> Option<u8> needs { Net, std.sys.Poll, std.sys.Process
     std.sync.WaitFlag.close(move stop)
     std.sync.WaitFlag.close(move status_done)
     std.sync.WaitFlag.close(move title_done)
+    let _ = std.sync.Atomic.into_inner(move said)
+    let _ = std.sync.Atomic.into_inner(move up)
     std.sys.Signals.close(move signals) catch { std.sys.IoError { .. } => {} }
     close_pool(move pool)
     close_caller(move caller)

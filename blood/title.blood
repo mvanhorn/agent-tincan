@@ -103,20 +103,20 @@ fn roster_title(title: str) -> str {
 }
 
 /// Reports the title now and every KEEPALIVE_NS, which also keeps the relay
-/// from letting it lapse, and takes the line down at `stop`.
-fn share_title(c: Caller, own: ClaudeEnv, registry: str, ppid: i64, stop: std.sync.WaitFlag, done: std.sync.WaitFlag) needs { Net } {
-    let shown = false
+/// from letting it lapse, and takes the line down at `stop`. `up` is
+/// set while the relay may show one, as `said` in `host_status`.
+fn share_title(c: Caller, own: ClaudeEnv, registry: str, ppid: i64, up: std.sync.Atomic<bool>, stop: std.sync.WaitFlag, done: std.sync.WaitFlag) needs { Net } {
     loop {
         let title = roster_title(session_title("${own.dir}/projects", session_id(own, registry, ppid)))
         let sent = true
         if title != "" {
-            sent = title_call(c, "PUT", "{\"text\":${std.json.encode(title)}}", API_TIMEOUT_MS, mut shown)
-        } else if shown {
-            sent = title_call(c, "DELETE", "", TITLE_CLEAR_MS, mut shown)
+            sent = title_call(c, "PUT", "{\"text\":${std.json.encode(title)}}", API_TIMEOUT_MS, up)
+        } else if up.load(.Acquire) {
+            sent = title_call(c, "DELETE", "", TITLE_CLEAR_MS, up)
         }
         if !sent { break }
         if stop.wait_timeout(KEEPALIVE_NS) {
-            if shown { let _ = title_call(c, "DELETE", "", TITLE_CLEAR_MS, mut shown) }
+            if up.swap(false, .AcqRel) { let _ = title_call(c, "DELETE", "", TITLE_CLEAR_MS, up) }
             break
         }
     }
@@ -124,9 +124,10 @@ fn share_title(c: Caller, own: ClaudeEnv, registry: str, ppid: i64, stop: std.sy
 }
 
 /// Sets or removes the line. False when the relay is too old to have one.
-fn title_call(c: Caller, method: str, body: str, timeout_ms: u64, mut shown: bool) -> bool needs { Net } {
+fn title_call(c: Caller, method: str, body: str, timeout_ms: u64, up: std.sync.Atomic<bool>) -> bool needs { Net } {
+    if method == "PUT" { up.store(true, .Release) }
     let r = try tell_relay(c, method, "/v1/agents/self/working-on", body, timeout_ms)
-    if unsupported(r) { shown = false; return false }
-    if r is .Err(e) { complain("tincan mcp: share title: ${call_error_text(e)}") } else { shown = method == "PUT" }
+    if unsupported(r) { up.store(false, .Release); return false }
+    if r is .Err(e) { complain("tincan mcp: share title: ${call_error_text(e)}") } else if method == "DELETE" { up.store(false, .Release) }
     true
 }

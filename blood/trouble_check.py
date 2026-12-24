@@ -429,3 +429,31 @@ h = scripted_host(lambda *a: None); t = time.time()
 while time.time() - t < 122: assert h.ask("ping")["result"] == {}; time.sleep(5)
 assert len(h.front.seen("/whoami")) == 1 and h.close() == 0, h.front.calls
 print("ok   a session that is pinged is kept live")
+
+#: last_words
+# A window that closes while the relay sits on what it last said is not left busy, or titled, on the roster.
+gate = threading.Event(); conf = tempfile.mkdtemp(); os.makedirs(conf + "/projects/-tmp-x"); open(conf + "/projects/-tmp-x/11111111-2222-3333-4444-555555555555.jsonl", "w").write('{"type": "ai-title", "aiTitle": "first"}\n')
+def stuck(m, p, b): return (gate.wait(20), J(200, {}))[1] if m == "PUT" and "/self/" in p and '"busy": false' not in (b or b"").decode().replace(":", ": ").replace("  ", " ") else J(200, {"requests": [], "replies": []})
+w = Window(install(None), "", status="busy", args=["--share-title"], conf=conf, script=stuck); w.hello(); assert until(lambda: w.front.seen("/self/status") and w.front.seen("/self/working-on"), 10), w.said()
+t = time.time(); code = w.close(); took = time.time() - t; gate.set(); said = [[c[0], json.loads(c[3] or "null")] for c in w.front.seen("/self/status")]
+assert said == [["PUT", {"busy": True}], ["PUT", {"busy": False}]] and [c[0] for c in w.front.seen("/self/working-on")] == ["PUT", "DELETE"] and code == 0 and took < 4, (said, w.front.seen("/self/working-on"), code, took)
+
+# Of two looks at a group that end together, the one that saw an answer is believed.
+ids = {"bob": "b" * 20, "cy": "c" * 20}; state = lambda id, s: J(200, {"request": {"id": id, "from": "muse", "to": "bob", "kind": "ask", "body": "x"}, "status": s, **({"reply": {"generation": 1, "from": "bob", "status": s, "body": "yes"}} if s == "answered" else {})})
+turnstile = threading.Barrier(2); mode = ["send"]; said_once = {}
+def group(m, p, b):
+    if p == "/v1/capabilities": return J(200, {"idempotency_key": True, "groups": True})
+    if p == "/v1/send": to = json.loads(b)["to"]; return J(200, {"id": ids[to], "to": to, "status": "queued"})
+    if "/groups/" in p: return J(200, [{"id": i, "to": t} for t, i in ids.items()])
+    id = p.split("/")[-1].split("?")[0]
+    if mode[0] != "race": return J(500, {"error": "no"}) if mode[0] == "fail" else state(id, "queued")
+    if id == ids["cy"]: return state(id, "queued")
+    with lock_: k = said_once["n"] = said_once.get("n", 0) + 1
+    turnstile.wait(10); return state(id, "answered" if k % 2 else "queued")
+lock_ = threading.Lock(); h = scripted_host(group)
+for _ in range(150):
+    mode[0] = "send"; x = h.text(h.tool("ask", to="bob", also=["cy"], message="x", wait_seconds=0)); g = re.search(r"group-[A-Z2-7]+", x)[0]
+    mode[0] = "race"; call(h, "one", "get_reply", request_id=g); call(h, "two", "get_reply", request_id=g); x = [h.read(15) for _ in range(2)]; assert {y["id"] for y in x} == {"one", "two"}, x
+    mode[0] = "fail"; x = h.text(h.tool("get_reply", request_id=g)); assert "bob (answered)" in x, x
+assert h.close() == 0
+print("ok   a closed window is not left on the roster, and an answer in a group is not forgotten")

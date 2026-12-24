@@ -8,8 +8,10 @@ const STATUS_CHECK_NS: u64 = 5_000_000_000
 
 /// Reports the state when it changes, and again after KEEPALIVE_NS so that a
 /// long turn or a relay restart does not make it lapse. Ends at `stop` with a
-/// not-busy report, so a closed window does not stay busy on the roster.
-fn host_status(c: Caller, registry: str, ppid: i64, stop: std.sync.WaitFlag, done: std.sync.WaitFlag) needs { Net, std.sys.FsSys, std.sys.Process } {
+/// not-busy report, so a closed window does not stay busy on the roster. `said`
+/// is set while the relay may think it busy: whoever unsets it at the end makes
+/// that report.
+fn host_status(c: Caller, registry: str, ppid: i64, said: std.sync.Atomic<bool>, stop: std.sync.WaitFlag, done: std.sync.WaitFlag) needs { Net, std.sys.FsSys, std.sys.Process } {
     let told: Option<bool> = .None
     let told_at: u64 = 0
     let fails: u64 = 0
@@ -21,11 +23,12 @@ fn host_status(c: Caller, registry: str, ppid: i64, stop: std.sync.WaitFlag, don
                 let busy = s.status == "busy"
                 let known = if told is .Some(b) { b == busy && now - told_at < KEEPALIVE_NS } else { false }
                 if s.pid == ppid && !known {
+                    if busy { said.store(true, .Release) }
                     let r = try report_status(c, busy, API_TIMEOUT_MS)
                     // An older relay is not the agent's problem.
                     if unsupported(r) { break }
                     match r {
-                        .Ok(_) => { told = .Some(busy); told_at = now; fails = 0 },
+                        .Ok(_) => { if !busy { said.store(false, .Release) }; told = .Some(busy); told_at = now; fails = 0 },
                         .Err(e) => {
                             if fails == 0 { complain("tincan mcp: host status: ${call_error_text(e)}") }
                             if e is .Unsent { find_relay(c) }
@@ -39,7 +42,7 @@ fn host_status(c: Caller, registry: str, ppid: i64, stop: std.sync.WaitFlag, don
             }
         }
         if stop.wait_timeout(STATUS_CHECK_NS) {
-            if told is .Some(true) { let _ = try report_status(c, false, STATUS_STOP_MS) }
+            if said.swap(false, .AcqRel) { let _ = try report_status(c, false, STATUS_STOP_MS) }
             break
         }
     }
@@ -51,6 +54,9 @@ fn unsupported(r: Result<Answer, CallError>) -> bool {
     r is .Err(.Refused { code: 404, .. }) || r is .Err(.Refused { code: 405, .. })
 }
 
+/// How long what a session is telling the relay may take to end before its last
+/// word goes out beside it.
+const LAST_CALL_MS: u64 = 500
 /// How long the last report may hold up the exit.
 const STATUS_STOP_MS: u64 = 2000
 
