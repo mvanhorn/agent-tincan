@@ -1,0 +1,77 @@
+namespace tincan
+
+/// The saved connection to a relay, with environment overrides applied.
+pub struct Config {
+    pub relay: str,
+    pub agent: str,
+    pub path: str,
+}
+
+/// Why this program cannot serve a command itself. The Go companion can.
+@derive(Copy)
+pub struct NeedsGo {}
+
+fn env_or(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+fn home_dir() -> str needs { std.sys.Env } fails { NeedsGo } {
+    let h = env_or("HOME")
+    if h == "" { fail NeedsGo {} }
+    h
+}
+
+/// Where the agent config lives: `TINCAN_CONFIG`, else the OS config directory.
+fn config_path() -> str needs { std.sys.Env } fails { NeedsGo } {
+    let p = env_or("TINCAN_CONFIG")
+    if p != "" {
+        if p.starts_with("~/") { return "${home_dir()?}/${p[2..p.len()]}" }
+        return p
+    }
+    if PLATFORM.starts_with("darwin") {
+        return "${home_dir()?}/Library/Application Support/tincan/client.json"
+    }
+    let xdg = env_or("XDG_CONFIG_HOME")
+    if xdg != "" {
+        if !xdg.starts_with("/") { fail NeedsGo {} }
+        return "$xdg/tincan/client.json"
+    }
+    "${home_dir()?}/.config/tincan/client.json"
+}
+
+fn field(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+fn trim_slashes(s: str) -> str {
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == '/' { n -= 1 }
+    s[0..n].clone()
+}
+
+/// Loads the config, or fails `NeedsGo` when the relay is one this program
+/// cannot reach itself: none configured, https, or behind a proxy.
+fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { NeedsGo } {
+    for name in ["TINCAN_PROXY", "HTTP_PROXY", "http_proxy"] {
+        if env_or(name) != "" { fail NeedsGo {} }
+    }
+    let path = config_path()?
+    let relay = ""
+    let agent = ""
+    let found = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail NeedsGo {} }
+    if found {
+        let raw = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => fail NeedsGo {},
+            std.Malformed { .. } => fail NeedsGo {},
+        }
+        let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail NeedsGo {} }
+        if field(v, "proxy") != "" { fail NeedsGo {} }
+        relay = field(v, "relay")
+        agent = field(v, "agent")
+    }
+    let over = env_or("TINCAN_RELAY")
+    if over != "" { relay = over }
+    relay = trim_slashes(relay)
+    if !relay.starts_with("http://") { fail NeedsGo {} }
+    Config { relay, agent, path }
+}

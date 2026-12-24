@@ -16,6 +16,7 @@ CGO_ENABLED=0 go test -c -o "$tmp/testrelay" ./internal/testrelay
 suites() { # PROGRAM, then a command to run for each suite
 	python3 contract/hook_contract.py "$tmp/tincan-go" "$1" >"$tmp/hook.log" 2>&1 || "$2" hook
 	python3 contract/cli_contract.py "$tmp/tincan-go" "$1" "$tmp/testrelay" >"$tmp/cli.log" 2>&1 || "$2" cli
+	python3 contract/render_contract.py "$tmp/tincan-go" "$1" >"$tmp/render.log" 2>&1 || "$2" render
 	python3 contract/mcp_contract.py "$tmp/tincan-go" "$1" "$tmp/testrelay" >"$tmp/mcp.log" 2>&1 || "$2" mcp
 }
 failed=
@@ -65,5 +66,5 @@ sys.exit(p.wait())
 ALTERED
 chmod +x "$tmp/altered"
 suites "$tmp/altered" differs
-[ "$failed" = " hook cli mcp" ] || { echo "contract: an altered program was only caught by:$failed" >&2; exit 1; }
+[ "$failed" = " hook cli render mcp" ] || { echo "contract: an altered program was only caught by:$failed" >&2; exit 1; }
 echo "contract: every suite rejects an altered program"

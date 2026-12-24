@@ -1,0 +1,4 @@
+namespace tincan
+
+const VERSION: str = "0.36.0-5-g1864819-dirty"
+const PLATFORM: str = "darwin_arm64"

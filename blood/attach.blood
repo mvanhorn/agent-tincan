@@ -1,0 +1,73 @@
+namespace tincan
+
+/// One text item of a tool result.
+fn text_item(text: str) -> str {
+    "{\"type\":\"text\",\"text\":${std.json.encode(text)}}"
+}
+
+/// Notes the attachments of `message` for `fetch_shown`, as ids with the
+/// names their sender gave them.
+fn show_attachments_later(message: std.json.Value, mut d: Done) {
+    let .Some(list) = message.get_view("attachments") else { return }
+    for i in 0..items(message, "attachments") {
+        if list.at_view(i) is .Some(a) { d.files.push((field(a, "id"), field(a, "name"))) }
+    }
+}
+
+fn show_attachments(c: Caller, message: std.json.Value, mut d: Done) needs { std.sys.Process, std.sys.Stdio } {
+    show_attachments_later(message, mut d)
+    fetch_shown(c, mut d)
+}
+
+/// Fetches every noted attachment: images are shown, other files are saved on
+/// this machine. The Go helper does it, through its get_attachment tool. One
+/// that cannot be fetched is named in the text and does not fail the call.
+fn fetch_shown(c: Caller, mut d: Done) needs { std.sys.Process, std.sys.Stdio } {
+    let files = std.mem.replace(mut d.files, move [])
+    for (id, name) in files {
+        let label = "$id ${quote(name)}"
+        let v = go_tool(c, "get_attachment", "{\"id\":${std.json.encode(id)}}")
+        let .Some(list) = v.get_view("content") else {
+            d.text.push("Attachment $label: could not fetch it (retry with get_attachment with id ${quote(id)})\n")
+            continue
+        }
+        let failed_too = flag(v, "isError")
+        for i in 0..list.len() {
+            let .Some(item) = list.at_view(i) else { continue }
+            if field(item, "type") != "text" { d.more.push(std.json.encode(item)); continue }
+            let text = field(item, "text")
+            // Go's own server adds the sender's name after the id.
+            if failed_too { d.text.push("Attachment $label: $text\n") }
+            else if text.starts_with("Attachment $id") && name != "" { d.text.push("Attachment $label${text[11 + id.len()..text.len()]}") }
+            else { d.text.push(text) }
+        }
+    }
+}
+
+/// Runs one tool in a short-lived Go helper and returns its result, or null.
+fn go_tool(c: Caller, name: str, args: str) -> std.json.Value needs { std.sys.Process, std.sys.Stdio } {
+    let null: std.json.Value = .Null
+    let cmd = std.sys.command(c.go)
+    for a in ["mcp", "--wake-socket=false", "--no-project"] { cmd.args.push(a.clone()) }
+    cmd.env = .Some(c.env.clone())
+    cmd.timeout_ns = 120_000_000_000
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Inherit
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return null }
+    let said = try {
+        child.write_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"tincan\",\"version\":\"$VERSION\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}\n")?
+        let from = std.bytes.Bytes.new()
+        let answer: std.json.Value = .Null
+        let open = true
+        while open {
+            if child.read_stdout_some(mut from)? == 0 { open = false }
+            while take_line(mut from) is .Some(line) {
+                let v = std.json.Value.parse_bytes(line) catch { std.json.Bad { .. } => continue }
+                if num(v, "id") == 2 { open = false; answer = node(v, "result") }
+            }
+        }
+        answer
+    }
+    if said.is_ok() { child.close_stdin(); let _ = try std.sys.IoChild.close_exit(move child) } else { std.sys.IoChild.abort(move child) }
+    said.ok() ?? null
+}

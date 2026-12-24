@@ -1,0 +1,12 @@
+Package {
+    name: "tincan"
+    version: "0.1.0"
+    entry: "tincan.main"
+    ffi: Ffi { symbols: ["execve"] }
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

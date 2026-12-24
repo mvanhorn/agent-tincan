@@ -1,0 +1,89 @@
+namespace tincan
+
+/// Who is calling the relay. A plain value, so every worker has its own.
+struct Caller {
+    config: Config,
+    session: str,
+    project: str,
+    /// The Go helper's path and environment.
+    go: str,
+    env: Vec<str>,
+}
+
+/// How a relay call failed.
+enum CallError {
+    /// Nothing reached the relay, so the call can be made again.
+    Unsent,
+    /// The relay answered with an error.
+    Refused { code: u16, message: str, held: str },
+    /// The relay may have taken the call; its answer never came.
+    Lost,
+}
+
+/// What the relay said, and the asks it says this agent holds.
+struct Answer {
+    body: std.json.Value,
+    held: str,
+}
+
+const API_TIMEOUT_MS: u64 = 30_000
+
+/// Makes one relay call. `body` is JSON, "" for none.
+fn relay_call(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> Answer needs { http.Client } fails { CallError } {
+    let url = "${c.config.relay}$path"
+    let made = try {
+        let req = (if method == "GET" { http.ClientRequest.get(url) } else if method == "PUT" { http.ClientRequest.put(url) } else { http.ClientRequest.post(url) })
+            .with_header("X-Tincan-Features", "ping,kept-open")?
+            .with_header("X-Tincan-Version", VERSION)?
+            .with_header("X-Tincan-Platform", PLATFORM)?
+            .with_max_response_bytes(MAX_RESPONSE)
+            .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms })
+        if c.config.agent != "" { req = req.with_header("X-Tincan-Agent", c.config.agent)? }
+        if c.project != "" { req = req.with_header("X-Tincan-Project", c.project)? }
+        if c.session != "" { req = req.with_header("X-Tincan-Session", c.session)? }
+        if body != "" { req = req.with_header("Content-Type", "application/json")?.with_bytes_body(std.bytes.of_str(body)) }
+        req
+    }
+    let .Ok(req) = made else { fail .Unsent }
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Request { kind: .Connect { .. }, .. } => fail .Unsent,
+        http.ClientError.Request { kind: .Dns { .. }, .. } => fail .Unsent,
+        http.ClientError.Request { kind: .Timeout { phase: .Connect }, .. } => fail .Unsent,
+        http.ClientError.Request { .. } => fail .Lost,
+        http.ClientError.Response { .. } => fail .Lost,
+    }
+    let held = resp.header("X-Tincan-Held") ?? ""
+    if resp.status == 204 { return Answer { body: .Null, held } }
+    if resp.status >= 300 {
+        let message = ""
+        if (try std.json.Value.parse_bytes(resp.body)) is .Ok(v) { message = field(v, "error") }
+        if message == "" { message = (std.bytes.to_str(resp.body) ?? "").trim() }
+        fail .Refused { code: resp.status, message, held }
+    }
+    if resp.body.len() == 0 { return Answer { body: .Null, held } }
+    let v = std.json.Value.parse_bytes(resp.body) catch { std.json.Bad { .. } => fail .Lost }
+    Answer { body: v, held }
+}
+
+/// The text of a failed call, as Go words it where Go has words for it.
+fn call_error_text(e: CallError) -> str {
+    match e {
+        .Unsent => "the relay cannot be reached",
+        .Refused { code, message, .. } => "relay: $message (HTTP $code)",
+        .Lost => "the relay did not answer in time",
+    }
+}
+
+/// `id` as one path segment.
+fn path_id(id: str) -> str {
+    let b = std.text.Builder.new()
+    for c in std.bytes.of_str(id) {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || c == '$' || c == '&' || c == '+' || c == '=' || c == ':' || c == '@' {
+            b.push_byte(c)
+        } else {
+            b.push_byte('%')
+            b.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+    b.finish()
+}

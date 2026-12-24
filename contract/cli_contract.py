@@ -31,11 +31,11 @@ class Relay:
         self.p = subprocess.Popen([relaybin, "-test.run", "TestServe", "-test.timeout", "0"],
                                   env={**os.environ, "TINCAN_TESTRELAY_OUT": out}, stdout=-3, stderr=-3)
         end = time.time() + 60
-        while not (os.path.exists(out) and open(out).read().count("\n") == 2):
+        while not (os.path.exists(out) and open(out).read().count("\n") == 3):
             if self.p.poll() is not None or time.time() > end:
                 raise SystemExit("the test relay did not start")
             time.sleep(0.02)
-        self.muse, self.instinct = open(out).read().split()
+        self.muse, self.instinct, self.grokbot = open(out).read().split()
         return self
 
     def __exit__(self, *a):

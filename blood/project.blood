@@ -1,0 +1,82 @@
+namespace tincan
+
+const MAX_PROJECT: u64 = 64
+
+fn base_name(p: str) -> str {
+    let n = p.len()
+    while n > 0 {
+        if p.byte(n - 1) == '/' { return p[n..p.len()].clone() }
+        n -= 1
+    }
+    p.clone()
+}
+
+fn parent_dir(p: str) -> str {
+    let n = p.len()
+    while n > 0 {
+        if p.byte(n - 1) == '/' {
+            if n == 1 { return "/" }
+            return p[0..n - 1].clone()
+        }
+        n -= 1
+    }
+    "/"
+}
+
+/// Turns a directory name into a valid project label, one `-` for each
+/// character that is not allowed.
+fn project_label(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in name.chars() {
+        if out.len() >= MAX_PROJECT { break }
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 95 || c == 45 {
+            out.push_byte(c.to_u8())
+        } else if c >= 65 && c <= 90 {
+            out.push_byte((c + 32).to_u8())
+        } else {
+            out.push_byte('-')
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// The main repository when a `.git` file points into its worktrees, else "".
+fn worktree_main(dir: str, text: str) -> str {
+    let line = text.trim()
+    if !line.starts_with("gitdir: ") { return "" }
+    let gitdir = line[8..line.len()].clone()
+    if !gitdir.starts_with("/") { gitdir = "$dir/$gitdir" }
+    let clean = std.path.normalize(gitdir)
+    let at = clean.find("/.git/worktrees/") catch { std.NotFound => return "" }
+    clean[0..at].clone()
+}
+
+/// The name of the git repository holding `start`, or "" outside one.
+fn repo_name(start: str) -> str needs { std.sys.Fs } {
+    let dir = start.clone()
+    loop {
+        let dot = if dir == "/" { "/.git" } else { "$dir/.git" }
+        if std.sys.Fs.exists(dot) ?? false {
+            // Reading a directory fails, so only a worktree's or submodule's
+            // .git file gets past this.
+            let text = std.sys.Fs.read_text(dot) catch {
+                std.sys.IoError { .. } => return base_name(dir),
+                std.Malformed { .. } => return base_name(dir),
+            }
+            let main = worktree_main(dir, text)
+            if main != "" { return base_name(main) }
+            return base_name(dir)
+        }
+        if dir == "/" || dir == "" { return "" }
+        dir = parent_dir(dir)
+    }
+}
+
+/// The working directory as the shell names it when `PWD` is right, so a
+/// symlinked checkout keeps its own name, else the real one.
+fn working_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.FsSys } {
+    let real = std.sys.cwd() ?? "/"
+    let pwd = env_or("PWD")
+    if pwd.starts_with("/") && (std.sys.Fs.resolve(pwd) ?? "") == (std.sys.Fs.resolve(real) ?? "?") { return pwd }
+    real
+}

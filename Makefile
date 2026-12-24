@@ -27,7 +27,7 @@
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null | sed 's/^v//')
 LDFLAGS := -X main.Version=$(VERSION)
 
-.PHONY: build test vet lint contract spike extension extension-test store dist checksums sign-mac notarize-mac release-mac release mac-app macapp-zip-check
+.PHONY: build test vet lint contract blood spike extension extension-test store dist checksums sign-mac notarize-mac release-mac release mac-app macapp-zip-check
 
 build:
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o tincan ./cmd/tincan
@@ -91,6 +91,18 @@ dist: extension
 		CGO_ENABLED=0 GOOS=$${t%/*} GOARCH=$${t#*/} go build $$tags -ldflags "-s -w $(LDFLAGS)" -o dist/tincan_$${t%/*}_$${t#*/}$$ext ./cmd/tincan || exit 1; \
 	done
 	$(MAKE) checksums
+
+# blood builds the client written in Blood for this machine into
+# dist/tincan-blood_<os>_<arch>. BLOOD names the compiler; package.blood's
+# lock file pins its packages.
+BLOOD ?= blood
+BLOOD_PLATFORM := $(shell go env GOOS)_$(shell go env GOARCH)
+
+blood:
+	mkdir -p dist
+	@set -e; cp blood/build.blood dist/.build.blood; trap 'mv dist/.build.blood blood/build.blood' EXIT; \
+	printf 'namespace tincan\n\nconst VERSION: str = "%s"\nconst PLATFORM: str = "%s"\n' "$(VERSION)" "$(BLOOD_PLATFORM)" > blood/build.blood; \
+	cd blood && BLOOD_CPU=generic $(BLOOD) build -o ../dist/tincan-blood_$(BLOOD_PLATFORM)
 
 # contract compares tincan programs through the suites in contract/: Go with
 # itself, or with PROGRAM=<path>.

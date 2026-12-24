@@ -21,10 +21,10 @@ class Relay:
         out = tempfile.mktemp()
         self.p = subprocess.Popen([relaybin, "-test.run", "TestServe", "-test.timeout", "0"], env={**os.environ, "TINCAN_TESTRELAY_OUT": out}, stdout=-3, stderr=-3)
         end = time.time() + 60
-        while not (os.path.exists(out) and open(out).read().count("\n") == 2):
+        while not (os.path.exists(out) and open(out).read().count("\n") == 3):
             if self.p.poll() is not None or time.time() > end: raise SystemExit("the test relay did not start")
             time.sleep(.02)
-        self.muse, self.instinct = open(out).read().split(); return self
+        self.muse, self.instinct, self.grokbot = open(out).read().split(); return self
     def __exit__(self, *a): self.p.kill(); self.p.wait()
 class Host:
     def __init__(self, binary, relay, framed=False, **env):
@@ -92,6 +92,47 @@ def conversation(b, r):
     for x in out: assert not x["result"].get("isError"), x
     assert "done" in m.text(out[4]), out[4]
     return out + [m.close(), i.close()]
+def ident(text): return re.search(r"\b[0-9a-f]{20}\b", text).group()
+def everyday(b, r):
+    "Every everyday tool, in the states an agent meets, beside a Go agent."
+    m, i, k = Host(b, r.muse), Host(go, r.instinct), Host(go, r.grokbot); m.hello(); i.hello(); k.hello(); out = []
+    def step(h, tool, ok=True, **a):
+        x = h.tool(tool, **a); out.append(x)
+        assert bool(x["result"].get("isError")) != ok, (tool, a, x); return h.text(x)
+    step(m, "list_agents"); step(m, "check_inbox")
+    for body in ["plain", "two\nlines", 'q "x" \\ é\u202e世 \t end', "x" * 5000, "cc do it"]:
+        id = ident(step(m, "ask", to="instinct", message=body, wait_seconds=1))
+        step(m, "get_reply", request_id=id); step(i, "check_inbox"); step(m, "get_reply", request_id=id)
+        step(i, "progress", request_id=id, note="on\nit \u202e now"); step(m, "get_reply", request_id=id); step(m, "list_agents")
+        step(i, "reply", request_id=id, message="done: " + body); step(m, "get_reply", request_id=id); step(m, "check_inbox"); step(m, "check_inbox")
+    id = ident(step(i, "ask", to="muse", message="from go", wait_seconds=1, urgent=True))
+    step(m, "check_inbox"); step(m, "list_agents"); step(m, "claim", request_id=id); step(m, "progress", request_id=id, note="started")
+    child = ident(step(m, "ask", to="grokbot", message="child", parent_id=id, wait_seconds=1).split("Request id")[-1])
+    step(m, "ask", ok=False, to="instinct", message="loop", parent_id=id)
+    step(k, "check_inbox"); step(k, "reply", request_id=child, message="child done"); step(m, "check_inbox")
+    step(m, "reply", request_id=id, message="which one?", status="needs_input"); step(i, "check_inbox"); step(i, "answer", request_id=id, message="the first")
+    step(m, "check_inbox"); step(m, "reply", request_id=id, message="ok, on it"); step(m, "reply", request_id=id, message="ok", final=True); step(i, "get_reply", request_id=id)
+    id = ident(step(m, "ask", to="instinct", message="needs more", wait_seconds=1)); step(i, "check_inbox")
+    step(i, "reply", request_id=id, message="what?", status="needs_input"); step(m, "get_reply", request_id=id); step(m, "check_inbox")
+    step(m, "answer", request_id=id, message="this"); step(i, "check_inbox"); step(i, "reply", request_id=id, message="no", status="declined"); step(m, "check_inbox")
+    id = ident(step(m, "ask", to="instinct", message="cancel me", wait_seconds=1, project="other", source="mail")); step(m, "cancel", request_id=id); step(m, "cancel", ok=False, request_id=id); step(m, "get_reply", request_id=id)
+    step(m, "ask", to="instinct", message="fyi", notify=True); step(i, "check_inbox")
+    step(m, "ask", to="instinct", message="quiet", quiet=True, wait_seconds=1); step(m, "watch", agent="instinct")
+    step(m, "ask", to="instinct", message="follow-up", about="nope", wait_seconds=1); step(i, "check_inbox"); step(m, "list_agents")
+    for tool, a in [("ask", dict(to="nobody", message="x")), ("ask", dict(to="muse", message="self")), ("ask", dict(to="instinct", message="")), ("ask", dict(to="instinct")), ("ask", dict(to=1, message="x")),
+                    ("ask", dict(to="instinct", message="x", project="Bad Name")), ("get_reply", dict(request_id="missing/../x")), ("claim", dict(request_id="0" * 20)),
+                    ("reply", dict(request_id="0" * 20, message="x")), ("reply", dict(request_id="0" * 20, message="x", status="bogus")), ("progress", dict(request_id="0" * 20, note="x")), ("answer", dict(request_id="0" * 20, message=" ")), ("watch", dict(agent="nobody")), ("cancel", {}), ("list_agents", dict(x=1))]:
+        step(m, tool, ok=False, **a)
+    return out + [m.close(), i.close(), k.close()]
+def files(b, r):
+    "Attachments: an image is shown, another file is saved."
+    m, i = Host(b, r.muse), Host(go, r.instinct); m.hello(); i.hello()
+    png = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000002000001e221bc330000000049454e44ae426082")
+    for name, data in (("a b.png", png), ("notes.txt", b"hello")): open(os.path.join(i.home, name), "wb").write(data)
+    i.tool("ask", to="muse", message="see files", wait_seconds=1, attach=[os.path.join(i.home, "a b.png"), os.path.join(i.home, "notes.txt")])
+    x = m.tool("check_inbox"); saved = re.search(r"saved to (\S.*)", m.text(x)).group(1)
+    assert open(saved, "rb").read() == b"hello"
+    return [json.loads(re.sub(r"\b[A-Za-z0-9_-]{16,}\b(?= |\.txt)", "<file>", json.dumps(x).replace(m.home, "<home>"))), m.close(), i.close()]
 def parallel(b, r):
     "Two calls at once: a slow wait must not hold up a quick one."
     h = Host(b, r.instinct); h.hello(); h.tool("list_agents")
@@ -113,7 +154,7 @@ def no_relay(b, r):
     e = {"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"]}
     p = subprocess.run([b, "mcp"], env=e, input="", capture_output=True, text=True, timeout=30); return [p.returncode, p.stdout, p.stderr]
 bad = 0
-for t in [handshake, versions, discover, framed, errors, conversation, parallel, burst, record, no_relay]:
+for t in [handshake, versions, discover, framed, errors, conversation, everyday, files, parallel, burst, record, no_relay]:
     got = []
     for b in (go, other):
         with Relay() as r:
