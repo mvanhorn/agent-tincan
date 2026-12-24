@@ -19,8 +19,8 @@
 #   TINCAN_INSTALL_DIR  where to put tincan; default $HOME/.local/bin
 #   TINCAN_ENGINE       go installs the Go program alone
 #
-# TINCAN_RELEASES_API and TINCAN_DOWNLOAD_BASE override the GitHub URLs; they
-# exist for the installer's tests.
+# TINCAN_RELEASES_API, TINCAN_RELEASES_PAGE and TINCAN_DOWNLOAD_BASE override
+# the GitHub URLs; they exist for the installer's tests.
 
 set -eu
 
@@ -28,6 +28,11 @@ REPO_URL="https://github.com/mvanhorn/agent-tincan"
 # releases/latest is GitHub's newest non-prerelease, non-draft release; the
 # releases list would put a newer rc first.
 RELEASES_API="${TINCAN_RELEASES_API:-https://api.github.com/repos/mvanhorn/agent-tincan/releases/latest}"
+# The same release as a web page, which redirects to .../releases/tag/<tag>.
+# GitHub answers only 60 API calls an hour from one address without a login,
+# so everybody behind a busy office network can be refused there; the page has
+# no such limit.
+RELEASES_PAGE="${TINCAN_RELEASES_PAGE:-$REPO_URL/releases/latest}"
 DOWNLOAD_BASE="${TINCAN_DOWNLOAD_BASE:-$REPO_URL/releases/download}"
 QUICKSTART_URL="$REPO_URL/blob/main/docs/quickstart.md"
 
@@ -59,10 +64,8 @@ fetch() {
 # extra line of advice for that download.
 unreachable() {
 	die "could not download $1
-The Agent Tincan repository may not be public yet (GitHub answers HTTP 404
-until it is); downloads open when the repository is public.${2:+
-$2}
-Check your network, or download manually from $REPO_URL/releases"
+${2:+$2
+}Check your network, or download manually from $REPO_URL/releases"
 }
 
 sha256() {
@@ -103,9 +106,10 @@ Build from source instead: clone $REPO_URL and run make build (Go 1.26 or newer)
 }
 
 latest_tag() {
-	fetch "$RELEASES_API" "$tmp/releases.json" ||
-		unreachable "$RELEASES_API" "There may be no stable release yet (also a 404); to install a
-prerelease, set TINCAN_VERSION to its tag."
+	if ! fetch "$RELEASES_API" "$tmp/releases.json" 2>/dev/null; then
+		tag_from_page
+		return
+	fi
 	tr ',' '\n' <"$tmp/releases.json" |
 		grep '"tag_name"' |
 		head -n 1 |
@@ -201,6 +205,21 @@ settle() {
 		put_both
 	done
 	die "another install is changing $dir at the same time; run this again when it is done"
+}
+
+# tag_from_page reads the tag from where the release page redirects to.
+tag_from_page() {
+	if have curl; then
+		at=$(curl -fsSL --proto '=https,http' -o /dev/null -w '%{url_effective}' "$RELEASES_PAGE") || at=
+	else
+		at=$(wget -S -O /dev/null "$RELEASES_PAGE" 2>&1 |
+			awk 'tolower($1) == "location:" {print $2}' | tail -n 1) || at=
+	fi
+	case "$at" in
+	*/releases/tag/?*) printf '%s\n' "${at##*/releases/tag/}" | tr -d '\r' ;;
+	*) unreachable "$RELEASES_PAGE" "There may be no stable release yet; to install a prerelease, set
+TINCAN_VERSION to its tag." ;;
+	esac
 }
 
 main() {
