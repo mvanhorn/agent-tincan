@@ -107,7 +107,8 @@ blood:
 # blood-linux puts the Linux Blood clients of VERSION in dist/, and the Mac one
 # when this machine cannot build it. They are built
 # and tested by the blood workflow on GitHub, from RELEASE_BRANCH, which must
-# be at HEAD.
+# be at HEAD. A failed call to GitHub is tried again: it only gives up after 20 in
+# a row while waiting (ten minutes), or 5 for one download.
 BLOOD_FETCH = linux_amd64 linux_arm64 $(if $(filter darwin_arm64,$(BLOOD_PLATFORM)),,darwin_arm64)
 
 blood-linux:
@@ -117,16 +118,35 @@ blood-linux:
 	gh workflow run blood.yml --repo "$(RELEASE_REPO)" --ref "$(RELEASE_BRANCH)" -f version="$(VERSION)" -f request="$$request"; \
 	run=; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do \
 		sleep 5; \
-		run=$$(gh run list --repo "$(RELEASE_REPO)" --workflow blood.yml --event workflow_dispatch --commit "$$head" --json databaseId,displayTitle --jq ".[] | select(.displayTitle == \"blood $(VERSION) $$request\") | .databaseId"); \
+		run=$$(gh run list --repo "$(RELEASE_REPO)" --workflow blood.yml --event workflow_dispatch --commit "$$head" --json databaseId,displayTitle --jq ".[] | select(.displayTitle == \"blood $(VERSION) $$request\") | .databaseId") || run=; \
 		[ -z "$$run" ] || break; \
 	done; \
 	[ -n "$$run" ] || { echo "make blood-linux: no workflow run for $$head; is $(RELEASE_BRANCH) at HEAD?" >&2; exit 1; }; \
 	echo "waiting for https://github.com/$(RELEASE_REPO)/actions/runs/$$run"; \
-	gh run watch "$$run" --repo "$(RELEASE_REPO)" --exit-status --interval 30 >/dev/null; \
-	mkdir -p dist; \
+	missed=0; while :; do \
+		if state=$$(gh run view "$$run" --repo "$(RELEASE_REPO)" --json status,conclusion --jq '.status + " " + .conclusion'); then \
+			missed=0; \
+			case "$$state" in \
+			"completed success") break ;; \
+			"completed "*) echo "make blood-linux: the run ended with $${state#completed }" >&2; exit 1 ;; \
+			esac; \
+		else \
+			missed=$$((missed + 1)); \
+			[ "$$missed" -lt 20 ] || { echo "make blood-linux: GitHub did not answer 20 times in a row" >&2; exit 1; }; \
+		fi; \
+		sleep 30; \
+	done; \
+	mkdir -p dist; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	for p in $(BLOOD_FETCH); do \
 		rm -f "dist/tincan-blood_$$p"; \
-		gh run download "$$run" --repo "$(RELEASE_REPO)" --name "tincan-blood_$$p-$(VERSION)" --dir dist; \
+		missed=0; while :; do \
+			into="$$tmp/$$p.$$missed"; mkdir "$$into"; \
+			! gh run download "$$run" --repo "$(RELEASE_REPO)" --name "tincan-blood_$$p-$(VERSION)" --dir "$$into" || break; \
+			missed=$$((missed + 1)); \
+			[ "$$missed" -lt 5 ] || { echo "make blood-linux: could not download tincan-blood_$$p" >&2; exit 1; }; \
+			sleep 10; \
+		done; \
+		mv "$$into/tincan-blood_$$p" dist/; \
 		chmod +x "dist/tincan-blood_$$p"; \
 	done
 

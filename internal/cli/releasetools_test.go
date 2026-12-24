@@ -649,6 +649,78 @@ func releaseRepo(t *testing.T, storeRecipe string) (repo, remote, logFile string
 	return repo, remote, logFile, env
 }
 
+// make blood-linux waits for a build on GitHub that takes many minutes, so a
+// dropped connection on the way must not end the release. A failed build
+// must, and so must a GitHub that never answers.
+func TestMakeBloodLinuxWaits(t *testing.T) {
+	for _, tc := range []struct {
+		name, view, download string
+		wantErr              string
+	}{
+		{"calls fail now and then",
+			// 19 failures, an answer, 19 more: only those in a row count.
+			`case $n in 20) echo "in_progress ";; 40) echo "completed success";; *) exit 1;; esac`,
+			`[ $n -ne 1 ] || { echo part > "$dir/tincan-blood_$p"; exit 1; }`, ""},
+		{"the build fails", `echo "completed failure"`, ``, "ended with failure"},
+		{"no answer", `exit 1`, ``, "did not answer 20 times"},
+		{"no download", `echo "completed success"`, `exit 1`, "could not download"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, _, logFile, env := releaseRepo(t, "false")
+			// The real recipe, without the fakes releaseRepo adds.
+			mk, err := os.ReadFile(filepath.Join("..", "..", "Makefile"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(repo, "Makefile"), mk, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			bin := filepath.Join(filepath.Dir(logFile), "bin")
+			// n counts the calls of one kind.
+			gh := `#!/bin/sh
+count() { echo x >> "` + bin + `/$1"; n=$(($(wc -l < "` + bin + `/$1"))); }
+case "$1 $2" in
+"run list") echo 7 ;;
+"run view") count view; ` + tc.view + ` ;;
+"run download")
+	p=${7#tincan-blood_}; p=${p%-0.0.0}; dir=$9
+	count "download_$p"
+	` + tc.download + `
+	echo "whole $p" > "$dir/tincan-blood_$p" ;;
+esac
+`
+			os.WriteFile(filepath.Join(bin, "gh"), []byte(gh), 0o755)
+			os.WriteFile(filepath.Join(bin, "sleep"), []byte("#!/bin/sh\n"), 0o755)
+
+			cmd := exec.Command("make", "-s", "blood-linux", "VERSION=0.0.0", "BLOOD_PLATFORM=darwin_arm64")
+			// The fake mktemp makes its folder where the test can see it:
+			// macOS's own ignores TMPDIR.
+			tmp := t.TempDir()
+			os.WriteFile(filepath.Join(bin, "mktemp"), []byte("#!/bin/sh\nmkdir '"+tmp+"/d' && echo '"+tmp+"/d'\n"), 0o755)
+			cmd.Dir, cmd.Env = repo, env
+			out, err := cmd.CombinedOutput()
+			if left, _ := os.ReadDir(tmp); len(left) != 0 {
+				t.Errorf("a download folder was left behind: %v", left)
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(string(out), tc.wantErr) {
+					t.Fatalf("err = %v, want %q:\n%s", err, tc.wantErr, out)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			for _, p := range []string{"linux_amd64", "linux_arm64"} {
+				got, _ := os.ReadFile(filepath.Join(repo, "dist", "tincan-blood_"+p))
+				if string(got) != "whole "+p+"\n" {
+					t.Errorf("tincan-blood_%s = %q", p, got)
+				}
+			}
+		})
+	}
+}
+
 func runRelease(t *testing.T, repo string, env []string, args ...string) (string, error) {
 	t.Helper()
 	cmd := exec.Command("make", append([]string{"-s", "release"}, args...)...)
