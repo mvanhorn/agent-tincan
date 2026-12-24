@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -25,6 +26,9 @@ type fakeRelease struct {
 	apiStatus int
 	apiHits   atomic.Int32
 	extra     map[string][]byte // further assets, by name
+	// noPage makes the release page redirect to the list, as GitHub does
+	// when there is no stable release.
+	noPage bool
 }
 
 func (f *fakeRelease) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -39,6 +43,14 @@ func (f *fakeRelease) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// comma inside a string to make sure the parser copes.
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte("{\n  \"url\": \"x\",\n  \"name\": \"stable, latest\",\n  \"tag_name\": \"" + f.tag + "\",\n  \"prerelease\": false\n}\n"))
+	case "/releases/latest":
+		if f.noPage {
+			http.Redirect(w, r, "/releases", http.StatusFound)
+			return
+		}
+		http.Redirect(w, r, "/releases/tag/"+f.tag, http.StatusFound)
+	case "/releases", "/releases/tag/" + f.tag:
+		_, _ = w.Write([]byte("<html>a page</html>"))
 	case "/download/" + f.tag + "/" + f.asset:
 		_, _ = w.Write(f.binary)
 	case "/download/" + f.tag + "/checksums.txt":
@@ -93,6 +105,7 @@ func runInstallScript(t *testing.T, srv *httptest.Server, env ...string) (string
 		"HOME="+t.TempDir(),
 		"TINCAN_VERSION=",
 		"TINCAN_RELEASES_API="+srv.URL+"/api/releases/latest",
+		"TINCAN_RELEASES_PAGE="+srv.URL+"/releases/latest",
 		"TINCAN_DOWNLOAD_BASE="+srv.URL+"/download",
 		"TINCAN_INSTALL_DIR="+dir,
 	)
@@ -224,9 +237,72 @@ func TestInstallScriptChecksumMismatchAborts(t *testing.T) {
 	}
 }
 
-func TestInstallScriptPrivateRepo(t *testing.T) {
+// GitHub refuses the API to an address that has used up its hourly calls,
+// which one busy office network can do for everybody on it. The release page
+// still names the tag.
+func TestInstallScriptSurvivesAPILimit(t *testing.T) {
+	for _, tool := range []string{"curl", "wget"} {
+		t.Run(tool, func(t *testing.T) {
+			f := newFakeRelease(t, "v9.9.9", "9.9.9")
+			f.apiStatus = http.StatusForbidden
+			srv := httptest.NewServer(f)
+			defer srv.Close()
+
+			var env []string
+			if tool == "wget" {
+				if _, err := exec.LookPath("wget"); err != nil {
+					t.Skip("no wget")
+				}
+				env = append(env, "PATH="+pathWithout(t, "curl"))
+			}
+			dir, out, err := runInstallScript(t, srv, env...)
+			if err != nil {
+				t.Fatalf("install.sh failed: %v\n%s", err, out)
+			}
+			got, err := os.ReadFile(filepath.Join(dir, "tincan"))
+			if err != nil || !bytes.Equal(got, f.binary) {
+				t.Fatalf("tincan not installed (%v):\n%s", err, out)
+			}
+			if strings.Contains(out, "403") {
+				t.Errorf("output shows the refused call:\n%s", out)
+			}
+			if n := f.apiHits.Load(); n != 1 {
+				t.Errorf("releases API hit %d times, want 1", n)
+			}
+		})
+	}
+}
+
+func TestInstallScriptNeedsADownloader(t *testing.T) {
+	srv := httptest.NewServer(newFakeRelease(t, "v9.9.9", "9.9.9"))
+	defer srv.Close()
+
+	_, out, err := runInstallScript(t, srv, "PATH="+pathWithout(t, "curl", "wget"))
+	if err == nil || !strings.Contains(out, "curl or wget is required") {
+		t.Fatalf("install.sh did not say what is missing (%v):\n%s", err, out)
+	}
+}
+
+// pathWithout returns a PATH holding every program of the current one except
+// the named ones.
+func pathWithout(t *testing.T, names ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, from := range filepath.SplitList(os.Getenv("PATH")) {
+		entries, _ := os.ReadDir(from)
+		for _, e := range entries {
+			if !slices.Contains(names, e.Name()) {
+				_ = os.Symlink(filepath.Join(from, e.Name()), filepath.Join(dir, e.Name()))
+			}
+		}
+	}
+	return dir
+}
+
+func TestInstallScriptNoStableRelease(t *testing.T) {
 	f := newFakeRelease(t, "v9.9.9", "9.9.9")
 	f.apiStatus = http.StatusNotFound
+	f.noPage = true
 	srv := httptest.NewServer(f)
 	defer srv.Close()
 
@@ -234,10 +310,7 @@ func TestInstallScriptPrivateRepo(t *testing.T) {
 	if err == nil {
 		t.Fatalf("install.sh succeeded against a 404:\n%s", out)
 	}
-	if !strings.Contains(out, "downloads open when the repository is public") {
-		t.Errorf("output lacks the not-public hint:\n%s", out)
-	}
-	if !strings.Contains(out, "set TINCAN_VERSION to its tag") {
+	if !strings.Contains(strings.ReplaceAll(out, "\n", " "), "set TINCAN_VERSION to its tag") {
 		t.Errorf("output lacks the prerelease hint:\n%s", out)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "tincan")); !os.IsNotExist(err) {
