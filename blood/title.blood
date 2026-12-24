@@ -104,7 +104,7 @@ fn roster_title(title: str) -> str {
 
 /// Reports the title now and every KEEPALIVE_NS, which also keeps the relay
 /// from letting it lapse, and takes the line down at `stop`.
-fn share_title(c: Caller, own: ClaudeEnv, registry: str, ppid: i64, stop: std.sync.WaitFlag, done: std.sync.WaitFlag) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+fn share_title(c: Caller, own: ClaudeEnv, registry: str, ppid: i64, stop: std.sync.WaitFlag, done: std.sync.WaitFlag) needs { Net } {
     let shown = false
     loop {
         let title = roster_title(session_title("${own.dir}/projects", session_id(own, registry, ppid)))
@@ -124,7 +124,7 @@ fn share_title(c: Caller, own: ClaudeEnv, registry: str, ppid: i64, stop: std.sy
 }
 
 /// Sets or removes the line. False when the relay is too old to have one.
-fn title_call(c: Caller, method: str, body: str, timeout_ms: u64, mut shown: bool) -> bool needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+fn title_call(c: Caller, method: str, body: str, timeout_ms: u64, mut shown: bool) -> bool needs { Net } {
     let r = try relay_call(c, method, "/v1/agents/self/working-on", body, timeout_ms)
     if unsupported(r) { shown = false; return false }
     if r is .Err(e) { std.sys.Stdio.eprintln("tincan mcp: share title: ${call_error_text(e)}") } else { shown = method == "PUT" }

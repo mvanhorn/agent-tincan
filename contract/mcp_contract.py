@@ -197,7 +197,8 @@ def groups(b, r):
     step(m, "ask", to="instinct", also=["grokbot"], message="quiet", quiet=True, urgent=True, project="x", wait_seconds=-1)
     step(m, "ask", to="instinct", also=["muse"], message="x", wait_seconds=1)
     for bad in (["a/b"], [""], list("abcdefgh")): step(m, "ask", ok=False, to="instinct", also=bad, message="x")
-    n = Host(b, r.muse); n.hello(); step(n, "get_reply", request_id=g[:0] + re.search(r"group-\w+", m.text(m.tool("ask", to="instinct", also=["grokbot"], message="other session", wait_seconds=1))).group())
+    # A session that did not send the group asks the relay, which lists asks of one moment in any order.
+    n = Host(b, r.muse); n.hello(); out.append(sorted(n.text(n.tool("get_reply", request_id=re.search(r"group-\w+", m.text(m.tool("ask", to="instinct", also=["grokbot"], message="other session", wait_seconds=1))).group())).split("\n")))
     return out + [m.close(), i.close(), k.close(), n.close()]
 def follow_on(b, r):
     m, i, k = Host(b, r.muse), Host(go, r.instinct), Host(go, r.grokbot); m.hello(); i.hello(); k.hello(); out = []

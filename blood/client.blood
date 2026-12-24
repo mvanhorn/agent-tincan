@@ -12,6 +12,8 @@ struct Caller {
     base: std.sync.Mutex<str>,
     /// When a moved relay was last looked for.
     looked: std.sync.Mutex<Option<u64>>,
+    /// When the addresses a relay named were last asked.
+    probed: std.sync.Mutex<Option<u64>>,
     /// Whether this session is being woken by its socket. Every call says so.
     waking: std.sync.Atomic<bool>,
     /// The asks this session sent, whose replies it announces itself.
@@ -20,6 +22,8 @@ struct Caller {
     groups: std.sync.Mutex<Vec<Group>>,
     /// The claimed asks the relay's last answer named, as its header.
     held: std.sync.Mutex<str>,
+    /// When this caller's time is up, on the monotonic clock, or 0.
+    until: u64,
     /// Set once the relay has said it has rooms.
     rooms: std.sync.Atomic<bool>,
 }
@@ -47,13 +51,16 @@ const API_TIMEOUT_MS: u64 = 30_000
 /// What a tool or command may use.
 bundle Work = { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc }
 
+/// What a relay call may use.
+bundle Net = { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+
 /// How long Go waits between tries of a call that never connected: long
 /// enough for a tailnet path or a sandbox's tunnel to come back.
 const CONNECT_RETRY_MS: [u64; 4] = [1000, 2000, 4000, 8000]
 const CONNECT_MS: u64 = 5000
 
 /// Makes one relay call with a JSON answer. `body` is JSON, "" for none.
-fn relay_call(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> Answer needs { http.Client, std.sys.Clock } fails { CallError } {
+fn relay_call(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> Answer needs { Net } fails { CallError } {
     let r = raw_call(c, method, path, if body == "" { .None } else { .Some(std.bytes.of_str(body)) }, "application/json", timeout_ms, MAX_RESPONSE)?
     let held = r.header("X-Tincan-Held") ?? ""
     if r.status == 204 || r.body.len() == 0 { return Answer { body: .Null, held } }
@@ -64,18 +71,30 @@ fn relay_call(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> 
 /// Makes one relay call and returns an answer that is not an error. A call
 /// that found no way to the relay is made again, as Go does, while a caller
 /// with a short limit has time. A refused one is not: something answered where
-/// the relay was, so the relay has likely moved.
-fn raw_call(c: Caller, method: str, path: str, body: Option<Vec<u8>>, mime: str, timeout_ms: u64, max: u64) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { CallError } {
+/// the relay was, so the relay has likely moved. A relay that answers at
+/// another address it named is followed there.
+fn raw_call(c: Caller, method: str, path: str, body: Option<Vec<u8>>, mime: str, limit_ms: u64, max: u64) -> http.ClientResponse needs { Net } fails { CallError } {
     let tries: u64 = 0
     loop {
+        let timeout_ms = time_left(c, limit_ms)
+        if timeout_ms == 0 { fail .Lost }
         let blip = false
         let r = try raw_once(c, method, path, body, mime, timeout_ms, max, mut blip)
         if !blip || tries >= CONNECT_RETRY_MS.len() || timeout_ms < CONNECT_RETRY_MS[tries] + CONNECT_MS {
+            let lost = r is .Err(.Unsent) && timeout_ms >= API_TIMEOUT_MS && follow_known(c)
+            if lost { return raw_once(c, method, path, body, mime, timeout_ms, max, mut blip)? }
             match move r { .Ok(x) => return x, .Err(e) => fail e }
         }
         std.sys.Clock.sleep(std.time.millis(CONNECT_RETRY_MS[tries].to_i64()))
         tries += 1
     }
+}
+
+/// `limit_ms`, or what is left of the caller's time when that is less.
+fn time_left(c: Caller, limit_ms: u64) -> u64 needs { std.sys.Clock } {
+    if c.until == 0 { return limit_ms }
+    let now = std.sys.Clock.now()
+    if now >= c.until { 0 } else { std.num.min(limit_ms, (c.until - now) / 1_000_000 + 1) }
 }
 
 /// `raw_call` without its retries. `blip` is set when the connection never
@@ -171,21 +190,20 @@ const FIND_TIMEOUT_NS: u64 = 60_000_000_000
 /// Looks for a relay that no longer answers where it was, at most every
 /// FIND_EVERY_NS. Only Go can search the tailnet for it. It saves what it
 /// finds in the config, where this and every later process reads it.
-fn find_relay(c: Caller) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn find_relay(c: Caller) needs { Net, std.sys.Process } {
     let now = std.sys.Clock.now()
     let due = c.looked.with { mut at =>
         let ok = if at is .Some(t) { now - t >= FIND_EVERY_NS } else { true }
         if ok { at = .Some(now) }
         ok
     }
-    if !due || follow_config(c) { return }
+    if !due || follow_config(c) || follow_known(c) { return }
     let known = read_config(c.config.path, "") catch { NeedsGo { .. } => return }
     // Without the relay's key there is no telling it from another machine.
     if known.key != "" { ask_go(c) }
 }
 
-/// Makes Go call the relay once, which has it find a relay that moved and
-/// refresh the key and addresses it finds one by.
+/// Makes Go call the relay once, which has it search for a relay that moved.
 fn ask_go(c: Caller) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if c.config.fixed { return }
     let cmd = std.sys.command(c.go)
@@ -207,10 +225,20 @@ fn follow_config(c: Caller) -> bool needs { std.sys.Fs, std.sys.Clock } {
     }
 }
 
+/// A caller for `config`, with nothing asked yet.
+fn new_caller(config: Config, session: str, project: str, until: u64) -> Caller needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    Caller {
+        config: config.clone(), session: session.clone(), project: project.clone(), go: go_path(), env: helper_env(session),
+        base: std.sync.Mutex.new(config.relay.clone()), looked: std.sync.Mutex.new(.None), probed: std.sync.Mutex.new(.None), waking: std.sync.Atomic.new(false),
+        sent: std.sync.Mutex.new(Set.new<str>()), groups: std.sync.Mutex.new([]), held: std.sync.Mutex.new(""), until, rooms: std.sync.Atomic.new(false),
+    }
+}
+
 fn close_caller(move c: Caller) {
-    let Caller { config: _, session: _, project: _, go: _, env: _, base, looked, waking: _, sent, groups, held, rooms: _ } = move c
+    let Caller { config: _, session: _, project: _, go: _, env: _, base, looked, probed, waking: _, sent, groups, held, until: _, rooms: _ } = move c
     let _ = std.sync.Mutex.into_inner(move base)
     let _ = std.sync.Mutex.into_inner(move looked)
+    let _ = std.sync.Mutex.into_inner(move probed)
     let _ = std.sync.Mutex.into_inner(move sent)
     let _ = std.sync.Mutex.into_inner(move groups)
     let _ = std.sync.Mutex.into_inner(move held)

@@ -66,7 +66,7 @@ struct Fetched { data: Vec<u8>, mime: str }
 
 /// Downloads attachment `id`, or says why not. The content must have the
 /// SHA-256 the relay names. `.Unsent` when the relay cannot be reached.
-fn fetch_attachment(c: Caller, id: str) -> Result<Fetched, str> needs { http.Client, std.sys.Clock } fails { CallError } {
+fn fetch_attachment(c: Caller, id: str) -> Result<Fetched, str> needs { Net } fails { CallError } {
     let got = try raw_call(c, "GET", "/v1/attachments/${path_id(id)}", .None, "", ATTACHMENT_TIMEOUT_MS, MAX_ATTACHMENT)
     let r = match move got {
         .Ok(x) => x,
@@ -108,7 +108,7 @@ fn make_private_parent(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } 
 /// half a file and an older file's looser mode is not kept.
 fn write_private(path: str, data: [u8]) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let raw = std.sys.Random.bytes(8) catch { e => fail std.sys.IoError { kind: .Denied, path: path.clone() } }
-    let tmp = "${parent_dir(path)}/.tincan-${std.enc.hex_str(raw)}"
+    let tmp = "${if path.contains("/") { parent_dir(path) } else { "." }}/.tincan-${std.enc.hex_str(raw)}"
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384)?
     let wrote = try std.sys.Fs.write_all(fd, data)
     std.sys.Fs.close_quiet(move fd)

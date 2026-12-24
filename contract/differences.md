@@ -8,3 +8,11 @@ The suites in this folder hold everything else equal.
   reported with the system's reason in Blood's words.
 - `search` passes on each result as the relay sent it. Go drops fields it does
   not know, so a newer relay shows more here.
+- `--json` output passes on what the relay sent, so a newer relay's fields show
+  there too.
+- On a terminal every command leaves out characters that could drive it. Go
+  does so for most.
+- `ping` and `wait` try a lost pong again before the next look at the relay, not
+  beside it.
+- With the relay named by TINCAN_RELAY, Blood does not ask it for the key and
+  addresses that find a moved relay, since it saves neither.

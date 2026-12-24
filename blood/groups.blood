@@ -97,7 +97,7 @@ fn send_group(c: Caller, a: Ask, targets: Vec<str>, paths: Vec<str>) -> Group ne
             let one = a.clone()
             one.to = to.clone()
             one.group = g.id.clone()
-            one.files = files
+            one.files = files.clone()
             match try relay_call(c, "POST", "/v1/send", ask_body(one, ""), API_TIMEOUT_MS) {
                 .Ok(r) => {
                     sent = true
@@ -114,13 +114,16 @@ fn send_group(c: Caller, a: Ask, targets: Vec<str>, paths: Vec<str>) -> Group ne
             }
         }
         let b = std.text.Builder.from_str("{")
-        json_field(mut b, "id", "\"\"")
-        json_field(mut b, "from", "\"\"")
+        json_field(mut b, "group", std.json.encode(g.id))
+        if a.urgent { json_field(mut b, "urgent", "true") }
         json_field(mut b, "to", std.json.encode(to))
+        if a.parent != "" { json_field(mut b, "parent_id", std.json.encode(a.parent)) }
         json_field(mut b, "kind", std.json.encode(a.kind))
         json_field(mut b, "body", std.json.encode(a.body))
+        if !files.is_empty() { json_field(mut b, "attachments", file_refs(files)) }
+        if a.project != "" { json_field(mut b, "project", std.json.encode(a.project)) }
         b.push_str("}")
-        let res = json_value("{\"request\":${b.finish()},\"status\":\"failed\",\"reply\":{\"from\":${std.json.encode(to)},\"status\":\"failed\",\"body\":${std.json.encode(why)}}}")
+        let res = json_value("{\"request\":${b.finish()},\"status\":\"failed\",\"reply\":{\"generation\":0,\"from\":${std.json.encode(to)},\"status\":\"failed\",\"body\":${std.json.encode(why)}}}")
         g.members.push(Member { to: to.clone(), id: "", res, target, problem: "" })
     }
     summarize(mut g)

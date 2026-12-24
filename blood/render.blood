@@ -253,10 +253,16 @@ fn median_reply(ms: i64) -> str {
     queue_age(ms * 1_000_000)
 }
 
-/// One teammate on the roster, its fields joined by `sep`.
+/// One teammate on the roster.
 fn agent_line(a: std.json.Value, now: i64) -> str needs { std.sys.Clock } {
+    "${field(a, "name")}: ${agent_state(a)}, ${std.text.join(agent_fields(a, now), ", ")}"
+}
+
+fn agent_state(a: std.json.Value) -> str { if flag(a, "online") { "online" } else { "offline" } }
+
+/// What the roster says of a teammate after its name and state.
+fn agent_fields(a: std.json.Value, now: i64) -> Vec<str> needs { std.sys.Clock } {
     let out: Vec<str> = []
-    out.push("${field(a, "name")}: ${if flag(a, "online") { "online" } else { "offline" }}")
     let status = field(a, "status")
     if status != "" {
         let detail = field(a, "status_reason")
@@ -281,10 +287,12 @@ fn agent_line(a: std.json.Value, now: i64) -> str needs { std.sys.Clock } {
     if field(a, "kind") != "" { out.push("kind=${field(a, "kind")}") }
     if field(a, "version") != "" { out.push("version=${field(a, "version")}") }
     let queued = num(a, "queued")
+    let backlog: Vec<str> = []
     if queued > 0 {
-        out.push(if when(a, "oldest_queued_at") is .Some(at) { "$queued queued (oldest ${queue_age(now - at)})" } else { "$queued queued" })
+        backlog.push(if when(a, "oldest_queued_at") is .Some(at) { "$queued queued (oldest ${queue_age(now - at)})" } else { "$queued queued" })
     }
-    if num(a, "claimed") > 0 { out.push("${num(a, "claimed")} claimed") }
+    if num(a, "claimed") > 0 { backlog.push("${num(a, "claimed")} claimed") }
+    if !backlog.is_empty() { out.push(std.text.join(backlog, ", ")) }
     if field(a, "signed_out_site") != "" {
         let since = "just now"
         if when(a, "signed_out_since") is .Some(at) { since = age_ago(now - at) } else { since = "106751d" }
@@ -320,7 +328,7 @@ fn agent_line(a: std.json.Value, now: i64) -> str needs { std.sys.Clock } {
     }
     if field(a, "good_at") != "" { out.push("good_at=${quote(field(a, "good_at"))}") }
     if flag(a, "self") { out.push("you") }
-    std.text.join(out, ", ")
+    out
 }
 
 fn roster_text(v: std.json.Value, now: i64) -> str needs { std.sys.Clock } {

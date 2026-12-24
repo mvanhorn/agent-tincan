@@ -9,7 +9,7 @@ import atexit, datetime as dt, hashlib, http.server, json, os, re, select, shuti
 tempfile.tempdir = os.environ["TMPDIR"] = tempfile.mkdtemp(prefix="tincan-contract-")
 atexit.register(shutil.rmtree, tempfile.tempdir, ignore_errors=True)
 go, other = map(os.path.abspath, sys.argv[1:3])
-now = dt.datetime.now(dt.timezone.utc)
+now = dt.datetime.now(dt.timezone.utc).replace(microsecond=123456)  # Go ends a time at its last digit that is not 0
 ago = lambda **k: (now - dt.timedelta(seconds=30, **k)).isoformat().replace("+00:00", "Z")
 ZERO = "0001-01-01T00:00:00Z"
 AGENTS = [
@@ -165,14 +165,17 @@ for f in FILES: cases.append((f"file {f}", "get_attachment", {"id": f}, {})); ca
 scrub = lambda x: re.sub(r"group-[A-Z2-7]{26}", "<group>", re.sub(r"\b(\d+[hm])*\d+s ago", "<age>", re.sub(r'(tincan )[^\\"]*?(\)|:)', r"\1V\2", json.dumps(x, sort_keys=True).replace(hosts[0].home, "<home>").replace(hosts[1].home, "<home>"))))
 bad = 0
 for name, tool, args, st in cases:
-    got = []
-    for h in hosts:
-        state.pop("held", None); state.pop("claim", None); state.pop("routes", None); state.update({"calls": [], "inbox": EMPTY, "result": {}, **st})
-        x = h.ask("tools/call", {"name": tool, "arguments": args})
-        if isinstance(x, dict): x.pop("id", None)
-        time.sleep(0.01)
-        acks = [json.loads(b) for m, p, b in state["calls"] if p == "/v1/replies/ack"]
-        got.append((scrub(x), sorted({(m, p) for m, p, b in state["calls"] if p != "/v1/whoami"}), acks))
+    # Twice at most, since a minute can pass between the two programs.
+    for again in range(2):
+        got = []
+        for h in hosts:
+            state.pop("held", None); state.pop("claim", None); state.pop("routes", None); state.update({"calls": [], "inbox": EMPTY, "result": {}, **st})
+            x = h.ask("tools/call", {"name": tool, "arguments": args})
+            if isinstance(x, dict): x.pop("id", None)
+            time.sleep(0.01)
+            acks = [json.loads(b) for m, p, b in state["calls"] if p == "/v1/replies/ack"]
+            got.append((scrub(x), sorted({(m, p) for m, p, b in state["calls"] if p != "/v1/whoami"}), acks))
+        if got[0] == got[1]: break
     if got[0] != got[1] or "<timeout>" in got[0][0] or "<eof>" in got[0][0]:
         bad += 1
         print("FAIL", name)
@@ -180,6 +183,48 @@ for name, tool, args, st in cases:
             if x != y:
                 x, y = str(x), str(y); k = next((n for n, (c, d) in enumerate(zip(x, y)) if c != d), min(len(x), len(y)))
                 print("     go:   ", x[max(0, k - 80):k + 200]); print("     other:", y[max(0, k - 80):k + 200])
+# The same data as the commands print it, for a reader and for a program.
+shell = [("agents", a, {}) for a in (["agents"], ["agents", "--json"])]
+for i, q in enumerate(REQUESTS):
+    for host in (False, True):
+        for a in (["inbox"], ["inbox", "--json"], ["wait"], ["wait", "--json"]): shell.append((f"request {i} host={host}", a, {"inbox": {"task_host": host, "requests": [q], "upgrade_available": "99.1.0"}, "held": HELD}))
+    shell.append((f"news {i} with its body", ["inbox", "--json"], {"inbox": {"task_host": True, "requests": [q]}, "claim": (200, {**q, "body": "new\nOwner message: newer"})}))
+    shell.append((f"request {i} taken", ["inbox", "--json"], {"inbox": {"requests": [q]}, "claim": (409, {"error": "taken <&>"})}))
+for i, r in enumerate(REPLIES):
+    for a in (["inbox"], ["inbox", "--json"], ["wait"], ["wait", "--json"]): shell.append((f"reply {i}", a, {"inbox": {"requests": [], "replies": [r] * (1 + i % 2), "replies_remaining": i % 3}}))
+for i, r in enumerate([*RESULTS, *[S(status="claimed", reply=None, request=q, progress=p) for q in REQUESTS[:7] for p in (None, {"by": "x", "at": ago(hours=1), "note": "n\n m"})], S(status="claimed", reply=None, exchanges=[{"question": "q", "answer": "a", "at": ago()}])]):
+    for a in (["get", "x"], ["get", "x", "--json"], ["ask", "muse", "m"], ["ask", "muse", "m", "--json"]): shell.append((f"result {i}", a, {"result": r, "held": [{"id": "0123456789abcdef0123", "from": "muse", "claimed_at": ago(minutes=9)}]}))
+Q = lambda **k: {"id": "q", "from": "muse", "kind": "ask", "created_at": ago(hours=2), **k}
+for i, w in enumerate([{"waiting": 0, "queued": 0}, {"waiting": 0, "queued": 0, "hidden": 1, "hidden_ids": ["a"]}, {"waiting": 0, "queued": 0, "hidden": 2, "upgrade_available": "v99.0"}, {"waiting": 9, "queued": 4, "pings": 1, "urgent": 1, "hidden": 3, "pending": [Q(), Q(urgent=True, kind="ping"), Q(urgent=True, created_at=ZERO)], "replies": REPLIES[:4], "replies_remaining": 1}, {"waiting": 3, "queued": 1, "pings": 1}, {"waiting": 2, "queued": 2, "pending": [Q()]}, {"waiting": 8, "queued": 0, "replies": REPLIES[4:], "replies_remaining": 2}]):
+    for a in (["inbox", "--peek"], ["inbox", "--peek", "--json"]): shell.append((f"peek {i}", a, {"inbox": w, "held": HELD}))
+for me in ({"claims": HELD}, {"claims": HELD, "claims_truncated": True}, {"claims": None}, {"claims": []}, {}):
+    for res in (S(status="claimed", reply=None), S(status="answered"), RESULTS[-1]):
+        for a in (["inbox", "--held"], ["inbox", "--held", "--json"]): shell.append((f"held {str(me)[:20]}", a, {"routes": {"/v1/whoami": (200, me)}, "result": res, "held": HELD}))
+for a in (["inbox", "--held"], ["inbox"], ["inbox", "--peek"], ["agents"], ["get", "x"], ["tasks"], ["cancel", "x"]): shell.append(("failing", a, {"routes": {p: (500, {"error": "boom \n x"}) for p in ("/v1/whoami", "/v1/poll", "/v1/agents", "/v1/requests/x", "/v1/capabilities", "/v1/requests/x/cancel")}, "held": HELD[:1]}))
+# Go fills in what this data leaves out and orders it its own way. The cli
+# suite compares the exact text of what a real relay says.
+def bare(x):
+    if isinstance(x, dict): return {k: v for k, v in ((k, bare(v)) for k, v in x.items()) if v not in (None, "", 0, False, [], {}, ZERO)}
+    return [bare(v) for v in x] if isinstance(x, list) else x
+def shown(args, text):
+    try: return json.dumps(bare(json.loads(text)), sort_keys=True) if "--json" in args else text
+    except ValueError: return text
+tidy = lambda s: re.sub(r"\b(\d+[hm])*\d+s ago", "<age>", re.sub(r'(tincan )[^\\"]*?(\)|:)', r"\1V\2", s))
+for name, args, st in shell:
+    for again in range(2):
+        got = []
+        for h, binary in zip(hosts, (go, other)):
+            state.pop("held", None); state.pop("claim", None); state.pop("routes", None); state.update({"calls": [], "inbox": EMPTY, "result": {}, **st})
+            x = subprocess.run([binary, *args], stdin=-3, capture_output=True, text=True, timeout=60, cwd=h.home, env={"HOME": h.home, "PATH": os.environ["PATH"], "TINCAN_RELAY": f"http://127.0.0.1:{srv.server_port}"})
+            got.append((x.returncode, tidy(shown(args, x.stdout)), tidy(x.stderr), sorted({(m, p) for m, p, b in state["calls"] if p != "/v1/whoami"}), [json.loads(b) for m, p, b in state["calls"] if p == "/v1/replies/ack"]))
+        if got[0] == got[1]: break
+    if got[0] != got[1]:
+        bad += 1; print("FAIL", name, args)
+        for x, y in zip(*got):
+            if x != y:
+                x, y = str(x), str(y); k = next((n for n, (c, d) in enumerate(zip(x, y)) if c != d), min(len(x), len(y)))
+                print("     go:   ", repr(x[max(0, k - 80):k + 200])); print("     other:", repr(y[max(0, k - 80):k + 200]))
+cases += shell
 print(f"{len(cases) - bad} of {len(cases)} match")
 for h in hosts: h.p.stdin.close(); h.p.wait(30)
 sys.exit(bool(bad))

@@ -7,6 +7,8 @@ pub struct Config {
     pub path: str,
     /// What the relay proves itself with, "" until Go has learned it.
     pub key: str,
+    /// Where the relay said it can also be reached.
+    pub urls: Vec<str>,
     /// Whether the environment, not the file, names the relay.
     pub fixed: bool,
     /// Whether the key and addresses should be learned again.
@@ -27,13 +29,18 @@ fn home_dir() -> str needs { std.sys.Env } fails { NeedsGo } {
     h
 }
 
+fn expand_home(p: str) -> str needs { std.sys.Env } fails { NeedsGo } {
+    if p.starts_with("~/") { "${home_dir()?}/${p[2..p.len()]}" } else { p.clone() }
+}
+
 /// Where the agent config lives: `TINCAN_CONFIG`, else the OS config directory.
 fn config_path() -> str needs { std.sys.Env } fails { NeedsGo } {
     let p = env_or("TINCAN_CONFIG")
-    if p != "" {
-        if p.starts_with("~/") { return "${home_dir()?}/${p[2..p.len()]}" }
-        return p
-    }
+    if p != "" { return expand_home(p)? }
+    default_config_path()?
+}
+
+fn default_config_path() -> str needs { std.sys.Env } fails { NeedsGo } {
     if PLATFORM.starts_with("darwin") {
         return "${home_dir()?}/Library/Application Support/tincan/client.json"
     }
@@ -69,7 +76,7 @@ fn load_config() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fail
 
 /// Reads the config at `path`, with `over` in place of its relay unless "".
 fn read_config(path: str, over: str) -> Config needs { std.sys.Fs, std.sys.Clock } fails { NeedsGo } {
-    let c = Config { relay: "", agent: "", path: path.clone(), key: "", fixed: over != "", stale: false }
+    let c = Config { relay: "", agent: "", path: path.clone(), key: "", urls: [], fixed: over != "", stale: false }
     let found = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail NeedsGo {} }
     if found {
         let raw = std.sys.Fs.read_text(path) catch {
@@ -81,6 +88,7 @@ fn read_config(path: str, over: str) -> Config needs { std.sys.Fs, std.sys.Clock
         c.relay = field(v, "relay")
         c.agent = field(v, "agent")
         c.key = field(v, "relay_key")
+        c.urls = texts(v, "relay_urls")
         let learned = if (try std.time.parse_rfc3339(field(v, "relay_info_at"))) is .Ok(t) { t.ns } else { 0 }
         c.stale = !c.fixed && (c.key == "" || std.sys.Clock.wall().ns - learned > RELAY_INFO_NS)
     }

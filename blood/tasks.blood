@@ -31,7 +31,7 @@ fn task_native(name: str, args: std.json.Value) -> bool {
 /// What a relay with a task list says it can do, and the zone its dates are in.
 struct Tasks { caps: std.json.Value, zone: Option<Zone> }
 
-fn task_relay(c: Caller) -> Result<Tasks, Done> needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ToolError } {
+fn task_relay(c: Caller) -> Result<Tasks, Done> needs { Net } fails { ToolError } {
     let caps = match checked_capabilities(c)? { .Ok(v) => v.clone(), .Err(d) => return .Err(d.clone()) }
     if !flag(caps, "tasks") { return .Err(failed("this relay has no task list; upgrade the relay")) }
     let name = field(caps, "task_zone")
@@ -166,7 +166,7 @@ fn due_before(a: std.json.Value, b: std.json.Value, t: Tasks, now: i64) -> bool 
 struct TaskList { tasks: Vec<std.json.Value>, done: i64, dropped: i64, served: bool, why: str }
 
 /// Reads every page of the task list. `host` asks for the task host's view.
-fn list_tasks(c: Caller, t: Tasks, closed: bool, quiet: bool, host: bool) -> Result<TaskList, Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+fn list_tasks(c: Caller, t: Tasks, closed: bool, quiet: bool, host: bool) -> Result<TaskList, Done> needs { Net } fails { ToolError } {
     let path = "/v1/tasks?${if closed { "closed=1&" } else { "" }}${if host && flag(t.caps, "task_hosts") { "host=1&" } else { "" }}${if quiet { "include_quiet=1&" } else { "" }}"
     let l = TaskList { tasks: [], done: 0, dropped: 0, served: true, why: "" }
     let after: i64 = 0
@@ -198,7 +198,7 @@ fn list_tasks(c: Caller, t: Tasks, closed: bool, quiet: bool, host: bool) -> Res
 /// One task with its whole history.
 struct TaskStory { task: std.json.Value, events: Vec<std.json.Value> }
 
-fn read_task(c: Caller, t: Tasks, id: i64, host: bool) -> Result<TaskStory, Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+fn read_task(c: Caller, t: Tasks, id: i64, host: bool) -> Result<TaskStory, Done> needs { Net } fails { ToolError } {
     let path = "/v1/tasks/$id?${if host && flag(t.caps, "task_hosts") { "host=1&" } else { "" }}"
     let s = TaskStory { task: .Null, events: [] }
     let after: i64 = 0
@@ -214,14 +214,14 @@ fn read_task(c: Caller, t: Tasks, id: i64, host: bool) -> Result<TaskStory, Done
 }
 
 /// Posts to a task route and returns the whole answer.
-fn task_post(c: Caller, path: str, body: str) -> Result<std.json.Value, Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+fn task_post(c: Caller, path: str, body: str) -> Result<std.json.Value, Done> needs { Net } fails { ToolError } {
     match first(c, "POST", path, body, API_TIMEOUT_MS)? { .Ok(a) => .Ok(a.body.clone()), .Err(d) => .Err(d.clone()) }
 }
 
 /// A task to file, in the words it was asked for.
 struct NewTask { mine: bool, title: str, detail: str, to: str, key: str, source: str, due: str, every: str }
 
-fn add_task(c: Caller, t: Tasks, a: NewTask) -> Result<std.json.Value, Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+fn add_task(c: Caller, t: Tasks, a: NewTask) -> Result<std.json.Value, Done> needs { Net } fails { ToolError } {
     if a.mine && !flag(t.caps, "task_host_delegation") { return .Err(failed(NO_DELEGATION)) }
     let b = std.text.Builder.from_str("{")
     json_field(mut b, "title", std.json.encode(a.title))
@@ -242,7 +242,7 @@ fn add_task(c: Caller, t: Tasks, a: NewTask) -> Result<std.json.Value, Done> nee
 }
 
 /// A task host's decision. `more` is the rest of it as JSON members.
-fn decide_task(c: Caller, t: Tasks, id: i64, decision: str, words: str, more: str) -> Result<std.json.Value, Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+fn decide_task(c: Caller, t: Tasks, id: i64, decision: str, words: str, more: str) -> Result<std.json.Value, Done> needs { Net } fails { ToolError } {
     if !flag(t.caps, "task_host_decisions") { return .Err(failed("this relay does not take a task host's decisions; upgrade the relay")) }
     if decision == "assign" && !flag(t.caps, "task_host_delegation") { return .Err(failed(NO_DELEGATION)) }
     match task_post(c, "/v1/tasks/$id/decide", "{\"decision\":${std.json.encode(decision)},\"owner_words\":${std.json.encode(words)}$more}")? {
@@ -317,7 +317,7 @@ fn due_change_text(task: std.json.Value, t: Tasks) -> str {
     if due == "" { "Cleared the due date for task #${num(task, "id")}." } else { "Task #${num(task, "id")} is due $due." }
 }
 
-fn update_tool(c: Caller, t: Tasks, id: i64, args: std.json.Value) -> Done needs { http.Client, std.sys.Clock } fails { ToolError } {
+fn update_tool(c: Caller, t: Tasks, id: i64, args: std.json.Value) -> Done needs { Net } fails { ToolError } {
     let action = field(args, "action")
     let message = std.json.encode(field(args, "message"))
     let body = if action == "assign" { "{\"to\":${std.json.encode(field(args, "to"))}}" }
@@ -342,7 +342,7 @@ fn closed_text(task: std.json.Value) -> str {
     "Closed task #${num(task, "id")} as answered. Tell the owner the result in one plain sentence and include the task number."
 }
 
-fn decide_tool(c: Caller, t: Tasks, id: i64, args: std.json.Value) -> Done needs { http.Client, std.sys.Clock } fails { ToolError } {
+fn decide_tool(c: Caller, t: Tasks, id: i64, args: std.json.Value) -> Done needs { Net } fails { ToolError } {
     let d = field(args, "decision")
     let reason = field(args, "reason")
     let words = field(args, "owner_words")

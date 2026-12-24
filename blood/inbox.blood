@@ -101,7 +101,7 @@ enum Pong {
 
 /// Claims and answers a ping without the model, for the part of the program
 /// named by `surface`.
-fn answer_ping(c: Caller, id: str, surface: str) -> Pong needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+fn answer_ping(c: Caller, id: str, surface: str) -> Pong needs { Net } {
     let claimed = try relay_call(c, "POST", "/v1/requests/${path_id(id)}/claim", "", API_TIMEOUT_MS)
     if claimed is .Err(e) {
         if e is .Refused { code: 409, .. } { return .Answered }
@@ -111,7 +111,7 @@ fn answer_ping(c: Caller, id: str, surface: str) -> Pong needs { http.Client, st
     if send_pong(c, id, surface) { .Answered } else { .Unsaid }
 }
 
-fn send_pong(c: Caller, id: str, surface: str) -> bool needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+fn send_pong(c: Caller, id: str, surface: str) -> bool needs { Net } {
     let body = "{\"body\":${std.json.encode("pong (answered by $surface, tincan $VERSION)")},\"status\":\"answered\"}"
     let r = try relay_call(c, "POST", "/v1/requests/${path_id(id)}/reply", body, API_TIMEOUT_MS)
     match r {
@@ -121,36 +121,61 @@ fn send_pong(c: Caller, id: str, surface: str) -> bool needs { http.Client, std.
     }
 }
 
-/// Reads the inbox: replies first, then new requests, each claimed so no one
-/// else takes it. Replies are marked read only after they are in the text.
+/// Marks replies read, once they are shown, with a body from `take_inbox`.
+fn ack_replies(c: Caller, body: str) -> Option<CallError> needs { Net } {
+    if body == "" { return .None }
+    match try relay_call(c, "POST", "/v1/replies/ack", body, API_TIMEOUT_MS) { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+}
+
+/// What marks `replies` read: by generation, or by id for a relay without them.
+fn ack_body(replies: std.json.Value, pings: bool) -> str {
+    let ids: Vec<str> = []
+    let acks: Vec<str> = []
+    for i in 0..(if replies.is_array() { replies.len() } else { 0 }) {
+        let .Some(r) = replies.at_view(i) else { continue }
+        let req = node(r, "request")
+        let rep = node(r, "reply")
+        if rep.is_null() || (!pings && ping_kind(req)) { continue }
+        let id = std.json.encode(field(req, "id"))
+        let generation = num(rep, "generation")
+        if generation == 0 { ids.push(id) } else { acks.push("{\"id\":$id,\"generation\":$generation}") }
+    }
+    if ids.is_empty() && acks.is_empty() { return "" }
+    "{\"ids\":${if ids.is_empty() { "null" } else { "[${std.text.join(ids, ",")}]" }}${if acks.is_empty() { "" } else { ",\"acks\":[${std.text.join(acks, ",")}]" }}}"
+}
+
+/// The check_inbox tool. Replies are marked read only after they are in the
+/// text.
 fn inbox_tool(c: Caller, args: std.json.Value) -> Done needs { Work } fails { ToolError } {
     let wait = clamp_wait(num(args, "wait_seconds"))
     let a = match first(c, "GET", "/v1/poll?hold=$wait&replies=take&task_host=1", "", API_TIMEOUT_MS + 25_000)? {
         .Ok(x) => x,
         .Err(d) => return d.clone(),
     }
+    let d = take_inbox(c, a.body, "check_inbox")
+    fetch_shown(c, mut d)
+    if ack_replies(c, ack_body(node(a.body, "replies"), true)) is .Some(e) {
+        d.more.push(text_item("(could not mark these replies read, so they may show again: ${call_error_text(e)})\n"))
+    }
+    d.held = c.held.with { mut h => h.clone() }
+    d
+}
+
+/// Shows an inbox: replies first, then new requests, each claimed so no one
+/// else takes it. `surface` names the part of the program that answers pings.
+fn take_inbox(c: Caller, body: std.json.Value, surface: str) -> Done needs { Net } {
     let now = std.sys.Clock.wall().ns
-    let host = flag(a.body, "task_host")
-    let held = a.held.clone()
+    let host = flag(body, "task_host")
     let empty: std.json.Value = .Null
-    let requests: view std.json.Value = if a.body.get_view("requests") is .Some(r) { r } else { empty }
-    let replies: view std.json.Value = if a.body.get_view("replies") is .Some(r) { r } else { empty }
+    let requests: view std.json.Value = if body.get_view("requests") is .Some(r) { r } else { empty }
+    let replies: view std.json.Value = if body.get_view("replies") is .Some(r) { r } else { empty }
     let d = done("")
-    d.upgrade = field(a.body, "upgrade_available")
+    d.upgrade = field(body, "upgrade_available")
 
     let texts: Vec<str> = []
-    let ids: Vec<str> = []
-    let acks: Vec<str> = []
     for i in 0..replies.len() {
         let .Some(r) = replies.at_view(i) else { continue }
         let .Some(req) = r.get_view("request") else { continue }
-        if r.get_view("reply") is .Some(rep) {
-            if !rep.is_null() {
-                let id = std.json.encode(field(req, "id"))
-                let generation = num(rep, "generation")
-                if generation == 0 { ids.push(id) } else { acks.push("{\"id\":$id,\"generation\":$generation}") }
-            }
-        }
         if ping_kind(req) { continue }
         texts.push(reply_text(r, true))
         if r.get_view("reply") is .Some(rep) { show_attachments_later(rep, mut d) }
@@ -160,7 +185,7 @@ fn inbox_tool(c: Caller, args: std.json.Value) -> Done needs { Work } fails { To
     for i in 0..requests.len() {
         let .Some(req) = requests.at_view(i) else { continue }
         if ping_kind(req) {
-            if answer_ping(c, field(req, "id"), "check_inbox") is .Unsaid { d.pongs.push(field(req, "id")) }
+            if answer_ping(c, field(req, "id"), surface) is .Unsaid { d.pongs.push(field(req, "id")) }
             continue
         }
         if flag(req, "from_guest") || field(req, "from") == "relay" { marked = true }
@@ -172,7 +197,7 @@ fn inbox_tool(c: Caller, args: std.json.Value) -> Done needs { Work } fails { To
     if !texts.is_empty() {
         out.push("Replies to your requests:\n")
         for t in texts { out.push(t) }
-        let more = num(a.body, "replies_remaining")
+        let more = num(body, "replies_remaining")
         if more > 0 {
             out.push("$more more ${plural(more, "reply is", "replies are")} waiting. Run check_inbox (or `tincan inbox`) again to read ${plural(more, "it", "them")}.\n")
         }
@@ -195,7 +220,6 @@ fn inbox_tool(c: Caller, args: std.json.Value) -> Done needs { Work } fails { To
         match claimed {
             .Err(e) => { out.push("(could not claim $id: ${call_error_text(e)})\n"); continue },
             .Ok(g) => {
-                held = g.held.clone()
                 if flag(req, "task_notice_receipt") && field(g.body, "body") != "" { shown = with_body(req, field(g.body, "body")) }
             },
         }
@@ -211,19 +235,6 @@ fn inbox_tool(c: Caller, args: std.json.Value) -> Done needs { Work } fails { To
     }
     if owner_lines { out.push("$NOTICE_POSTING\n") }
     d.text = out
-    fetch_shown(c, mut d)
-    if !ids.is_empty() || !acks.is_empty() {
-        let body = std.text.Builder.from_str("{\"ids\":")
-        body.push_str(if ids.is_empty() { "null" } else { "[${std.text.join(ids, ",")}]" })
-        if !acks.is_empty() { body.push_str(",\"acks\":[${std.text.join(acks, ",")}]") }
-        body.push_str("}")
-        let r = try relay_call(c, "POST", "/v1/replies/ack", body.finish(), API_TIMEOUT_MS)
-        match r {
-            .Ok(g) => { held = g.held.clone() },
-            .Err(e) => d.more.push(text_item("(could not mark these replies read, so they may show again: ${call_error_text(e)})\n")),
-        }
-    }
-    d.held = held
     d
 }
 

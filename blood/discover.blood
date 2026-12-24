@@ -1,0 +1,95 @@
+namespace tincan
+
+// Finding a relay that moved. It proves itself with a key this machine
+// learned from it, so no other machine can stand in for it. The addresses the
+// relay named are asked here; only Go can go through the whole tailnet.
+
+const LEARN_TIMEOUT_MS: u64 = 5000
+const PROOF_TIMEOUT_MS: u64 = 4000
+const LOCK_WAIT_NS: u64 = 2_000_000_000
+
+/// Asks the relay for its key and addresses and saves them. Quiet when it
+/// cannot: the next command tries again.
+fn learn_relay(c: Caller) needs { Net } {
+    let blip = false
+    let r = raw_once(c, "GET", "/v1/whoami", .None, "", LEARN_TIMEOUT_MS, MAX_RESPONSE, mut blip) catch { e => return }
+    let v = std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => return }
+    let key = field(v, "relay_key")
+    if key == "" || c.config.fixed { return }
+    let urls = node(v, "relay_urls")
+    let _ = change_config(c.config.path, c.base.with { mut b => b.clone() }, [
+        ("relay_key", std.json.encode(key)),
+        ("relay_urls", if items(v, "relay_urls") == 0 { "" } else { std.json.encode(urls) }),
+        ("relay_info_at", std.json.encode(now_text())),
+    ])
+}
+
+/// Changes members of the config at `path`, if it still names `relay`. An
+/// empty value removes one. False when nothing was saved.
+fn change_config(path: str, relay: str, changes: Vec<(str, str)>) -> bool needs { Net } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$path.lock"), .ReadWriteCreate, 384) catch { std.sys.IoError { .. } => return false }
+    let until = std.sys.Clock.now() + LOCK_WAIT_NS
+    let mine = false
+    loop {
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Ok(_) { mine = true; break }
+        if std.sys.Clock.now() > until { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let done = mine && write_changes(path, relay, changes)
+    // Closing the file lets go of the lock.
+    std.sys.Fs.close_quiet(move fd)
+    done
+}
+
+fn write_changes(path: str, relay: str, changes: Vec<(str, str)>) -> bool needs { Net } {
+    let .Some(text) = read_text_file(path) else { return false }
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return false }
+    if !v.is_object() || trim_slashes(field(v, "relay")) != relay { return false }
+    let m = members(v)
+    for (key, value) in changes { put_member(mut m, key, value) }
+    let raw = std.bytes.of_str(pretty(object(m)))
+    (try write_private(path, raw)).is_ok()
+}
+
+/// Whether the relay at `base` holds `key`.
+fn proves(base: str, key: str) -> bool needs { Net } {
+    let raw = std.sys.Random.bytes(16) catch { e => return false }
+    let nonce = std.enc.hex_str(raw)
+    let t = PROOF_TIMEOUT_MS
+    let req = http.ClientRequest.get("$base/v1/hello?nonce=$nonce").with_max_response_bytes(4096).with_timeout(http.ClientTimeout { connect_ms: t, headers_ms: t, total_ms: t, idle_ms: t })
+    let r = http.Client.execute(req) catch { e => return false }
+    if r.status != 200 { return false }
+    let v = std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => return false }
+    let want = std.enc.hex_str(std.crypto.hmac_sha256(std.bytes.of_str(key), std.bytes.of_str("tincan-relay-hello:$nonce")))
+    field(v, "service") == "agent-tincan-relay" && field(v, "proof") == want
+}
+
+/// Moves to an address the relay named, if it answers there and no longer
+/// where it was. At most every FIND_EVERY_NS. True when it moved.
+fn follow_known(c: Caller) -> bool needs { Net } {
+    let now = std.sys.Clock.now()
+    let due = c.probed.with { mut at =>
+        let ok = if at is .Some(t) { now - t >= FIND_EVERY_NS } else { true }
+        if ok { at = .Some(now) }
+        ok
+    }
+    if !due { return false }
+    let known = read_config(c.config.path, "") catch { NeedsGo { .. } => c.config.clone() }
+    let old = c.base.with { mut b => b.clone() }
+    if !c.config.fixed && known.relay != old && known.relay != "" {
+        c.base.with { mut b => b = known.relay.clone() }
+        return true
+    }
+    if known.key == "" { return false }
+    for u in known.urls {
+        let url = trim_slashes(u)
+        if url == old || !url.starts_with("http://") || !proves(url, known.key) { continue }
+        // One that was only slow still proves itself where it is.
+        if proves(old, known.key) { return false }
+        c.base.with { mut b => b = url.clone() }
+        let saved = !c.config.fixed && change_config(c.config.path, old, [("relay", std.json.encode(url))])
+        std.sys.Stdio.eprintln("tincan: the relay moved from $old to $url${if saved { "; updated ${c.config.path}" } else { "" }}")
+        return true
+    }
+    false
+}

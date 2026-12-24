@@ -74,7 +74,7 @@ fn team_tool(c: Caller, name: str, args: std.json.Value) -> Done needs { Work } 
 
 /// A call to a route an older relay does not have. Only a 404 or a 405 asks
 /// what the relay can do, so any other refusal is the relay's own.
-fn newer_call(c: Caller, method: str, path: str, body: str, needs_name: str, missing: str) -> Result<std.json.Value, Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+fn newer_call(c: Caller, method: str, path: str, body: str, needs_name: str, missing: str) -> Result<std.json.Value, Done> needs { Net } fails { ToolError } {
     match first(c, method, path, body, API_TIMEOUT_MS)? {
         .Ok(a) => .Ok(a.body.clone()),
         .Err(d) => {
@@ -89,11 +89,11 @@ fn newer_call(c: Caller, method: str, path: str, body: str, needs_name: str, mis
     }
 }
 
-fn room_call(c: Caller, method: str, path: str, body: str) -> Result<std.json.Value, Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+fn room_call(c: Caller, method: str, path: str, body: str) -> Result<std.json.Value, Done> needs { Net } fails { ToolError } {
     newer_call(c, method, path, body, "rooms", "relay does not support rooms; upgrade the relay")?
 }
 
-fn lease_call(c: Caller, method: str, body: str) -> Result<std.json.Value, Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+fn lease_call(c: Caller, method: str, body: str) -> Result<std.json.Value, Done> needs { Net } fails { ToolError } {
     newer_call(c, method, "/v1/leases", body, "leases", "relay does not support work leases; upgrade the relay")?
 }
 
@@ -117,7 +117,7 @@ fn lease_body(resource: str, ttl: i64, note: str) -> str {
 
 /// The schedules a relay serves, or why not. Asked before every schedule
 /// call, since an older relay would send at once.
-fn need_schedules(c: Caller) -> Option<Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+fn need_schedules(c: Caller) -> Option<Done> needs { Net } fails { ToolError } {
     match checked_capabilities(c)? {
         .Err(d) => .Some(d.clone()),
         .Ok(caps) => if flag(caps, "schedules") { .None } else { .Some(failed("relay does not support scheduled asks, so nothing was sent; upgrade the relay")) },
@@ -125,7 +125,7 @@ fn need_schedules(c: Caller) -> Option<Done> needs { http.Client, std.sys.Clock 
 }
 
 /// Has the relay send `a` later. Go words a time that cannot be read.
-fn schedule_ask(c: Caller, a: Ask, at: str, every: str) -> Result<std.json.Value, Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+fn schedule_ask(c: Caller, a: Ask, at: str, every: str) -> Result<std.json.Value, Done> needs { Net } fails { ToolError } {
     let b = std.text.Builder.from_str("{")
     json_field(mut b, "to", std.json.encode(a.to))
     json_field(mut b, "body", std.json.encode(a.body))
@@ -150,18 +150,18 @@ fn schedule_ask(c: Caller, a: Ask, at: str, every: str) -> Result<std.json.Value
     match first(c, "POST", "/v1/schedules", b.finish(), API_TIMEOUT_MS)? { .Ok(x) => .Ok(x.body.clone()), .Err(d) => .Err(d.clone()) }
 }
 
-fn schedules(c: Caller) -> Result<Vec<std.json.Value>, Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+fn schedules(c: Caller) -> Result<Vec<std.json.Value>, Done> needs { Net } fails { ToolError } {
     if need_schedules(c)? is .Some(d) { return .Err(d) }
     pages(c, "/v1/schedules?", "schedules", "relay repeated a schedule page")?
 }
 
-fn cancel_schedule(c: Caller, id: i64) -> Result<std.json.Value, Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+fn cancel_schedule(c: Caller, id: i64) -> Result<std.json.Value, Done> needs { Net } fails { ToolError } {
     if need_schedules(c)? is .Some(d) { return .Err(d) }
     match first(c, "DELETE", "/v1/schedules/$id", "", API_TIMEOUT_MS)? { .Ok(x) => .Ok(x.body.clone()), .Err(d) => .Err(d.clone()) }
 }
 
 /// Every item under `key` in a listing that comes in pages.
-fn pages(c: Caller, path: str, key: str, stuck: str) -> Result<Vec<std.json.Value>, Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+fn pages(c: Caller, path: str, key: str, stuck: str) -> Result<Vec<std.json.Value>, Done> needs { Net } fails { ToolError } {
     let out: Vec<std.json.Value> = []
     let after: i64 = 0
     loop {
@@ -174,7 +174,7 @@ fn pages(c: Caller, path: str, key: str, stuck: str) -> Result<Vec<std.json.Valu
     }
 }
 
-fn search(c: Caller, query: str, limit: i64) -> Result<std.json.Value, Done> needs { http.Client, std.sys.Clock } fails { ToolError } {
+fn search(c: Caller, query: str, limit: i64) -> Result<std.json.Value, Done> needs { Net } fails { ToolError } {
     match first(c, "GET", "/v1/search?limit=${if limit == 0 { 20 } else { limit }}&q=${query_text(query)}", "", API_TIMEOUT_MS)? {
         .Ok(a) => .Ok(node(a.body, "results")),
         .Err(d) => .Err(if d.text.ends_with("(HTTP 404)") { failed("this relay does not support search (upgrade the relay)") } else { d.clone() }),
@@ -309,10 +309,15 @@ fn room_posted_text(v: std.json.Value) -> str {
     out
 }
 
+fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
 /// `s` with spaces after it to make at least `n` characters.
 fn pad(s: str, n: u64) -> str {
-    let have: u64 = 0
-    for _ in s.chars() { have += 1 }
+    let have = char_count(s)
     let out = s.clone()
     while have < n { out.push(" "); have += 1 }
     out

@@ -1,0 +1,78 @@
+namespace tincan
+
+// JSON as the Go program prints it: its members in the order of Go's structs,
+// two spaces a level, and the characters HTML uses escaped.
+
+/// The members of an object, each with its value as JSON text.
+fn members(v: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { out.push((keys[i].clone(), std.json.encode(values[i]))) }
+    }
+    out
+}
+
+/// Sets a member in its place, or last. An empty value removes it.
+fn put_member(mut m: Vec<(str, str)>, key: str, value: str) {
+    let out: Vec<(str, str)> = []
+    let there = false
+    for (k, v) in m {
+        if k != key { out.push((k.clone(), v.clone())); continue }
+        if !there && value != "" { out.push((key.clone(), value.clone())) }
+        there = true
+    }
+    if !there && value != "" { out.push((key.clone(), value.clone())) }
+    m = out
+}
+
+fn object(m: Vec<(str, str)>) -> str {
+    let out: Vec<str> = []
+    for (k, v) in m { out.push("${std.json.encode(k)}:$v") }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// `text` laid out as Go's MarshalIndent lays it out.
+fn pretty(text: str) -> str { go_escape(std.json.format_pretty_with(text, std.json.PrettyOptions { indent: 2, max_output: 0 }) catch { std.json.Bad { .. } => text.clone() }) }
+
+fn list_text(list: Vec<std.json.Value>) -> str {
+    let out: Vec<str> = []
+    for v in list { out.push(std.json.encode(v)) }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// The value under `key` as JSON, or `none` when it is absent or null.
+fn or_json(v: std.json.Value, key: str, none: str) -> str {
+    let x = node(v, key)
+    if x.is_null() { none.clone() } else { std.json.encode(x) }
+}
+
+/// The members of `v` that `keys` names, in that order, left out when absent.
+fn pick(v: std.json.Value, keys: [str]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..keys.len() { if v.get_view(keys[i]) is .Some(x) { if !x.is_null() { out.push((keys[i].clone(), std.json.encode(x))) } } }
+    out
+}
+
+/// A request's state, with what the relay said of its recipient at the send.
+fn result_json(res: std.json.Value, target: std.json.Value) -> str {
+    let m = pick(res, ["progress", "exchanges"])
+    let request = members(node(res, "request"))
+    put_member(mut request, "target", "")
+    m.push(("request", object(request)))
+    m.push(("status", std.json.encode(field(res, "status"))))
+    for x in pick(res, ["reply", "parent"]) { m.push(x.clone()) }
+    let t = if target.is_null() { node(res, "target") } else { target.clone() }
+    if !t.is_null() { m.push(("target", std.json.encode(t))) }
+    for x in pick(res, ["relay_note"]) { m.push(x.clone()) }
+    object(m)
+}
+
+fn group_json(g: Group) -> str {
+    let out: Vec<str> = []
+    for m in g.members {
+        let text = result_json(m.res, m.target)
+        if m.problem != "" { text = "${text[0..text.len() - 1]},\"error\":${std.json.encode(m.problem)}}" }
+        out.push(text)
+    }
+    "{\"outcome\":${std.json.encode(g.outcome)},\"group\":${std.json.encode(g.id)},\"results\":[${std.text.join(out, ",")}]}"
+}

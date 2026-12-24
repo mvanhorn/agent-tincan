@@ -1,0 +1,840 @@
+namespace tincan
+
+// The commands an agent runs from a shell. One this program does not have, or
+// a use of one it does not know, goes to Go with its own arguments before any
+// relay call that has an effect, so usage errors and help read as Go's.
+
+/// A command's options as given: what stands alone, and each option's value,
+/// "true" or "false" for a switch.
+struct Given { pos: Vec<str>, opts: Vec<(str, str)> }
+
+fn opt(g: Given, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for (k, v) in g.opts { if k == name { found = .Some(v.clone()) } }
+    found
+}
+
+fn value(g: Given, name: str) -> str { opt(g, name) ?? "" }
+fn given(g: Given, name: str) -> bool { opt(g, name) is .Some(_) }
+fn on(g: Given, name: str) -> bool { value(g, name) == "true" }
+
+fn rest(g: Given, from: u64) -> str {
+    let out: Vec<str> = []
+    for i in from..g.pos.len() { out.push(g.pos[i].clone()) }
+    std.text.join(out, " ")
+}
+
+/// Go's reading of a switch's value.
+fn switch_value(s: str) -> Option<bool> {
+    for t in ["1", "t", "T", "TRUE", "true", "True"] { if s == t { return .Some(true) } }
+    for f in ["0", "f", "F", "FALSE", "false", "False"] { if s == f { return .Some(false) } }
+    .None
+}
+
+/// Reads `args` with the options a command takes, as space-separated names, or
+/// `.None` for anything else.
+fn read_args(args: Vec<str>, takes: str, switches: str) -> Option<Given> {
+    let g = Given { pos: [], opts: [] }
+    let valued = "$takes config agent".split(" ")
+    let bare = switches.split(" ")
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" { while i < args.len() { g.pos.push(args[i].clone()); i += 1 }; break }
+        if a.len() < 2 || a.byte(0) != '-' { g.pos.push(a); continue }
+        // The one short option: attachment get -o.
+        if a == "-o" && valued.contains("output") { a = "--output" }
+        if !a.starts_with("--") { return .None }
+        let at = a.find("=") catch { std.NotFound => a.len() }
+        let name = a[2..at].clone()
+        if name == "" { return .None }
+        if valued.contains(name) {
+            if at < a.len() { g.opts.push((name, a[at + 1..a.len()].clone())) }
+            else if i < args.len() { g.opts.push((name, args[i].clone())); i += 1 }
+            else { return .None }
+        } else if bare.contains(name) {
+            let .Some(b) = (if at < a.len() { switch_value(a[at + 1..a.len()].clone()) } else { Option.Some(true) }) else { return .None }
+            g.opts.push((name, "$b"))
+        } else { return .None }
+    }
+    .Some(g)
+}
+
+/// The options a command takes, its switches, and how many words it takes.
+struct Shape { takes: str, switches: str, least: u64, most: u64 }
+
+const MANY: u64 = 1_000_000
+
+fn shape_of(name: str) -> Option<Shape> {
+    match name {
+        "agents" => .Some(Shape { takes: "relay", switches: "json", least: 0, most: 0 }),
+        "ask" => .Some(Shape { takes: "wait about parent project source then attach at every", switches: "urgent quiet notify json", least: 2, most: MANY }),
+        "get" => .Some(Shape { takes: "wait", switches: "json", least: 1, most: 1 }),
+        "inbox" => .Some(Shape { takes: "wait", switches: "json peek held", least: 0, most: 0 }),
+        "wait" => .Some(Shape { takes: "timeout", switches: "json", least: 0, most: 0 }),
+        "progress" => .Some(Shape { takes: "", switches: "", least: 2, most: MANY }),
+        "reply" => .Some(Shape { takes: "status attach", switches: "needs-input final", least: 2, most: MANY }),
+        "answer" => .Some(Shape { takes: "", switches: "", least: 2, most: MANY }),
+        "cancel" => .Some(Shape { takes: "", switches: "", least: 1, most: 1 }),
+        "watch" => .Some(Shape { takes: "", switches: "", least: 1, most: 1 }),
+        "ping" => .Some(Shape { takes: "wait", switches: "json", least: 1, most: 1 }),
+        "schedules" => .Some(Shape { takes: "", switches: "json", least: 0, most: 0 }),
+        "unschedule" => .Some(Shape { takes: "", switches: "", least: 1, most: 1 }),
+        "search" => .Some(Shape { takes: "relay limit", switches: "json", least: 1, most: MANY }),
+        "trace" => .Some(Shape { takes: "relay limit format", switches: "pings", least: 0, most: 1 }),
+        "attachment get" => .Some(Shape { takes: "output", switches: "", least: 1, most: 1 }),
+        "hook claude-code" => .Some(Shape { takes: "", switches: "tasks", least: 0, most: 0 }),
+        "room post" => .Some(Shape { takes: "", switches: "", least: 2, most: MANY }),
+        "room read" => .Some(Shape { takes: "after limit", switches: "", least: 1, most: 1 }),
+        "room list" => .Some(Shape { takes: "", switches: "", least: 0, most: 0 }),
+        "lease acquire" => .Some(Shape { takes: "ttl note", switches: "", least: 1, most: 1 }),
+        "lease release" => .Some(Shape { takes: "", switches: "", least: 1, most: 1 }),
+        "lease list" => .Some(Shape { takes: "", switches: "", least: 0, most: 0 }),
+        "tasks" => .Some(Shape { takes: "", switches: "closed all json host", least: 0, most: 0 }),
+        "tasks add" => .Some(Shape { takes: "due detail to key source every", switches: "detail-stdin mine json", least: 1, most: MANY }),
+        "tasks show" => .Some(Shape { takes: "", switches: "json host", least: 1, most: 1 }),
+        "tasks comment" => .Some(Shape { takes: "", switches: "", least: 2, most: MANY }),
+        "tasks drop" => .Some(Shape { takes: "note", switches: "", least: 1, most: 1 }),
+        "tasks due" => .Some(Shape { takes: "", switches: "json", least: 2, most: MANY }),
+        "tasks decide" => .Some(Shape { takes: "relay to words reason result", switches: "", least: 2, most: MANY }),
+        "tasks told" => .Some(Shape { takes: "", switches: "", least: 1, most: 100 }),
+        _ => .None,
+    }
+}
+
+/// How a command ended: its exit code, and what went wrong.
+struct End { code: u8, error: str }
+
+fn ok() -> End { End { code: 0, error: "" } }
+fn oops(d: Done) -> End { End { code: 1, error: d.text.clone() } }
+
+/// Whether standard output is a terminal.
+fn to_terminal() -> bool needs { std.sys.Fs } {
+    let fd = std.os.from_raw(1)
+    let st = try std.sys.Fs.stat_fd(fd)
+    let _ = std.os.into_raw(move fd)
+    if st is .Ok(s) { s.mode.to_u64() / 4096 == 2 } else { false }
+}
+
+/// Prints a command's text. On a terminal teammates' text is data, so what
+/// could drive the terminal is left out. Anything else gets it as it is.
+fn say(text: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let shown = text.clone()
+    if to_terminal() {
+        let lines: Vec<str> = []
+        for line in text.split("\n") {
+            let parts: Vec<str> = []
+            for p in line.split("\t") { parts.push(terminal_safe(p)) }
+            lines.push(std.text.join(parts, "\t"))
+        }
+        shown = std.text.join(lines, "\n")
+    }
+    say_raw(std.bytes.of_str(shown))
+}
+
+/// Prints what is written for a program or a file. The program ends when it
+/// cannot, so that replies nobody saw are never marked read.
+fn say_raw(data: [u8]) needs { std.sys.Stdio, std.sys.Process } {
+    if data.len() == 0 { return }
+    std.sys.Stdio.write_out(data) catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("tincan: write $path: $kind"); std.sys.Process.exit(1) },
+    }
+}
+
+fn say_json(text: str) needs { std.sys.Stdio, std.sys.Process } { say_raw(std.bytes.of_str("${pretty(text)}\n")) }
+
+/// The config a command's --config or --agent names, or "" for neither. Go
+/// looks further for an agent whose file has another name.
+fn chosen_config(g: Given) -> str needs { std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { NeedsGo } {
+    let file = value(g, "config")
+    let agent = value(g, "agent")
+    if file != "" && agent != "" { fail NeedsGo {} }
+    if file != "" {
+        let p = expand_home(file)?
+        return if p.starts_with("/") { p } else { std.path.normalize("${working_dir()}/$p") }
+    }
+    if agent == "" { return "" }
+    if !safe_name(agent, "_.-") || agent.starts_with(".") { fail NeedsGo {} }
+    for dir in [parent_dir(default_config_path()?), "${home_dir()?}/.config/tincan"] {
+        let p = "$dir/$agent.json"
+        if std.sys.Fs.exists(p) ?? false { return p }
+    }
+    fail NeedsGo {}
+}
+
+/// Whether this machine runs the relay, whose own socket the commands an admin
+/// may use go through.
+fn on_relay_host() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let p = default_config_path() catch { NeedsGo { .. } => return false }
+    std.sys.Fs.exists("${parent_dir(parent_dir(p))}/tincan-relay/admin.sock") ?? false
+}
+
+/// Runs a command, or returns `.None` when Go must.
+fn command(args: Vec<str>) -> Option<u8> needs { Work, std.sys.Env, std.sys.FsSys } {
+    // --config and --agent may come before the command.
+    let i: u64 = 0
+    while i < args.len() && args[i].starts_with("-") {
+        let a = args[i].clone()
+        if a == "--config" || a == "--agent" { i += 2 } else if a.starts_with("--config=") || a.starts_with("--agent=") { i += 1 } else { return .None }
+    }
+    if i >= args.len() { return .None }
+    let name = args[i].clone()
+    let after = i + 1
+    if after < args.len() && shape_of("$name ${args[after]}") is .Some(_) { name = "$name ${args[after]}"; after += 1 }
+    let .Some(shape) = shape_of(name) else { return .None }
+    let words: Vec<str> = []
+    for k in 0..i { words.push(args[k].clone()) }
+    for k in after..args.len() { words.push(args[k].clone()) }
+    let .Some(g) = read_args(words, shape.takes, shape.switches) else { return .None }
+    if g.pos.len() < shape.least || g.pos.len() > shape.most { return .None }
+    let admin = name == "agents" || name == "search" || name == "trace" || name == "unschedule"
+    if admin && value(g, "relay") == "" && on_relay_host() { return .None }
+    // Go files a T3 Code thread's ask, so its late reply finds the thread.
+    if name == "ask" && env_or("T3CODE_THREAD_ID").trim() != "" { return .None }
+
+    for v in ["TINCAN_PROXY", "HTTP_PROXY", "http_proxy"] { if env_or(v) != "" { return .None } }
+    let chosen = chosen_config(g) catch { NeedsGo { .. } => return .None }
+    let path = if chosen != "" { chosen } else { config_path() catch { NeedsGo { .. } => return .None } }
+    let over = value(g, "relay")
+    let config = read_config(path, if over == "" { env_or("TINCAN_RELAY") } else { over.clone() }) catch { NeedsGo { .. } => return .None }
+    let until: u64 = 0
+    if name == "hook claude-code" { until = std.sys.Clock.now() + HOOK_TIMEOUT_MS * 1_000_000 }
+    if name == "wait" || name == "ping" {
+        let .Some(d) = wait_of(g, if name == "wait" { "timeout" } else { "wait" }, if name == "wait" { 0 } else { MINUTE }) else { return .None }
+        if name == "ping" && d <= 0 { return .None }
+        if d > 0 { until = std.sys.Clock.now() + d.to_u64() }
+    }
+    let hook = name == "hook claude-code"
+    let c = new_caller(config, if hook || over != "" { "" } else { env_or("TINCAN_SESSION") }, if hook { project_label(repo_name(working_dir())) } else { "" }, until)
+    if config.stale && !hook { learn_relay(c) }
+    let r = if hook { hook_command(c, g) } else { try run_command(c, name, g) }
+    let held = c.held.with { mut h => h.clone() }
+    close_caller(move c)
+    let .Ok(end) = r else { return .None }
+    if names_held(name, g) {
+        let line = held_text(held, std.sys.Clock.wall().ns)
+        if line != "" { std.sys.Stdio.eprintln(line[0..line.len() - 1]) }
+    }
+    if end.error != "" { std.sys.Stdio.eprintln("tincan: ${end.error}") }
+    .Some(end.code)
+}
+
+/// Whether a command ends by naming the claimed asks this agent still holds.
+fn names_held(name: str, g: Given) -> bool {
+    if name == "get" || name == "wait" { return !on(g, "json") }
+    if name == "inbox" { return !on(g, "json") && !on(g, "held") }
+    !(name == "ping" || name == "schedules" || name == "unschedule" || name == "search" || name == "trace" || name == "attachment get" || name == "hook claude-code" || name == "tasks told" || name == "room list")
+}
+
+/// A duration option in nanoseconds, `otherwise` when it is not given.
+fn wait_of(g: Given, name: str, otherwise: i64) -> Option<i64> {
+    if opt(g, name) is .Some(v) { go_duration(v) } else { .Some(otherwise) }
+}
+
+/// A wait for an ask: whole seconds, and whether to look at all.
+fn inline_wait(g: Given, otherwise: i64) -> (i64, bool) fails { ToolError } {
+    let .Some(d) = wait_of(g, "wait", otherwise) else { fail .UseGo }
+    (clamp_wait(std.num.min(d, 20 * SECOND) / SECOND), d > 0)
+}
+
+fn whole(g: Given, name: str, otherwise: i64) -> i64 fails { ToolError } {
+    let .Some(v) = opt(g, name) else { return otherwise }
+    std.num.parse_i64(v) catch { _ => fail .UseGo }
+}
+
+fn run_command(c: Caller, name: str, g: Given) -> End needs { Work } fails { ToolError } {
+    let now = std.sys.Clock.wall().ns
+    if name == "agents" {
+        let v = match first(c, "GET", "/v1/agents", "", API_TIMEOUT_MS)? { .Ok(a) => a.body.clone(), .Err(d) => return oops(d) }
+        if on(g, "json") {
+            let m = pick(v, ["task_fallback"])
+            m.push(("agents", or_json(v, "agents", "null")))
+            for x in pick(v, ["relay_version"]) { m.push(x.clone()) }
+            say_json(object(m))
+            return ok()
+        }
+        say(roster_table(v, now))
+        return ok()
+    }
+    if name == "ask" { return ask_command(c, g)? }
+    if name == "get" { return get_command(c, g)? }
+    if name == "inbox" { return inbox_command(c, g)? }
+    if name == "wait" { return wait_command(c, g)? }
+    if name == "ping" { return ping_command(c, g)? }
+    if name == "reply" { return reply_command(c, g)? }
+    if name == "attachment get" { return attachment_command(c, g)? }
+    if name == "progress" || name == "answer" || name == "cancel" || name == "watch" {
+        let id = g.pos[0].clone()
+        let key = if name == "progress" { "note" } else { "message" }
+        let v = if name == "watch" { "{\"agent\":${std.json.encode(id)}}" } else if name == "cancel" { "{\"request_id\":${std.json.encode(id)}}" } else { "{\"request_id\":${std.json.encode(id)},\"$key\":${std.json.encode(rest(g, 1))}}" }
+        let args = json_value(v)
+        if !is_native(name, args) { fail .UseGo }
+        return tool_end(run_tool(c, name, args, false)?)
+    }
+    team_command(c, name, g)?
+}
+
+/// A tool's result as a command's, its text on a line of its own.
+fn tool_end(d: Done) -> End needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    if d.is_error { return oops(d) }
+    say(if d.text.ends_with("\n") { d.text.clone() } else { "${d.text}\n" })
+    ok()
+}
+
+/// The roster as `tincan agents` prints it, the relay's own build first.
+fn roster_table(v: std.json.Value, now: i64) -> str needs { std.sys.Clock } {
+    let out = if field(v, "relay_version") == "" { "" } else { "# relay version ${field(v, "relay_version")}\n" }
+    if items(v, "agents") == 0 { return "${out}No agents have joined yet.\n" }
+    if v.get_view("agents") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(a) { out.push("${pad(field(a, "name"), 14)} ${pad(agent_state(a), 8)} ${std.text.join(agent_fields(a, now), " ")}\n") }
+        }
+    }
+    out
+}
+
+/// The exit code for a request's state, and Go's word for it.
+fn outcome_of(status: str) -> (str, u8) {
+    if status == "answered" { ("answered", 0) } else if is_final(status) { ("failed", 1) } else { ("pending", 2) }
+}
+
+fn say_result(res: std.json.Value, target: std.json.Value) -> End needs { std.sys.Stdio, std.sys.Process } {
+    let (word, code) = outcome_of(field(res, "status"))
+    let task = task_of(res)
+    say_json("{\"outcome\":\"$word\",${if task != 0 { "\"task_id\":$task," } else { "" }}\"result\":${result_json(res, target)}}")
+    End { code, error: "" }
+}
+
+fn say_group(g: Group, json: bool, notify: bool) -> End needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let code = group_code(g)
+    let shown = g.clone()
+    if notify { code = if has_failed(g) { 1 } else { 0 }; shown.outcome = if code == 1 { "failed" } else { "sent" } }
+    if json { say_json(group_json(shown)) } else { say(group_text(shown, std.sys.Clock.wall().ns)) }
+    End { code: code.to_u8(), error: "" }
+}
+
+fn held_note(id: str) -> str { "Request $id: held, waiting for the owner's approval.\n" }
+
+fn attached(g: Given) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, v) in g.opts { if k == "attach" { out.push(v.clone()) } }
+    out
+}
+
+fn ask_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
+    let notify = on(g, "notify")
+    let json = on(g, "json")
+    let source = value(g, "source")
+    let timed = given(g, "at") || given(g, "every")
+    let then = value(g, "then")
+    let paths = attached(g)
+    if !label_ok(value(g, "project"), true, MAX_PROJECT) || !source_ok(source) || (source != "" && (notify || timed)) { fail .UseGo }
+    let targets = group_targets(g.pos[0].split(","), "")
+    if targets.is_empty() { fail .UseGo }
+    if then != "" && (g.pos.len() != 3 || g.pos[0].contains(",") || notify || !paths.is_empty() || group_targets([then.clone()], "").is_empty()) { fail .UseGo }
+    if timed && (targets.len() > 1 || notify || value(g, "about") != "" || value(g, "parent") != "" || !paths.is_empty() || value(g, "project") != "" || then != "") { fail .UseGo }
+    let (wait, look) = inline_wait(g, 20 * SECOND)?
+    let a = Ask {
+        to: targets[0].clone(), body: if then == "" { rest(g, 1) } else { g.pos[1].clone() }, kind: if notify { "notify" } else { "ask" }, parent: value(g, "parent"),
+        urgent: on(g, "urgent"), quiet: on(g, "quiet"), project: value(g, "project"), source, about: value(g, "about"), group: "",
+        then_to: then.clone(), then_body: if then == "" { "" } else { g.pos[2].clone() }, files: [],
+    }
+    if timed {
+        let s = match schedule_ask(c, a, value(g, "at"), value(g, "every"))? { .Ok(x) => x.clone(), .Err(d) => return oops(d) }
+        if json { say_json(std.json.encode(s)) } else { say(schedule_text(s, std.sys.Clock.wall().ns)) }
+        return ok()
+    }
+    if targets.len() > 1 {
+        let sent = send_group(c, a, targets, paths)?
+        return say_group(if notify { sent } else { wait_group(c, sent, wait) }, json, notify)
+    }
+    if then != "" {
+        match checked_capabilities(c)? {
+            .Err(d) => return oops(d),
+            .Ok(caps) => { if !flag(caps, "then") { return oops(failed("this relay does not support follow-on asks (upgrade the relay)")) } },
+        }
+    }
+    a.files = match upload_files(c, paths)? { .Ok(x) => x.clone(), .Err(d) => return oops(d) }
+    let keyed = (try capable(c, "idempotency_key")) is .Ok(.Ok(true))
+    let sent = match send_ask(c, a, keyed)? { .Ok(x) => x.body.clone(), .Err(d) => return oops(d) }
+    let target = node(sent, "target")
+    let id = field(sent, "id")
+    if notify {
+        if json {
+            let request = members(sent)
+            put_member(mut request, "target", "")
+            say_json("{${if target.is_null() { "" } else { "\"target\":${std.json.encode(target)}," }}\"outcome\":\"sent\",\"request\":${object(request)}}")
+        } else { say("${notify_text(field(sent, "to"), sent)}\n") }
+        return ok()
+    }
+    let state = match await_ask(c, sent, wait, look) { .Ok(s) => s.clone(), .Err(d) => return oops(d) }
+    if json { return say_result(state, target) }
+    let text = if field(state, "status") == "held" { "${held_note(id)}${if task_of(state) != 0 { "Filed as task #${task_of(state)}.\n" } else { "" }}" } else { ask_text(state, target, std.sys.Clock.wall().ns) }
+    if then != "" { text.push("${then_note(then, field(state, "status"))}\n") }
+    say(text)
+    ok()
+}
+
+/// The claimed asks in the relay's last answer.
+fn held_list(c: Caller) -> std.json.Value {
+    let v = json_value(c.held.with { mut h => if h == "" { "null" } else { h.clone() } })
+    if v.is_array() { v } else { std.json.Value.Null }
+}
+
+/// A request this agent holds, with its text.
+fn held_request_text(res: std.json.Value, claimed: Option<i64>, now: i64) -> str {
+    let status = field(res, "status")
+    if status == "" { status = "claimed" }
+    let out = if claimed is .Some(at) { "Status: $status (claimed ${age_ago(now - at)}).\n" } else { "Status: $status.\n" }
+    let p = node(res, "progress")
+    if !p.is_null() { out.push("Progress: ${progress_text(p, now)}.\n") }
+    "$out${request_text(with_exchanges(res), now)}"
+}
+
+/// The request in `res`, with the state's clarifications when it has none.
+fn with_exchanges(res: std.json.Value) -> std.json.Value {
+    let m = members(node(res, "request"))
+    if items(node(res, "request"), "exchanges") == 0 && items(res, "exchanges") > 0 {
+        // Go keeps them first.
+        put_member(mut m, "exchanges", "")
+        let all: Vec<(str, str)> = [("exchanges", std.json.encode(node(res, "exchanges")))]
+        for x in m { all.push(x.clone()) }
+        m = all
+    }
+    json_value(object(m))
+}
+
+fn get_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
+    let id = g.pos[0].clone()
+    let json = on(g, "json")
+    let (wait, _) = inline_wait(g, 0)?
+    if id.starts_with("group-") {
+        return match get_group(c, id, wait)? { .Ok(x) => say_group(x, json, false), .Err(d) => oops(d) }
+    }
+    let res = match first(c, "GET", "/v1/requests/${path_id(id)}?wait=$wait", "", API_TIMEOUT_MS + 25_000)? { .Ok(a) => a.body.clone(), .Err(d) => return oops(d) }
+    let none: std.json.Value = .Null
+    if json { return say_result(res, none) }
+    let now = std.sys.Clock.wall().ns
+    let status = field(res, "status")
+    let req = node(res, "request")
+    if status == "held" { say(held_note(field(req, "id"))); return ok() }
+    // One this agent was asked, not one it sent, is shown whole.
+    let mine = false
+    let claimed: Option<i64> = .None
+    if !is_final(status) && (node(res, "reply").is_null() || status == "needs_input") {
+        let held = held_list(c)
+        for i in 0..(if held.is_array() { held.len() } else { 0 }) {
+            if held.at_view(i) is .Some(h) { if field(h, "id") == field(req, "id") { mine = true; claimed = when(h, "claimed_at") } }
+        }
+        let own = c.config.agent.clone()
+        if own != "" && field(req, "to") == own && field(req, "from") != own { mine = true }
+    }
+    say(if mine { held_request_text(res, claimed, now) } else { result_text(res, node(res, "target"), true, now) })
+    ok()
+}
+
+fn upgrade_text(version: str) -> str {
+    if version == "" || !newer_release(version, VERSION) { return "" }
+    "tincan ${bare(version)} is available from the relay (you run ${bare(VERSION)}): run tincan upgrade, then restart long-running tincan processes.\n"
+}
+
+/// Claims each request in `body` and lists it as inbox --json does. The second
+/// part is what to do with task news, when there is any.
+fn claim_json(c: Caller, body: std.json.Value) -> (Vec<str>, str) needs { Net } {
+    let out: Vec<str> = []
+    let posting = ""
+    let host = flag(body, "task_host")
+    let requests = node(body, "requests")
+    for i in 0..items(body, "requests") {
+        let .Some(req) = requests.at_view(i) else { continue }
+        if ping_kind(req) { continue }
+        let m = members(req)
+        let receipt = flag(req, "task_notice_receipt")
+        match try relay_call(c, "POST", "/v1/requests/${path_id(field(req, "id"))}/claim", "", API_TIMEOUT_MS) {
+            .Err(e) => {
+                if receipt { put_member(mut m, "body", std.json.encode(first_line(field(req, "body")))) }
+                put_member(mut m, "claimed", "false")
+                put_member(mut m, "claim_error", std.json.encode(call_error_text(e)))
+            },
+            .Ok(a) => {
+                if receipt && field(a.body, "body") != "" { put_member(mut m, "body", std.json.encode(field(a.body, "body"))) }
+                let shown = json_value(object(m))
+                put_member(mut m, "claimed", "true")
+                let guidance = notice_guidance(host, shown)
+                if guidance != "" {
+                    put_member(mut m, "task_notice_guidance", std.json.encode(guidance))
+                    let message = notice_message(shown)
+                    if message != "" { put_member(mut m, "owner_message", std.json.encode(message)); posting = NOTICE_POSTING }
+                }
+            },
+        }
+        out.push(object(m))
+    }
+    (out, posting)
+}
+
+/// The members that open an inbox document.
+fn inbox_head(body: std.json.Value, posting: str) -> Vec<(str, str)> {
+    let m = pick(body, ["upgrade_available"])
+    if flag(body, "task_host") { m.push(("task_host", "true")); m.push(("task_host_guidance", std.json.encode(HOST_INBOX))) }
+    if posting != "" { m.push(("task_notice_posting", std.json.encode(posting))) }
+    m
+}
+
+/// The replies in `body` that are not a ping's, each as Go shows it.
+fn reply_list(body: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let list = node(body, "replies")
+    let none: std.json.Value = .Null
+    for i in 0..items(body, "replies") {
+        if list.at_view(i) is .Some(r) { if !ping_kind(node(r, "request")) { out.push(result_json(r, none)) } }
+    }
+    out
+}
+
+/// Answers the pings in `body`, and returns those whose answer was lost.
+fn clear_pings(c: Caller, body: std.json.Value, surface: str) -> (Vec<str>, bool) needs { Net } {
+    let lost: Vec<str> = []
+    let failed_one = false
+    let list = node(body, "requests")
+    for i in 0..items(body, "requests") {
+        let .Some(req) = list.at_view(i) else { continue }
+        if !ping_kind(req) { continue }
+        match answer_ping(c, field(req, "id"), surface) {
+            .Answered => {},
+            .Unclaimed => { failed_one = true },
+            .Unsaid => { failed_one = true; lost.push(field(req, "id")) },
+        }
+    }
+    (lost, failed_one)
+}
+
+fn push_held(c: Caller, mut m: Vec<(str, str)>) {
+    let held = held_list(c)
+    if held.is_array() && held.len() > 0 { m.push(("held", std.json.encode(held))) }
+}
+
+fn inbox_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
+    let json = on(g, "json")
+    let (wait, _) = inline_wait(g, 0)?
+    if on(g, "held") {
+        if on(g, "peek") || given(g, "wait") || given(g, "peek") { fail .UseGo }
+        return held_command(c, json)?
+    }
+    if given(g, "held") && given(g, "wait") { fail .UseGo }
+    if on(g, "peek") {
+        let v = match first(c, "GET", "/v1/poll?peek=1&hold=$wait&replies=keep", "", API_TIMEOUT_MS + 25_000)? { .Ok(a) => a.body.clone(), .Err(d) => return oops(d) }
+        if !json { say(peek_text(v, std.sys.Clock.wall().ns)); return ok() }
+        let m = pick(v, ["upgrade_available"])
+        m.push(("waiting", "${num(v, "waiting")}"))
+        m.push(("queued", "${num(v, "queued")}"))
+        for x in pick(v, ["pings", "urgent"]) { m.push(x.clone()) }
+        m.push(("pending", or_json(v, "pending", "[]")))
+        for x in pick(v, ["hidden", "hidden_ids"]) { m.push(x.clone()) }
+        m.push(("replies", or_json(v, "replies", "[]")))
+        for x in pick(v, ["replies_remaining"]) { m.push(x.clone()) }
+        push_held(c, mut m)
+        say_json(object(m))
+        return ok()
+    }
+    let body = match first(c, "GET", "/v1/poll?hold=$wait&replies=take&task_host=1", "", API_TIMEOUT_MS + 25_000)? { .Ok(a) => a.body.clone(), .Err(d) => return oops(d) }
+    let pongs: Vec<str> = []
+    if json {
+        let (lost, _) = clear_pings(c, body, "inbox")
+        pongs = lost
+        let (requests, posting) = claim_json(c, body)
+        let m = inbox_head(body, posting)
+        m.push(("requests", "[${std.text.join(requests, ",")}]"))
+        m.push(("replies", "[${std.text.join(reply_list(body), ",")}]"))
+        for x in pick(body, ["replies_remaining"]) { m.push(x.clone()) }
+        push_held(c, mut m)
+        say_json(object(m))
+    } else {
+        let d = take_inbox(c, body, "inbox")
+        pongs = d.pongs.clone()
+        say("${d.text}${upgrade_text(d.upgrade)}")
+    }
+    // Only what was printed counts as read.
+    if ack_replies(c, ack_body(node(body, "replies"), false)) is .Some(e) {
+        std.sys.Stdio.eprintln("tincan inbox: could not mark replies read (they may show again): ${call_error_text(e)}")
+    }
+    retry_pongs(c, pongs, "inbox")
+    ok()
+}
+
+/// `inbox --held`: the requests this agent claimed and has not replied to.
+fn held_command(c: Caller, json: bool) -> End needs { Work } fails { ToolError } {
+    let me = match first(c, "GET", "/v1/whoami?claims=1", "", API_TIMEOUT_MS)? { .Ok(a) => a.body.clone(), .Err(d) => return oops(d) }
+    let claims = node(me, "claims")
+    let cut = flag(me, "claims_truncated")
+    if claims.is_null() {
+        // A relay that cannot list them all names the first few on any answer.
+        claims = held_list(c)
+        cut = claims.is_array() && claims.len() >= 10
+    }
+    let now = std.sys.Clock.wall().ns
+    let texts: Vec<str> = []
+    let docs: Vec<str> = []
+    let live: Vec<str> = []
+    for i in 0..(if claims.is_array() { claims.len() } else { 0 }) {
+        let .Some(h) = claims.at_view(i) else { continue }
+        let res = match first(c, "GET", "/v1/requests/${path_id(field(h, "id"))}?wait=0", "", API_TIMEOUT_MS)? {
+            .Ok(a) => a.body.clone(),
+            .Err(d) => { if d.text.ends_with("(HTTP 404)") { continue }; return oops(d) },
+        }
+        if field(res, "status") != "claimed" { continue }
+        texts.push(held_request_text(res, when(h, "claimed_at"), now))
+        let m = members(with_exchanges(res))
+        m.push(("claimed", "true"))
+        for x in pick(h, ["claimed_at"]) { m.push(x.clone()) }
+        for x in pick(res, ["progress"]) { m.push(x.clone()) }
+        docs.push(object(m))
+        live.push(std.json.encode(h))
+    }
+    if json {
+        let m: Vec<(str, str)> = [("requests", "[${std.text.join(docs, ",")}]"), ("replies", "[]")]
+        if !live.is_empty() { m.push(("held", "[${std.text.join(live, ",")}]")) }
+        if cut { m.push(("held_truncated", "true")) }
+        say_json(object(m))
+        return ok()
+    }
+    if texts.is_empty() { say("No claimed requests held.\n"); return ok() }
+    let out = std.text.join(texts, "\n")
+    if cut { out.push("\nNote: showing first ${texts.len()} claimed requests; additional claimed requests may exist on the relay.\n") }
+    say(out)
+    ok()
+}
+
+/// What waits, without taking any of it.
+fn peek_text(v: std.json.Value, now: i64) -> str {
+    let queued = num(v, "queued")
+    let requests = std.num.max(queued - num(v, "pings"), 0)
+    let replies = std.num.max(items(v, "replies").to_i64(), num(v, "waiting") - queued)
+    let hidden = num(v, "hidden")
+    let news = upgrade_text(field(v, "upgrade_available"))
+    if requests == 0 && replies == 0 {
+        return "No requests waiting.\n${if hidden > 0 { "$hidden queued ${plural(hidden, "request is", "requests are")} for other projects.\n" } else { "" }}$news"
+    }
+    let out = ""
+    if requests > 0 {
+        out.push(if num(v, "urgent") > 0 { "Queued requests: $requests (${num(v, "urgent")} urgent).\n" } else { "Queued requests: $requests.\n" })
+        let pending = node(v, "pending")
+        for i in 0..items(v, "pending") {
+            let .Some(p) = pending.at_view(i) else { continue }
+            if ping_kind(p) { continue }
+            out.push("  ${field(p, "id")} from ${field(p, "from")}${if flag(p, "urgent") { ", URGENT" } else { "" }}")
+            if when(p, "created_at") is .Some(at) { out.push(", queued ${age_ago(now - at)}") }
+            out.push("\n")
+        }
+    }
+    if hidden > 0 { out.push("Hidden (other projects): $hidden.\n") }
+    if replies > 0 {
+        out.push("Unread replies: $replies.\n")
+        let list = node(v, "replies")
+        for i in 0..items(v, "replies") {
+            let .Some(r) = list.at_view(i) else { continue }
+            let req = node(r, "request")
+            let rep = node(r, "reply")
+            let from = if field(rep, "from") != "" { field(rep, "from") } else { field(req, "to") }
+            out.push("  ${field(req, "id")} from $from (${if rep.is_null() { field(r, "status") } else { field(rep, "status") }})\n")
+        }
+        let more = num(v, "replies_remaining")
+        if more > 0 { out.push("  ($more more unread ${plural(more, "reply", "replies")})\n") }
+    }
+    "$out$news"
+}
+
+const TIME_UP: str = "context deadline exceeded"
+
+/// `wait`: polls until a request or a reply comes, through any trouble but a
+/// refusal of this machine.
+fn wait_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
+    let pause: i64 = SECOND
+    loop {
+        let got = try relay_call(c, "GET", "/v1/poll?hold=25&replies=keep&task_host=1", "", API_TIMEOUT_MS + 25_000)
+        if got is .Ok(a) {
+            let body = a.body.clone()
+            let (lost, trouble) = clear_pings(c, body, "wait")
+            let replies = reply_list(body).len().to_i64()
+            let requests = false
+            let list = node(body, "requests")
+            for i in 0..items(body, "requests") { if list.at_view(i) is .Some(r) { if !ping_kind(r) { requests = true } } }
+            if requests || replies > 0 { say_wait(c, body, on(g, "json"), requests, replies); retry_pongs(c, lost, "wait"); return ok() }
+            retry_pongs(c, lost, "wait")
+            if !trouble { pause = SECOND; if time_left(c, 1) == 0 { return End { code: 1, error: TIME_UP } }; continue }
+        }
+        if time_left(c, 1) == 0 { return End { code: 1, error: TIME_UP } }
+        // This machine is not a joined agent, which Go explains.
+        if got is .Err(.Refused { code: 403, .. }) { fail .UseGo }
+        if got is .Err(.Unsent) { find_relay(c) }
+        // Half the pause and a random part of the rest, so that waits the
+        // relay ended together do not all come back together.
+        let ms = pause / 2 / 1_000_000 + std.sys.Clock.wall().ns / 1000 % (pause / 2 / 1_000_000 + 1)
+        std.sys.Clock.sleep(std.time.millis(time_left(c, ms.to_u64()).to_i64()))
+        if time_left(c, 1) == 0 { return End { code: 1, error: TIME_UP } }
+        pause = std.num.min(pause * 2, 30 * SECOND)
+    }
+}
+
+/// Prints what ended a wait: the requests, claimed, and how many replies there
+/// are, which stay unread for `inbox`.
+fn say_wait(c: Caller, body: std.json.Value, json: bool, requests: bool, replies: i64) needs { Work } {
+    if json {
+        let (list, posting) = claim_json(c, body)
+        let m = inbox_head(body, posting)
+        m.push(("requests", "[${std.text.join(list, ",")}]"))
+        let n = replies + num(body, "replies_remaining")
+        if n > 0 { m.push(("replies_waiting", "$n")) }
+        push_held(c, mut m)
+        say_json(object(m))
+        return
+    }
+    let out = ""
+    if requests {
+        let m = members(body)
+        for key in ["replies", "replies_remaining", "upgrade_available"] { put_member(mut m, key, "") }
+        // The pings among them are answered already.
+        let kept: Vec<str> = []
+        let list = node(body, "requests")
+        for i in 0..items(body, "requests") { if list.at_view(i) is .Some(r) { if !ping_kind(r) { kept.push(std.json.encode(r)) } } }
+        put_member(mut m, "requests", "[${std.text.join(kept, ",")}]")
+        out = take_inbox(c, json_value(object(m)), "wait").text.clone()
+    }
+    if replies == 1 { out.push("Agent Tincan: 1 reply to your request is waiting. Run check_inbox (or `tincan inbox`) to read it.\n") }
+    if replies > 1 { out.push("Agent Tincan: $replies replies to your requests are waiting. Run check_inbox (or `tincan inbox`) to read them.\n") }
+    say("$out${upgrade_text(field(body, "upgrade_available"))}")
+}
+
+fn reply_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
+    if on(g, "needs-input") && given(g, "status") { fail .UseGo }
+    if given(g, "needs-input") && given(g, "status") { fail .UseGo }
+    let status = if on(g, "needs-input") { "needs_input" } else { opt(g, "status") ?? "answered" }
+    let id = g.pos[0].clone()
+    let paths = attached(g)
+    let message = rest(g, 1)
+    if status == "needs_input" {
+        if !paths.is_empty() || !input_ok(message) { fail .UseGo }
+        if needs_input_refused(c)? is .Some(d) { return oops(d) }
+    }
+    let r = match send_reply(c, id, message, status, paths, on(g, "final"))? { .Ok(v) => v.clone(), .Err(d) => return oops(d) }
+    say(if flag(r, "kept_open") {
+        "That reads like an acknowledgment, so the relay saved it as a progress note on $id and kept the request open. Reply again with the result (or --status failed); if your claim runs out first, the relay closes the request with this note. Use tincan progress to say you've started; add --final if this note is the whole answer.\n"
+    } else { "Replied to $id (${field(r, "status")}).\n" })
+    ok()
+}
+
+/// Milliseconds as Go prints a duration.
+fn go_millis(ms: i64) -> str {
+    if ms == 0 { return "0s" }
+    if ms < 1000 { return "${ms}ms" }
+    let part = ms % 1000
+    let tail = ""
+    if part != 0 {
+        tail = ".${if part < 100 { "0" } else { "" }}${two(part)}"
+        while tail.ends_with("0") { tail = tail[0..tail.len() - 1].clone() }
+    }
+    let s = go_seconds(ms / 1000)
+    "${s[0..s.len() - 1]}${tail}s"
+}
+
+fn ping_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
+    let to = g.pos[0].clone()
+    let clock = std.time.Timer.start()
+    let a = Ask { to: to.clone(), body: "", kind: "ping", parent: "", urgent: false, quiet: false, project: "", source: "", about: "", group: "", then_to: "", then_body: "", files: [] }
+    let keyed = (try capable(c, "idempotency_key")) is .Ok(.Ok(true))
+    let sent = match send_ask(c, a, keyed)? { .Ok(x) => x.body.clone(), .Err(d) => return oops(d) }
+    let id = field(sent, "id")
+    let path = "/v1/requests/${path_id(id)}?wait=20"
+    loop {
+        let res = match try relay_call(c, "GET", path, "", API_TIMEOUT_MS + 25_000) {
+            .Ok(x) => x.body.clone(),
+            .Err(e) => {
+                let why = if std.sys.Clock.now() >= c.until { "Get ${quote("${c.base.with { mut b => b.clone() }}$path")}: $TIME_UP" } else { call_error_text(e) }
+                return End { code: 1, error: "ping $to (request $id): $why" }
+            },
+        }
+        let status = field(res, "status")
+        if !is_final(status) { continue }
+        let ms = clock.elapsed_ms().to_i64()
+        let rep = node(res, "reply")
+        let none: std.json.Value = .Null
+        if on(g, "json") { say_raw(std.bytes.of_str("${go_escape("{\"result\":${result_json(res, none)},\"round_trip_ms\":$ms}")}\n")) }
+        else if !rep.is_null() { say("$to: ${field(rep, "body")} in ${go_millis(ms)}\n") }
+        return if status == "answered" { ok() } else { End { code: 1, error: "ping $to (request $id) ended: $status" } }
+    }
+}
+
+fn attachment_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
+    let id = g.pos[0].clone()
+    let out = value(g, "output")
+    if out == "" && !safe_id(id) { fail .UseGo }
+    let f = match try fetch_attachment(c, id) {
+        .Ok(.Ok(x)) => x.clone(),
+        .Ok(.Err(text)) => return oops(failed(text)),
+        .Err(.Unsent) => fail .UseGo,
+        .Err(e) => { if not_joined(e) { fail .UseGo }; return oops(failed(call_error_text(e))) },
+    }
+    if out == "-" { say_raw(f.data); return ok() }
+    let wrote = if out == "" { try save_attachment(attachment_dir(c.config), id, f.mime, f.data) } else { try save_as(out, f.data) }
+    match wrote {
+        .Ok(path) => { say("Saved $id (${f.mime}, ${f.data.len()} bytes) to $path\n"); ok() },
+        .Err(std.sys.IoError { path, kind }) => oops(failed("$path: $kind")),
+    }
+}
+
+fn save_as(path: str, data: [u8]) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    write_private(path, data)?
+    path.clone()
+}
+
+const NO_TASKS: str = "Agent Tincan: visible tasks could not load. Try list_tasks or tincan tasks."
+
+/// `hook claude-code`: one look at the relay, which takes nothing, and with
+/// --tasks one at the task list beside it, both within HOOK_TIMEOUT_MS. Any
+/// failure but a timeout goes to Go, so a moved relay is still found and
+/// errors read the same. A timeout does not: the hook has used its time.
+fn hook_command(c: Caller, g: Given) -> Result<End, ToolError> needs { Work } {
+    let tasks = on(g, "tasks")
+    let both = std.tasks.par_map([false, true], { is_tasks =>
+        if !is_tasks { hook_peek(c) } else if tasks { hook_tasks(c) } else { "" }
+    })
+    if both[0] == HOOK_GO { return .Err(.UseGo) }
+    for line in both { if line != "" { say_raw(std.bytes.of_str("$line\n")) } }
+    .Ok(ok())
+}
+
+/// Stands for a look only Go can explain.
+const HOOK_GO: str = "\0go"
+
+fn hook_peek(c: Caller) -> str needs { Net } {
+    let a = match try raw_call(c, "GET", "/v1/poll?peek=1&hold=0&replies=keep", .None, "", HOOK_TIMEOUT_MS, MAX_RESPONSE) {
+        .Ok(x) => if x.status == 204 { std.json.Value.Null } else { std.json.Value.parse_bytes(x.body) catch { std.json.Bad { .. } => return HOOK_GO } },
+        .Err(e) => {
+            if std.sys.Clock.now() < c.until { return HOOK_GO }
+            std.sys.Stdio.eprintln("tincan hook claude-code: the relay at ${c.config.relay} did not answer in time")
+            return ""
+        },
+    }
+    hook_line(a, std.sys.Clock.wall().ns) catch { NeedsGo { .. } => HOOK_GO }
+}
+
+/// The tasks a session may see, by what they need, with a few of their ids.
+fn hook_tasks(c: Caller) -> str needs { Net } {
+    let t = match try task_relay(c) { .Ok(.Ok(x)) => x.clone(), _ => return NO_TASKS }
+    let l = match try list_tasks(c, t, false, false, false) { .Ok(.Ok(x)) => x.clone(), _ => return NO_TASKS }
+    let groups: Vec<str> = []
+    for status in ["question", "returned", "open", "working"] {
+        let ids: Vec<str> = []
+        let count: u64 = 0
+        for k in l.tasks {
+            if field(k, "status") != status || flag(k, "withheld") || field(k, "ask_status") == "held" { continue }
+            count += 1
+            if ids.len() < 5 { ids.push("#${num(k, "id")}") }
+        }
+        if count == 0 { continue }
+        groups.push("$status $count (${std.text.join(ids, ", ")})${if count > ids.len() { " +${count - ids.len()} more" } else { "" }}")
+    }
+    if groups.is_empty() { return "" }
+    "Agent Tincan: visible tasks: ${std.text.join(groups, "; ")}. Use list_tasks or tincan tasks to list them, or get_task or tincan tasks show <id> for details."
+}

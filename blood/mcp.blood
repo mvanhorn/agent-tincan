@@ -78,7 +78,7 @@ fn work(c: Caller, pool: Pool) needs { Work } {
     loop {
         let job = pool.jobs.recv() catch { std.sync.ChannelClosed => return }
         if job.line.is_empty() {
-            if job.name == "pong" { retry_pongs(c, [job.id.clone()], "channel") } else { ask_go(c) }
+            if job.name == "pong" { retry_pongs(c, [job.id.clone()], "channel") } else { learn_relay(c) }
             continue
         }
         let args = std.json.Value.parse(job.args) catch { std.json.Bad { .. } => std.json.Value.Null }
@@ -105,7 +105,7 @@ fn run_later(pool: Pool, name: str, id: str) {
 
 /// Whether the relay takes a key on a send. One that cannot say gets sends
 /// without one, as an older relay needs.
-fn send_keys(c: Caller, pool: Pool) -> bool needs { http.Client, std.sys.Clock } {
+fn send_keys(c: Caller, pool: Pool) -> bool needs { Net } {
     let now = std.sys.Clock.now()
     let known: Option<bool> = pool.told.with { mut told =>
         if told.keyed_at is .Some(at) { if now - at < KEYS_RECHECK_NS { .Some(told.keyed) } else { .None } } else { .None }
@@ -117,7 +117,7 @@ fn send_keys(c: Caller, pool: Pool) -> bool needs { http.Client, std.sys.Clock }
 }
 
 /// Sends again the pings whose answer did not get through.
-fn retry_pongs(c: Caller, ids: Vec<str>, surface: str) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+fn retry_pongs(c: Caller, ids: Vec<str>, surface: str) needs { Net, std.tasks.Tasks } {
     for id in ids {
         for ms in [200i64, 1000, 3000] {
             std.tasks.sleep(std.time.Duration { ns: ms * 1_000_000 }) catch { std.tasks.Cancelled => return }
@@ -306,7 +306,7 @@ fn handle_line(mut s: Session, pool: Pool, line: [u8]) -> Step needs { std.sys.S
     .Helper
 }
 
-fn keep_alive(c: Caller) needs { std.sys.Stdio, http.Client, std.sys.Clock } {
+fn keep_alive(c: Caller) needs { Net } {
     let _ = relay_call(c, "GET", "/v1/whoami", "", 5000) catch { e => { std.sys.Stdio.eprintln("tincan mcp: keep session: the relay did not answer"); return } }
 }
 
@@ -467,7 +467,7 @@ fn idle(pool: Pool) -> bool {
     pool.busy.load(.Acquire) == 0 && pool.back.len() == 0
 }
 
-fn serve(mut s: Session, c: Caller, pool: Pool, woken: bool, mut poller: std.sys.Poller) needs { std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+fn serve(mut s: Session, c: Caller, pool: Pool, woken: bool, mut poller: std.sys.Poller) needs { Net, std.sys.Poll, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let checked = false
     loop {
         if s.stopped { return }
@@ -527,7 +527,7 @@ fn wake_target(on: bool, own: ClaudeEnv) -> Option<Target> needs { std.sys.Fs, s
 
 /// `tincan mcp`, or `.None` when Go must run the whole session: one whose
 /// status and replies only Go routes so far, or a relay only Go reaches.
-fn mcp(flags: McpFlags) -> Option<u8> needs { std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Net, std.os.Libc, ParentSys, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client } {
+fn mcp(flags: McpFlags) -> Option<u8> needs { Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Env, std.sys.FsSys, std.sys.Net, std.os.Libc, ParentSys, std.tasks.Tasks } {
     for name in ["T3CODE_THREAD_ID", "TINCAN_WORKER_REQUEST"] {
         if env_or(name) != "" { return .None }
     }
@@ -551,7 +551,7 @@ fn mcp(flags: McpFlags) -> Option<u8> needs { std.sys.Stdio, std.sys.Poll, std.s
     let launch = launch_start(config.path, cwd)
     let s = Session { config, id, project: project_label(repo_name(cwd)), inbox: std.bytes.Bytes.new(), eof: false, hello: "", launch, pinned: false, modern: false, listens: [], stopped: false }
     let code: u8 = 0
-    let caller = Caller { config: s.config.clone(), session: s.id.clone(), project: s.project.clone(), go: go_path(), env: helper_env(s.id), base: std.sync.Mutex.new(s.config.relay.clone()), looked: std.sync.Mutex.new(.None), waking: std.sync.Atomic.new(false), sent: std.sync.Mutex.new(Set.new<str>()), groups: std.sync.Mutex.new([]), held: std.sync.Mutex.new(""), rooms: std.sync.Atomic.new(false) }
+    let caller = new_caller(s.config, s.id, s.project, 0)
     let pool = Pool { jobs: std.sync.Channel.unbounded<Job>(), back: std.sync.Channel.unbounded<Job>(), busy: std.sync.Atomic.new(0u64), told: std.sync.Mutex.new(Told { upgrade: "", keyed: false, keyed_at: .None }) }
     let own = claude_env()
     let ppid = ParentSys.getppid()

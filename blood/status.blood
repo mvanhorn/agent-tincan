@@ -9,7 +9,7 @@ const STATUS_CHECK_NS: u64 = 5_000_000_000
 /// Reports the state when it changes, and again after KEEPALIVE_NS so that a
 /// long turn or a relay restart does not make it lapse. Ends at `stop` with a
 /// not-busy report, so a closed window does not stay busy on the roster.
-fn host_status(c: Caller, registry: str, ppid: i64, stop: std.sync.WaitFlag, done: std.sync.WaitFlag) needs { http.Client, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+fn host_status(c: Caller, registry: str, ppid: i64, stop: std.sync.WaitFlag, done: std.sync.WaitFlag) needs { Net, std.sys.FsSys, std.sys.Process } {
     let told: Option<bool> = .None
     let told_at: u64 = 0
     let fails: u64 = 0
@@ -54,6 +54,6 @@ fn unsupported(r: Result<Answer, CallError>) -> bool {
 /// How long the last report may hold up the exit.
 const STATUS_STOP_MS: u64 = 2000
 
-fn report_status(c: Caller, busy: bool, timeout_ms: u64) -> Answer needs { http.Client, std.sys.Clock } fails { CallError } {
+fn report_status(c: Caller, busy: bool, timeout_ms: u64) -> Answer needs { Net } fails { CallError } {
     relay_call(c, "PUT", "/v1/agents/self/status", "{\"busy\":$busy}", timeout_ms)?
 }

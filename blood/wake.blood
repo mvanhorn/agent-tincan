@@ -210,7 +210,7 @@ fn jitter(ns: u64) -> u64 needs { std.sys.Clock } {
 
 /// Announces waiting items into one session until `stop` or until its socket
 /// keeps failing, which it answers with false.
-fn wake_session(c: Caller, pool: Pool, t: Target, f: WakeFile, mut own: Set<str>, stop: std.sync.WaitFlag) -> bool needs { http.Client, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+fn wake_session(c: Caller, pool: Pool, t: Target, f: WakeFile, mut own: Set<str>, stop: std.sync.WaitFlag) -> bool needs { Net, std.os.Libc, std.sys.Net, std.sys.FsSys, std.sys.Process } {
     // From here every relay call says this session is woken by its socket, so
     // an asker hears that it will be prompted.
     c.waking.store(true, .Release)
@@ -270,7 +270,7 @@ fn note_push(d: Delivery, mut fails: u64) -> bool needs { std.sys.Stdio } {
 }
 
 /// Answers the pings a look lists. False when one could not be answered.
-fn answer_pings(c: Caller, pool: Pool, ids: Vec<str>) -> bool needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+fn answer_pings(c: Caller, pool: Pool, ids: Vec<str>) -> bool needs { Net } {
     let ok = true
     for id in ids {
         match answer_ping(c, id, "channel") {
@@ -285,7 +285,7 @@ fn answer_pings(c: Caller, pool: Pool, ids: Vec<str>) -> bool needs { http.Clien
 /// Keeps one session awake until `stop`. While its socket fails the session
 /// stays live by whoami, which does not make it look as if it could be woken,
 /// and every so often the socket is checked again.
-fn socket_wake(c: Caller, pool: Pool, claude: ClaudeEnv, first: Option<Target>, stop: std.sync.WaitFlag) needs { http.Client, ParentSys, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+fn socket_wake(c: Caller, pool: Pool, claude: ClaudeEnv, first: Option<Target>, stop: std.sync.WaitFlag) needs { Net, ParentSys, std.os.Libc, std.sys.Net, std.sys.FsSys, std.sys.Process } {
     let f = wake_file(c.config)
     let own = Set.new<str>()
     let target = first.clone()
