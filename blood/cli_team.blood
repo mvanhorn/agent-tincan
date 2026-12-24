@@ -119,11 +119,19 @@ fn trace_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } 
     if format == "json" {
         // Bodies stay readable: Go leaves HTML's characters alone here.
         let text = pretty("{\"trace_id\":${std.json.encode(field(v, "trace_id"))},\"steps\":${or_json(v, "steps", "null")},\"events\":${or_json(v, "events", "null")}}")
-        say("${text.replace("\\u0026", "&").replace("\\u003c", "<").replace("\\u003e", ">")}\n")
+        say("${unescape_html(text)}\n")
         return ok()
     }
     say(chain_text(v, now))
     ok()
+}
+
+/// JSON text with the escapes `go_escape` made for HTML undone. An escaped
+/// backslash before the same letters is the text's own.
+fn unescape_html(text: str) -> str {
+    let parts: Vec<str> = []
+    for p in text.split("\\\\") { parts.push(p.replace("\\u0026", "&").replace("\\u003c", "<").replace("\\u003e", ">").clone()) }
+    std.text.join(parts, "\\\\")
 }
 
 fn indent(n: i64) -> str {
@@ -214,7 +222,7 @@ fn add_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
     if a.every != "" { let .Some(d) = go_duration(a.every) else { fail .UseGo }; if d < SECOND { fail .UseGo } }
     if on(g, "detail-stdin") {
         let b = std.bytes.Bytes.new()
-        while b.len() <= 65_536 { if (std.sys.Stdio.read_in(mut b) catch { std.sys.IoError { .. } => 0 }) == 0 { break } }
+        while b.len() <= 65_536 { if (std.sys.Stdio.read_in(mut b) catch { std.sys.IoError { kind, .. } => return oops(failed("read the detail from stdin: $kind; nothing was added")) }) == 0 { break } }
         let n = std.num.min(b.len(), 65_537)
         let text = std.bytes.to_str(b.view_of()[0..n]) catch { std.Malformed { .. } => return oops(failed("the detail from stdin is not text")) }
         a.detail = trim_space(text)

@@ -22,6 +22,12 @@ The suites in this folder hold everything else equal.
 - `check_inbox` marks replies read after the app has the result, not before, so
   a reply is not lost when the app goes away in between. A mark that fails is
   reported on stderr, since the result is already out.
+- Two looks at the inbox at once do not show the same reply twice.
+- A relay address that appears in the config while a session runs is used only
+  if the config still names this agent and the relay there proves its key.
+- An empty answer to an ask or a reply is not taken for a yes.
+- A look at the inbox that is cancelled after it began to claim requests is
+  still answered, with what it claimed. Its replies stay unread.
 - A call the app cancels is answered in Blood's words, and says that something
   may already have been sent. Go prints its HTTP library's error.
 - More than 256 calls at once, or a message over 64 MB, is refused.

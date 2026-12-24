@@ -6,56 +6,67 @@ namespace tincan
 
 const LEARN_TIMEOUT_MS: u64 = 5000
 const PROOF_TIMEOUT_MS: u64 = 4000
-const LOCK_WAIT_NS: u64 = 2_000_000_000
+const LOCK_WAIT_MS: u64 = 2000
 
 /// Asks the relay for its key and addresses and saves them. Quiet when it
 /// cannot: the next command tries again.
 fn learn_relay(c: Caller) needs { Net } {
     let blip = false
-    let r = raw_once(c, "GET", "/v1/whoami", .None, "", LEARN_TIMEOUT_MS, MAX_RESPONSE, mut blip) catch { e => return }
+    let limit = time_left(c, LEARN_TIMEOUT_MS)
+    if limit == 0 { return }
+    let asked = c.base.with { mut b => b.clone() }
+    let r = raw_once(c, "GET", "/v1/whoami", .None, "", limit, MAX_RESPONSE, mut blip) catch { e => return }
     let v = std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => return }
     let key = field(v, "relay_key")
-    if key == "" || c.config.fixed { return }
+    let now_at = c.base.with { mut b => b.clone() }
+    // An answer from an address this caller has since left says nothing of the
+    // relay it uses now.
+    if key == "" || c.config.fixed || now_at != asked { return }
+    let before = c.key.with { mut k => std.mem.replace(mut k, key.clone()) }
     let urls = node(v, "relay_urls")
-    let _ = change_config(c.config.path, c.base.with { mut b => b.clone() }, [
+    let _ = change_config(c, asked, before, [
         ("relay_key", std.json.encode(key)),
         ("relay_urls", if items(v, "relay_urls") == 0 { "" } else { std.json.encode(urls) }),
         ("relay_info_at", std.json.encode(now_text())),
     ])
 }
 
-/// Changes members of the config at `path`, if it still names `relay`. An
-/// empty value removes one. False when nothing was saved.
-fn change_config(path: str, relay: str, changes: Vec<(str, str)>) -> bool needs { Net } {
+/// Changes members of the config, if it still names this agent and `relay`, and
+/// no key but `key`. An empty value removes one. False when nothing was saved.
+fn change_config(c: Caller, relay: str, key: str, changes: Vec<(str, str)>) -> bool needs { Net } {
+    let path = c.config.path.clone()
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$path.lock"), .ReadWriteCreate, 384) catch { std.sys.IoError { .. } => return false }
-    let until = std.sys.Clock.now() + LOCK_WAIT_NS
+    let until = std.sys.Clock.now() + time_left(c, LOCK_WAIT_MS) * 1_000_000
     let mine = false
     loop {
         if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Ok(_) { mine = true; break }
         if std.sys.Clock.now() > until { break }
         std.sys.Clock.sleep(std.time.millis(20))
     }
-    let done = mine && write_changes(path, relay, changes)
+    let done = mine && write_changes(path, c.config.agent, relay, key, changes)
     // Closing the file lets go of the lock.
     std.sys.Fs.close_quiet(move fd)
     done
 }
 
-fn write_changes(path: str, relay: str, changes: Vec<(str, str)>) -> bool needs { Net } {
+fn write_changes(path: str, agent: str, relay: str, key: str, changes: Vec<(str, str)>) -> bool needs { Net } {
     let .Some(text) = read_text_file(path) else { return false }
     let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return false }
-    if !v.is_object() || trim_slashes(field(v, "relay")) != relay { return false }
+    if !v.is_object() || trim_slashes(field(v, "relay")) != relay || field(v, "agent") != agent { return false }
+    let saved = field(v, "relay_key")
+    if saved != "" && saved != key { return false }
     let m = members(v)
-    for (key, value) in changes { put_member(mut m, key, value) }
+    for (name, value) in changes { put_member(mut m, name, value) }
     let raw = std.bytes.of_str(pretty(object(m)))
     (try write_private(path, raw)).is_ok()
 }
 
 /// Whether the relay at `base` holds `key`.
-fn proves(base: str, key: str) -> bool needs { Net } {
+fn proves(c: Caller, base: str, key: str) -> bool needs { Net } {
     let raw = std.sys.Random.bytes(16) catch { e => return false }
     let nonce = std.enc.hex_str(raw)
-    let t = PROOF_TIMEOUT_MS
+    let t = time_left(c, PROOF_TIMEOUT_MS)
+    if t == 0 { return false }
     let req = http.ClientRequest.get("$base/v1/hello?nonce=$nonce").with_max_response_bytes(4096).with_timeout(http.ClientTimeout { connect_ms: t, headers_ms: t, total_ms: t, idle_ms: t })
     let r = http.Client.execute(req) catch { e => return false }
     if r.status != 200 { return false }
@@ -82,18 +93,16 @@ fn follow_known(c: Caller, old: str) -> bool needs { Net } {
 
 fn search_known(c: Caller, old: str) -> bool needs { Net } {
     let known = read_config(c.config.path, "") catch { NeedsGo { .. } => c.config.clone() }
-    if !c.config.fixed && known.relay != old && known.relay != "" {
-        c.base.with { mut b => b = known.relay.clone() }
-        return true
-    }
-    if known.key == "" { return false }
+    if follow_config(c) { return true }
+    let key = known_key(c, known)
+    if key == "" || known.agent != c.config.agent { return false }
     for u in known.urls {
         let url = trim_slashes(u)
-        if url == old || !url.starts_with("http://") || !proves(url, known.key) { continue }
+        if url == old || !url.starts_with("http://") || !proves(c, url, key) { continue }
         // One that was only slow still proves itself where it is.
-        if proves(old, known.key) { return false }
+        if proves(c, old, key) { return false }
         c.base.with { mut b => b = url.clone() }
-        let saved = !c.config.fixed && change_config(c.config.path, old, [("relay", std.json.encode(url))])
+        let saved = !c.config.fixed && change_config(c, old, key, [("relay", std.json.encode(url))])
         std.sys.Stdio.eprintln("tincan: the relay moved from $old to $url${if saved { "; updated ${c.config.path}" } else { "" }}")
         if saved { learn_relay(c) }
         return true

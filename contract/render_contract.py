@@ -229,7 +229,7 @@ for name, args, st in shell:
         for h, binary in zip(hosts, (go, other)):
             state.pop("held", None); state.pop("claim", None); state.pop("routes", None); state.update({"calls": [], "inbox": EMPTY, "result": {}, **st})
             x = subprocess.run([binary, *args], stdin=-3, capture_output=True, text=True, timeout=60, cwd=h.home, env={"HOME": h.home, "PATH": os.environ["PATH"], "TINCAN_RELAY": f"http://127.0.0.1:{srv.server_port}"})
-            got.append((x.returncode, tidy(shown(args, x.stdout)), tidy(x.stderr), sorted({(m, p) for m, p, b in state["calls"] if p != "/v1/whoami"}), [json.loads(b) for m, p, b in state["calls"] if p == "/v1/replies/ack"]))
+            got.append((x.returncode, tidy(shown(args, x.stdout)), tidy(x.stderr), sorted({(m, p) for m, p, b in state["calls"] if p != "/v1/whoami"}), sent(state["calls"])))
         if got[0] == got[1]: break
     if got[0] != got[1]:
         bad += 1; print("FAIL", name, args)

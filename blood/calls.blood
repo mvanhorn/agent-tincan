@@ -20,6 +20,8 @@ struct Done {
     files: Vec<(str, str, str)>,
     /// What marks the replies in this result read, once the app has it.
     acks: str,
+    /// Those replies, as `Caller.shown` names them.
+    shown: Vec<str>,
 }
 
 @derive(Copy)
@@ -29,7 +31,7 @@ enum ToolError {
 }
 
 fn done(text: str) -> Done {
-    Done { text: text.clone(), is_error: false, held: "", data: "", more: [], upgrade: "", pongs: [], files: [], acks: "" }
+    Done { text: text.clone(), is_error: false, held: "", data: "", more: [], upgrade: "", pongs: [], files: [], acks: "", shown: [] }
 }
 
 fn failed(text: str) -> Done {
@@ -144,7 +146,7 @@ fn clamp_wait(n: i64) -> i64 {
 fn first(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> Result<Answer, Done> needs { Net } fails { ToolError } {
     let r = try relay_call(c, method, path, body, timeout_ms)
     match r {
-        .Ok(a) => .Ok(a),
+        .Ok(a) => if method != "GET" || readable(a.body) { .Ok(a) } else { .Err(failed(UNREADABLE)) },
         .Err(.Unsent) => fail .UseGo,
         .Err(.Refused { code, message, held }) => {
             if message.contains("not a joined agent") { fail .UseGo }
@@ -154,6 +156,39 @@ fn first(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> Resul
         },
         .Err(e) => .Err(failed(call_error_text(e))),
     }
+}
+
+const UNREADABLE: str = "the relay's answer could not be read, so nothing in it was claimed or marked read"
+
+/// Whether the messages in a relay's answer have the text they should. One that
+/// does not would show as blank and then be gone.
+fn readable(v: std.json.Value) -> bool {
+    for key in ["requests", "replies"] {
+        let list = node(v, key)
+        if !list.is_null() && !list.is_array() { return false }
+        for i in 0..items(v, key) {
+            if list.at_view(i) is .Some(x) { if !message_ok(x) || !readable(x) { return false } }
+        }
+    }
+    message_ok(node(v, "request")) && message_ok(node(v, "reply"))
+}
+
+/// Whether `v` is absent or an object whose id and body are text.
+fn message_ok(v: std.json.Value) -> bool {
+    if v.is_null() { return true }
+    if !v.is_object() { return false }
+    for key in ["id", "body"] {
+        let x = node(v, key)
+        if !x.is_null() && x.as_str() is .None { return false }
+    }
+    true
+}
+
+/// `r`, unless it says the relay took something without naming it. Whatever
+/// answered that may not have been the relay.
+fn named(r: Result<Answer, CallError>) -> Result<Answer, CallError> {
+    if r is .Ok(a) { if field(a.body, "id") == "" { return .Err(.Lost) } }
+    r.clone()
 }
 
 fn json_field(mut b: std.text.Builder, key: str, value: str) {
@@ -280,7 +315,7 @@ fn send_reply(c: Caller, id: str, message: str, status: str, paths: Vec<str>, fi
     b.push_str("}")
     let sent = try first(c, "POST", "/v1/requests/${path_id(id)}/reply", b.finish(), API_TIMEOUT_MS)
     if sent is .Err(.UseGo) && !ids.is_empty() { return .Err(failed(call_error_text(.Unsent))) }
-    match sent { .Ok(.Ok(x)) => .Ok(x.body.clone()), .Ok(.Err(d)) => .Err(d.clone()), .Err(e) => fail e }
+    match sent { .Ok(.Ok(x)) => if field(x.body, "status") == "" { .Err(failed("the relay did not answer, so it is not known whether it took this reply; check with get_reply before you reply again")) } else { .Ok(x.body.clone()) }, .Ok(.Err(d)) => .Err(d.clone()), .Err(e) => fail e }
 }
 
 fn get_reply_tool(c: Caller, args: std.json.Value) -> Done needs { Work } fails { ToolError } {
@@ -350,14 +385,14 @@ fn send_ask(c: Caller, a: Ask, keyed: bool) -> Result<Answer, Done> needs { Net 
     let key = ""
     if keyed { key = std.enc.hex_str(std.sys.Random.bytes(16) catch { e => fail .UseGo }) }
     let body = ask_body(a, key)
-    let sent = try relay_call(c, "POST", "/v1/send", body, API_TIMEOUT_MS)
+    let sent = named(try relay_call(c, "POST", "/v1/send", body, API_TIMEOUT_MS))
     let unsure = keyed && sent is .Err(.Lost)
     if unsure {
         // The relay may have taken it. The same key returns that request, if
         // the relay that answers now still knows about keys.
         let still = try capable(c, "idempotency_key")
         if !(still is .Ok(.Ok(true))) { return .Err(failed("the relay did not answer, so $ASK_UNSURE")) }
-        sent = try relay_call(c, "POST", "/v1/send", body, API_TIMEOUT_MS)
+        sent = named(try relay_call(c, "POST", "/v1/send", body, API_TIMEOUT_MS))
         if sent is .Err(.Unsent) { return .Err(failed("the relay stopped answering, so $ASK_UNSURE")) }
     }
     match move sent {
@@ -381,7 +416,7 @@ fn await_ask(c: Caller, sent: std.json.Value, wait: i64, look: bool) -> Result<s
     if !look || field(node(sent, "target"), "signed_out_site") != "" { return .Ok(sent_state(sent)) }
     let id = field(sent, "id")
     match try relay_call(c, "GET", "/v1/requests/${path_id(id)}?wait=$wait", "", API_TIMEOUT_MS + 25_000) {
-        .Ok(g) => .Ok(g.body.clone()),
+        .Ok(g) => if readable(g.body) { .Ok(g.body.clone()) } else { .Err(failed("$UNREADABLE. The relay took the ask as request $id; check it with get_reply, and do not send it again.")) },
         .Err(e) => .Err(failed("${call_error_text(e)}. The relay took the ask as request $id; check it with get_reply, and do not send it again.")),
     }
 }

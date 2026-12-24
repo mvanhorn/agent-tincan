@@ -90,6 +90,7 @@ jobs:
           CGO_ENABLED=0 go test -c -o pair/testrelay ./internal/testrelay
           VERSION=${{ steps.version.outputs.version }} contract/run.sh "$PWD/pair/tincan"
           python3 blood/native_check.py pair/tincan pair/tincan-go pair/testrelay
+          python3 blood/trouble_check.py pair/tincan pair/tincan-go pair/testrelay
       - uses: actions/upload-artifact@v4
         with:
           name: tincan-blood_${{ matrix.platform }}

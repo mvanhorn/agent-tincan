@@ -144,17 +144,58 @@ fn ack_body(replies: std.json.Value, pings: bool) -> str {
     "{\"ids\":${if ids.is_empty() { "null" } else { "[${std.text.join(ids, ",")}]" }}${if acks.is_empty() { "" } else { ",\"acks\":[${std.text.join(acks, ",")}]" }}}"
 }
 
+/// How long a reply marked read is remembered, which is longer than any look
+/// that began before that can take.
+const SHOWN_KEEP_NS: u64 = 300_000_000_000
+
+/// `body`, from a look that began at `since`, without the replies another call
+/// here is showing or marked read after that. The keys of those left, which are
+/// now this call's to show, come with it.
+fn take_shown(c: Caller, body: std.json.Value, since: u64) -> (std.json.Value, Vec<str>) {
+    let kept: Vec<str> = []
+    let keys: Vec<str> = []
+    let list = node(body, "replies")
+    c.shown.with { mut shown =>
+        for i in 0..items(body, "replies") {
+            let .Some(r) = list.at_view(i) else { continue }
+            let key = "${field(node(r, "request"), "id")}#${num(node(r, "reply"), "generation")}"
+            // A relay may name one twice in one answer, and Go shows both.
+            let hide = if keys.contains(key) { false } else if (try shown.get(key)) is .Ok(at) { at == 0 || at > since } else { false }
+            if hide { continue }
+            let _ = shown.insert(key.clone(), 0)
+            keys.push(key)
+            kept.push(std.json.encode(r))
+        }
+    }
+    if kept.len() == items(body, "replies") { return (body.clone(), keys) }
+    let m = members(body)
+    put_member(mut m, "replies", "[${std.text.join(kept, ",")}]")
+    (json_value(object(m)), keys)
+}
+
+/// Ends the showing of replies. Those not marked read may show again at once.
+fn drop_shown(c: Caller, keys: Vec<str>, read: bool) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    c.shown.with { mut shown =>
+        for k in keys { if read { let _ = shown.insert(k.clone(), now) } else { let _ = shown.remove(k) } }
+        for (k, at) in shown.entries() { if at != 0 && now - at > SHOWN_KEEP_NS { let _ = shown.remove(k) } }
+    }
+}
+
 /// The check_inbox tool. Its replies are marked read by the caller, once the
 /// app has the result.
 fn inbox_tool(c: Caller, args: std.json.Value) -> Done needs { Work } fails { ToolError } {
     let wait = clamp_wait(num(args, "wait_seconds"))
+    let since = std.sys.Clock.now()
     let a = match first(c, "GET", "/v1/poll?hold=$wait&replies=take&task_host=1", "", API_TIMEOUT_MS + 25_000)? {
         .Ok(x) => x,
         .Err(d) => return d.clone(),
     }
-    let d = take_inbox(c, a.body, "check_inbox")
+    let (body, shown) = take_shown(c, a.body, since)
+    let d = take_inbox(c, body, "check_inbox")
     fetch_shown(c, mut d)
-    d.acks = ack_body(node(a.body, "replies"), true)
+    d.acks = ack_body(node(body, "replies"), true)
+    d.shown = shown
     d.held = c.held.with { mut h => h.clone() }
     d
 }

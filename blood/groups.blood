@@ -98,7 +98,7 @@ fn send_group(c: Caller, a: Ask, targets: Vec<str>, paths: Vec<str>) -> Group ne
             one.to = to.clone()
             one.group = g.id.clone()
             one.files = files.clone()
-            match try relay_call(c, "POST", "/v1/send", ask_body(one, ""), API_TIMEOUT_MS) {
+            match named(try relay_call(c, "POST", "/v1/send", ask_body(one, ""), API_TIMEOUT_MS)) {
                 .Ok(r) => {
                     sent = true
                     let id = field(r.body, "id")
@@ -157,7 +157,7 @@ fn wait_group(c: Caller, g: Group, wait: i64) -> Group needs { Work } {
     for i in 0..got.len() {
         if got[i] is .Some(r) {
             match r {
-                .Ok(a) => { out.members[i].res = a.body.clone(); out.members[i].problem = "" },
+                .Ok(a) => { if readable(a.body) { out.members[i].res = a.body.clone(); out.members[i].problem = "" } else { out.members[i].problem = UNREADABLE } },
                 .Err(e) => { out.members[i].problem = call_error_text(e) },
             }
         }

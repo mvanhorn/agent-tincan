@@ -81,14 +81,21 @@ fn wake_notice(pending: Vec<Item>, replies: Vec<ReplyItem>, queued: i64, urgent_
     let urgent: i64 = 0
     for p in pending {
         if p.urgent { urgent += 1 }
-        if safe_name(p.from, "-") && !names.contains(p.from) { names.push(p.from.clone()) }
+        if agent_name(p.from) && !names.contains(p.from) { names.push(p.from.clone()) }
     }
-    for r in replies { if safe_name(r.to, "-") && !names.contains(r.to) { names.push(r.to.clone()) } }
+    for r in replies { if agent_name(r.to) && !names.contains(r.to) { names.push(r.to.clone()) } }
     urgent = std.num.max(urgent, urgent_total)
     let count = queued + replies.len().to_i64()
     let who = if names.is_empty() { "" } else { " from ${std.text.join(names, ", ")}" }
     let head = if urgent > 0 { "$urgent urgent ${plural(urgent, "request", "requests")} waiting. " } else { "" }
     "$head$count Agent Tincan ${plural(count, "item", "items")} waiting$who. If tools are deferred, use ToolSearch with select:mcp__agent-tincan__check_inbox,mcp__agent-tincan__reply. Call check_inbox to take ${plural(count, "it", "them")}, then use the reply tool for each request."
+}
+
+/// Whether `s` is a name the relay gives agents.
+fn agent_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 32 || s.byte(0) == '-' { return false }
+    for c in std.bytes.of_str(s) { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false } }
+    true
 }
 
 /// How a delivery went. Wanting the lock and finding it held is not a try.

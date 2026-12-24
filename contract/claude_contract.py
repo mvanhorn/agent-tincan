@@ -219,14 +219,15 @@ def Q(id, sender="ann", rev=1, **k): return {"id": id, "from": sender, "kind": "
 def A(id, generation=1, to="bob"): return {"request": {"id": id, "to": to, "from": "muse", "kind": "ask", "body": "x"}, "status": "answered", **({"reply": {"generation": generation, "body": "y"}} if generation is not None else {})}
 def scripted(b, looks, **window):
     "Gives one window `looks` and returns, for each, the turns it started and the record after it."
-    out, last, over = [], [0], threading.Event(); end = threading.Event(); todo = iter(looks); w = None
+    out, last, over = [], [0], threading.Event(); end = threading.Event(); todo = iter(looks); w = None; met = threading.Event()
     def note():
         time.sleep(.08); n = len(w.turns); out.append([w.turns[last[0]:n], record(w.home)]); last[0] = n
     def script(method, path, body):
         J = lambda code, v: (code, [("Content-Type", "application/json")], json.dumps(v).encode())
         if "/v1/poll" in path:
             if end.is_set(): over.wait(60); return J(200, W())
-            until(lambda: w is not None); note(); look = next(todo, None)
+            # Only one thread may read the window's answers, and hello does first.
+            met.wait(60); note(); look = next(todo, None)
             if look is None: end.set(); over.wait(60); return J(200, W())
             if callable(look): look = look(w)
             return look if isinstance(look, tuple) else J(200, look)
@@ -235,7 +236,7 @@ def scripted(b, looks, **window):
         if path == "/v1/send": return J(200, {"id": "aaaaaaaaaaaaaaaaaaaa", "to": "bob", "from": "muse", "kind": "ask"})
         if path == "/v1/capabilities": return J(200, {})
         return J(200, {"request": {"id": "x"}, "status": "queued"} if "wait=" in path else {})
-    w = Window(b, "", script=script, **window); w.hello(); done = end.wait(60)
+    w = Window(b, "", script=script, **window); w.hello(); met.set(); done = end.wait(60)
     calls = [[c[0], c[1], c[2]] for c in w.front.calls if not re.search("/self/|/whoami", c[1])]; polls = len(w.front.seen("/v1/poll"))
     if done: time.sleep(.3)
     extra = [len(w.front.seen("/v1/poll")) - polls]; w.p.stdin.close(); code = w.p.wait(15); over.set()

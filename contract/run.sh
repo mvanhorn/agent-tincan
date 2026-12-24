@@ -13,12 +13,20 @@ trap 'rm -rf "$tmp"' EXIT
 CGO_ENABLED=0 go build -ldflags "-X main.Version=${VERSION:-0.0.1-dev}" -o "$tmp/tincan-go" ./cmd/tincan
 CGO_ENABLED=0 go test -c -o "$tmp/testrelay" ./internal/testrelay
 
-suites() { # PROGRAM, then a command to run for each suite
-	python3 contract/hook_contract.py "$tmp/tincan-go" "$1" >"$tmp/hook.log" 2>&1 || "$2" hook
-	python3 contract/cli_contract.py "$tmp/tincan-go" "$1" "$tmp/testrelay" >"$tmp/cli.log" 2>&1 || "$2" cli
-	python3 contract/render_contract.py "$tmp/tincan-go" "$1" >"$tmp/render.log" 2>&1 || "$2" render
-	python3 contract/mcp_contract.py "$tmp/tincan-go" "$1" "$tmp/testrelay" >"$tmp/mcp.log" 2>&1 || "$2" mcp
-	python3 contract/claude_contract.py "$tmp/tincan-go" "$1" "$tmp/testrelay" >"$tmp/claude.log" 2>&1 || "$2" claude
+suites() { # PROGRAM, then a command to run for each suite that fails
+	# Each has relays, homes and logs of its own, so they run side by side.
+	for s in hook cli render mcp claude; do
+		(
+			code=0
+			python3 "contract/${s}_contract.py" "$tmp/tincan-go" "$1" "$tmp/testrelay" >"$tmp/$s.log" 2>&1 || code=$?
+			echo "$code" >"$tmp/$s.code"
+		) &
+	done
+	wait
+	for s in hook cli render mcp claude; do
+		[ "$(cat "$tmp/$s.code")" = 0 ] || "$2" "$s"
+		rm "$tmp/$s.code"
+	done
 }
 failed=
 differs() { failed="$failed $1"; }

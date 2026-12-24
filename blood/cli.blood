@@ -109,9 +109,10 @@ struct End { code: u8, error: str }
 fn ok() -> End { End { code: 0, error: "" } }
 fn oops(d: Done) -> End { End { code: 1, error: d.text.clone() } }
 
-/// Whether standard output is a terminal.
-fn to_terminal() -> bool needs { std.sys.Fs } {
-    let fd = std.os.from_raw(1)
+/// Whether what this program was given as `raw` is a terminal: 1 is standard
+/// output and 2 standard error.
+fn to_terminal(raw: i32) -> bool needs { std.sys.Fs } {
+    let fd = std.os.from_raw(raw)
     let st = try std.sys.Fs.stat_fd(fd)
     let _ = std.os.into_raw(move fd)
     if st is .Ok(s) { s.mode.to_u64() / 4096 == 2 } else { false }
@@ -120,17 +121,23 @@ fn to_terminal() -> bool needs { std.sys.Fs } {
 /// Prints a command's text. On a terminal teammates' text is data, so what
 /// could drive the terminal is left out. Anything else gets it as it is.
 fn say(text: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
-    let shown = text.clone()
-    if to_terminal() {
-        let lines: Vec<str> = []
-        for line in text.split("\n") {
-            let parts: Vec<str> = []
-            for p in line.split("\t") { parts.push(terminal_safe(p)) }
-            lines.push(std.text.join(parts, "\t"))
-        }
-        shown = std.text.join(lines, "\n")
+    say_raw(std.bytes.of_str(if to_terminal(1) { plain_lines(text) } else { text.clone() }))
+}
+
+/// `text` with nothing in it that could drive a terminal.
+fn plain_lines(text: str) -> str {
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        let parts: Vec<str> = []
+        for p in line.split("\t") { parts.push(terminal_safe(p)) }
+        lines.push(std.text.join(parts, "\t"))
     }
-    say_raw(std.bytes.of_str(shown))
+    std.text.join(lines, "\n")
+}
+
+/// Prints a line to standard error, which can quote the relay, as `say` does.
+fn complain(text: str) needs { std.sys.Stdio, std.sys.Fs } {
+    std.sys.Stdio.eprintln(if to_terminal(2) { plain_lines(text) } else { text.clone() })
 }
 
 /// Prints what is written for a program or a file. The program ends when it
@@ -216,9 +223,9 @@ fn command(args: Vec<str>, mut tried: bool) -> Option<u8> needs { Work, std.sys.
     let .Ok(end) = r else { return .None }
     if names_held(name, g) {
         let line = held_text(held, std.sys.Clock.wall().ns)
-        if line != "" { std.sys.Stdio.eprintln(line[0..line.len() - 1]) }
+        if line != "" { complain(line[0..line.len() - 1].clone()) }
     }
-    if end.error != "" { std.sys.Stdio.eprintln("tincan: ${end.error}") }
+    if end.error != "" { complain("tincan: ${end.error}") }
     .Some(end.code)
 }
 
@@ -332,7 +339,7 @@ fn ask_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
     let then = value(g, "then")
     let paths = attached(g)
     if !label_ok(value(g, "project"), true, MAX_PROJECT) || !source_ok(source) || (source != "" && (notify || timed)) { fail .UseGo }
-    let targets = group_targets(g.pos[0].split(","), "")
+    let targets = group_targets(g.pos[0].split(","), if g.pos[0].contains(",") { c.config.agent } else { "" })
     if targets.is_empty() { fail .UseGo }
     if then != "" && (g.pos.len() != 3 || g.pos[0].contains(",") || notify || !paths.is_empty() || group_targets([then.clone()], "").is_empty()) { fail .UseGo }
     if timed && (targets.len() > 1 || notify || value(g, "about") != "" || value(g, "parent") != "" || !paths.is_empty() || value(g, "project") != "" || then != "") { fail .UseGo }
@@ -559,7 +566,7 @@ fn inbox_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } 
     }
     // Only what was printed counts as read.
     if ack_replies(c, ack_body(node(body, "replies"), false)) is .Some(e) {
-        std.sys.Stdio.eprintln("tincan inbox: could not mark replies read (they may show again): ${call_error_text(e)}")
+        complain("tincan inbox: could not mark replies read (they may show again): ${call_error_text(e)}")
     }
     retry_pongs(c, pongs, "inbox")
     ok()
@@ -655,8 +662,12 @@ fn wait_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
     let pause: i64 = SECOND
     loop {
         let got = try relay_call(c, "GET", "/v1/poll?hold=25&replies=keep&task_host=1", "", API_TIMEOUT_MS + 25_000)
+        if got is .Ok(a) { if !readable(a.body) { got = .Err(.Lost) } }
         if got is .Ok(a) {
             let body = a.body.clone()
+            // The limit is for the wait. What it brought is claimed and printed
+            // however long that takes, or it would be lost.
+            if holds_news(body) { c.until.store(0, .Release) }
             let (lost, trouble) = clear_pings(c, body, "wait")
             let replies = reply_list(body).len().to_i64()
             let requests = false
@@ -677,6 +688,13 @@ fn wait_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
         if time_left(c, 1) == 0 { return End { code: 1, error: TIME_UP } }
         pause = std.num.min(pause * 2, 30 * SECOND)
     }
+}
+
+/// Whether a poll brought anything but pings.
+fn holds_news(body: std.json.Value) -> bool {
+    let list = node(body, "requests")
+    for i in 0..items(body, "requests") { if list.at_view(i) is .Some(r) { if !ping_kind(r) { return true } } }
+    !reply_list(body).is_empty()
 }
 
 /// Prints what ended a wait: the requests, claimed, and how many replies there
@@ -752,7 +770,7 @@ fn ping_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
         let res = match try relay_call(c, "GET", path, "", API_TIMEOUT_MS + 25_000) {
             .Ok(x) => x.body.clone(),
             .Err(e) => {
-                let why = if std.sys.Clock.now() >= c.until { "Get ${quote("${c.base.with { mut b => b.clone() }}$path")}: $TIME_UP" } else { call_error_text(e) }
+                let why = if time_left(c, 1) == 0 { "Get ${quote("${c.base.with { mut b => b.clone() }}$path")}: $TIME_UP" } else { call_error_text(e) }
                 return End { code: 1, error: "ping $to (request $id): $why" }
             },
         }
@@ -813,7 +831,7 @@ fn hook_peek(c: Caller) -> str needs { Net } {
     let a = match try raw_call(c, "GET", "/v1/poll?peek=1&hold=0&replies=keep", .None, "", HOOK_TIMEOUT_MS, MAX_RESPONSE) {
         .Ok(x) => if x.status == 204 { std.json.Value.Null } else { std.json.Value.parse_bytes(x.body) catch { std.json.Bad { .. } => return HOOK_GO } },
         .Err(e) => {
-            if std.sys.Clock.now() < c.until { return HOOK_GO }
+            if time_left(c, 1) > 0 { return HOOK_GO }
             std.sys.Stdio.eprintln("tincan hook claude-code: the relay at ${c.config.relay} did not answer in time")
             return ""
         },

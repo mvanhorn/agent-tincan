@@ -89,7 +89,7 @@ fn read_config(path: str, over: str) -> Config needs { std.sys.Fs, std.sys.Clock
         c.agent = field(v, "agent")
         c.key = field(v, "relay_key")
         c.urls = texts(v, "relay_urls")
-        let learned = if (try std.time.parse_rfc3339(field(v, "relay_info_at"))) is .Ok(t) { t.ns } else { 0 }
+        let learned = moment(field(v, "relay_info_at")) ?? 0
         c.stale = !c.fixed && (c.key == "" || std.sys.Clock.wall().ns - learned > RELAY_INFO_NS)
     }
     if c.fixed { c.relay = over.clone() }

@@ -54,9 +54,10 @@ fn read_zone(data: [u8]) -> Option<Zone> {
     .Some(z)
 }
 
-/// The years a date is written in, 1 to 9999, as Unix seconds. Nanoseconds in 64
-/// bits hold only 1677 to 2262, and the relay takes due dates outside that.
-fn within(t: i64) -> i64 { std.num.min(std.num.max(t, -62_135_596_800 + 172_800), 253_402_300_799 - 172_800) }
+/// `t`, kept to the years a date is written in, 1 to 9999, and a week around
+/// them for zones. Nanoseconds in 64 bits hold only 1677 to 2262, and the relay
+/// takes due dates outside that.
+fn within(t: i64) -> i64 { std.num.min(std.num.max(t, -62_135_596_800 - 604_800), 253_402_300_799 + 604_800) }
 
 /// The UTC day `t` falls on, counted from 1970-01-01.
 fn day_of(t: i64) -> i64 { (t - (t % 86400 + 86400) % 86400) / 86400 }

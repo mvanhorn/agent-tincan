@@ -32,10 +32,10 @@ fn hook_line(w: std.json.Value, now_ns: i64) -> str fails { NeedsGo } {
         for i in 0..pending.len() {
             let .Some(p) = pending.at_view(i) else { continue }
             if field(p, "kind") == "ping" { continue }
-            let at = std.time.parse_rfc3339(field(p, "created_at")) catch { std.Malformed { .. } => continue }
-            // Go leaves the year 1 as its "no time"; it is outside Timestamp.
-            let older = if oldest is .Some(o) { at.ns < o } else { true }
-            if older { oldest = .Some(at.ns) }
+            // Go leaves the year 1 as its "no time", which is not a moment.
+            let .Some(at) = moment(field(p, "created_at")) else { continue }
+            let older = if oldest is .Some(o) { at < o } else { true }
+            if older { oldest = .Some(at) }
         }
     }
     let replies = int_at(w, "waiting")? - queued

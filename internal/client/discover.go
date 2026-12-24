@@ -223,7 +223,7 @@ func (r *Relay) follow(ctx context.Context, old string) bool {
 	r.baseMu.Unlock()
 	msg := fmt.Sprintf("tincan: the relay moved from %s to %s (listed %d peers via %s)", old, found, listed, source)
 	if r.configFile != "" {
-		if err := updateSavedRelay(r.configFile, old, found); err != nil {
+		if err := r.updateSavedRelay(old, found); err != nil {
 			msg += fmt.Sprintf("; could not update %s yet: %v", r.configFile, err)
 			go r.retrySave(old, found)
 		} else {
@@ -952,7 +952,7 @@ func (r *Relay) retrySave(old, found string) {
 		if r.Base() != found {
 			return
 		}
-		if err := updateSavedRelay(r.configFile, old, found); err != nil {
+		if err := r.updateSavedRelay(old, found); err != nil {
 			continue
 		}
 		// updateSavedRelay leaves a file another writer changed meanwhile.
@@ -971,9 +971,10 @@ func (r *Relay) retrySave(old, found string) {
 }
 
 // updateSavedRelay rewrites the relay URL in the config file at path, but
-// only while it still says old, so a config someone changed meanwhile is
+// only while it still says old and, when agent and key are known, names that
+// agent and no other relay's key, so a config someone changed meanwhile is
 // kept.
-func updateSavedRelay(path, old, found string) error {
+func updateSavedRelay(path, old, found, agent, key string) error {
 	unlock, err := lockConfig(path)
 	if err != nil {
 		return err
@@ -983,11 +984,24 @@ func updateSavedRelay(path, old, found string) error {
 	if err != nil {
 		return err
 	}
-	if strings.TrimRight(c.Relay, "/") != old {
+	if strings.TrimRight(c.Relay, "/") != old || !savedFor(c, agent, key) {
 		return nil
 	}
 	c.Relay = found
 	return SaveConfigTo(path, c)
+}
+
+func (r *Relay) updateSavedRelay(old, found string) error {
+	r.findMu.Lock()
+	key := r.key
+	r.findMu.Unlock()
+	return updateSavedRelay(r.configFile, old, found, r.agent, key)
+}
+
+// savedFor reports whether a saved config still belongs to agent and to the
+// relay with key. Either may be unknown, and so match anything.
+func savedFor(c Config, agent, key string) bool {
+	return (agent == "" || c.Agent == agent) && (key == "" || c.RelayKey == "" || c.RelayKey == key)
 }
 
 // loadSavedConfig reads the config file at path without environment
@@ -1020,10 +1034,12 @@ func LearnRelayKey(ctx context.Context, r *Relay) {
 		RelayKey  string   `json:"relay_key"`
 		RelayURLs []string `json:"relay_urls"`
 	}
-	if r.callOnce(ctx, r.api, "GET", "/v1/whoami", nil, &out) != nil || out.RelayKey == "" {
+	asked := r.Base()
+	if r.callOnce(ctx, r.api, "GET", "/v1/whoami", nil, &out) != nil || out.RelayKey == "" || r.Base() != asked {
 		return
 	}
 	r.findMu.Lock()
+	before := r.key
 	r.key, r.known = out.RelayKey, out.RelayURLs
 	r.findMu.Unlock()
 	if r.configFile == "" {
@@ -1035,7 +1051,7 @@ func LearnRelayKey(ctx context.Context, r *Relay) {
 	}
 	defer unlock()
 	c, err := loadSavedConfig(r.configFile)
-	if err != nil || strings.TrimRight(c.Relay, "/") != r.Base() {
+	if err != nil || strings.TrimRight(c.Relay, "/") != asked || !savedFor(c, r.agent, before) {
 		return
 	}
 	c.RelayKey, c.RelayURLs, c.RelayInfoAt = out.RelayKey, out.RelayURLs, time.Now().UTC()
