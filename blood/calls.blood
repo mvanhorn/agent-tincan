@@ -67,6 +67,22 @@ fn args_ok(args: std.json.Value, names: [str], kinds: [ArgKind], required: u64) 
     seen == args.len()
 }
 
+/// `args` with each number that is whole written as one: 1.0 and 1e0 are 1 to
+/// Go too, and a call must not go to another program for how it is written.
+fn whole_numbers(args: std.json.Value) -> std.json.Value {
+    let m = members(args)
+    let changed = false
+    for i in 0..m.len() {
+        let .Some(x) = args.get_view(m[i].0) else { continue }
+        if x.as_i64() is .Some(_) { continue }
+        let .Some(f) = x.as_f64() else { continue }
+        if f != f.floor() || f > 9007199254740992.0 || f < -9007199254740992.0 { continue }
+        m[i] = (m[i].0.clone(), "${f.to_i64()}")
+        changed = true
+    }
+    if changed { json_value(object(m)) } else { args.clone() }
+}
+
 fn all_text(v: std.json.Value) -> bool {
     if !v.is_array() { return false }
     for i in 0..v.len() { if v.at_view(i) is .Some(x) { if !x.is_str() { return false } } }
@@ -144,7 +160,9 @@ fn clamp_wait(n: i64) -> i64 {
 /// be reached, since it can look for a moved one, or does not know this
 /// machine, since Go explains how to rejoin.
 fn first(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> Result<Answer, Done> needs { Net } fails { ToolError } {
-    first_of(c, method, try relay_call(c, method, path, body, timeout_ms))?
+    let r = try relay_call(c, method, path, body, timeout_ms)
+    if r is .Ok(a) { if path.starts_with(TAKE) && !takeable(a.body) { return .Err(failed(UNREADABLE)) } }
+    first_of(c, method, r)?
 }
 
 fn first_of(c: Caller, method: str, r: Result<Answer, CallError>) -> Result<Answer, Done> fails { ToolError } {
@@ -157,11 +175,12 @@ fn first_of(c: Caller, method: str, r: Result<Answer, CallError>) -> Result<Answ
             d.held = held.clone()
             .Err(d)
         },
-        .Err(.Lost) if method != "GET" => .Err(failed("the relay did not answer, so it is not known whether it did this; look before you try again")),
+        .Err(.Lost) if method != "GET" => .Err(failed(UNSURE)),
         .Err(e) => .Err(failed(call_error_text(e))),
     }
 }
 
+const UNSURE: str = "the relay did not answer, so it is not known whether it did this; look before you try again"
 const UNREADABLE: str = "the relay's answer could not be read, so nothing in it was claimed or marked read"
 
 /// Whether the messages in a relay's answer have the text they should. One that
@@ -175,6 +194,25 @@ fn readable(v: std.json.Value) -> bool {
         }
     }
     request_ok(node(v, "request")) && reply_ok(node(v, "reply"))
+}
+
+/// How a look at the inbox starts that takes what it finds.
+const TAKE: str = "/v1/poll?hold="
+
+/// Whether all that a look at the inbox found can be shown and marked: each
+/// request with its id and text, each reply with the request it is for.
+fn takeable(v: std.json.Value) -> bool {
+    if !readable(v) { return false }
+    for key in ["requests", "replies"] {
+        let list = node(v, key)
+        for i in 0..items(v, key) {
+            let .Some(x) = list.at_view(i) else { return false }
+            let req = if key == "requests" { x.to_owned() } else { node(x, "request") }
+            if field(req, "id") == "" { return false }
+            if key == "requests" { if req.get_view("body") is .None { return false } }
+        }
+    }
+    true
 }
 
 /// Whether `v` is absent or a request with an id, whose body is text.
@@ -191,6 +229,12 @@ fn reply_ok(v: std.json.Value) -> bool {
     let text = if v.get_view("body") is .Some(b) { b.as_str() is .Some(_) } else { false }
     let counted = if v.get_view("generation") is .Some(g) { (g.as_i64() ?? -1) >= 0 } else { true }
     text && counted
+}
+
+/// `r`, unless what the relay made has no number, at `key` in its answer.
+fn numbered(r: Result<std.json.Value, Done>, key: str) -> Result<std.json.Value, Done> {
+    if r is .Ok(v) { if num(if key == "" { v.clone() } else { node(v, key) }, "id") <= 0 { return .Err(failed(UNSURE)) } }
+    r.clone()
 }
 
 /// `r`, unless it says the relay took something without naming it. Whatever

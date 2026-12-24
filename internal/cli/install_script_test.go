@@ -320,6 +320,9 @@ func TestInstallScriptInstallsThePair(t *testing.T) {
 			} else if _, ok := tc.before["tincan-go"]; ok {
 				want["tincan-go"] = string(f.binary)
 			}
+			for name, body := range tc.before {
+				want[name+".previous"] = body
+			}
 			assertPrograms(t, dir, want)
 			if !strings.Contains(out, tc.says) {
 				t.Errorf("output lacks %q:\n%s", tc.says, out)
@@ -342,6 +345,37 @@ func TestInstallScriptBadBloodChecksumAborts(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
 		t.Errorf("install dir not empty after abort: %v", entries)
+	}
+}
+
+// When only one of the pair can be replaced, both stay as they were.
+func TestInstallScriptPutsBothInPlaceOrNeither(t *testing.T) {
+	f := newFakeRelease(t, "v9.9.9", "9.9.9")
+	f.addBlood(t, "echo 9.9.9")
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	mv, err := exec.LookPath("mv")
+	if err != nil {
+		t.Skip(err)
+	}
+	dir, bin := t.TempDir(), t.TempDir()
+	shim := "#!/bin/sh\ncase \"$3\" in */tincan) exit 1 ;; esac\nexec " + mv + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "mv"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"tincan", "tincan-go"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("old "+name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, out, err := runInstallScript(t, srv, "TINCAN_INSTALL_DIR="+dir, "PATH="+bin+":"+os.Getenv("PATH"))
+	if err == nil || !strings.Contains(out, "Nothing was installed") {
+		t.Fatalf("err = %v:\n%s", err, out)
+	}
+	for _, name := range []string{"tincan", "tincan-go"} {
+		if got, _ := os.ReadFile(filepath.Join(dir, name)); string(got) != "old "+name {
+			t.Errorf("%s = %q", name, got)
+		}
 	}
 }
 

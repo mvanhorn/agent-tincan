@@ -177,9 +177,9 @@ fn on_relay_host() -> bool needs { std.sys.Env, std.sys.Fs } {
     std.sys.Fs.exists("${parent_dir(parent_dir(p))}/tincan-relay/admin.sock") ?? false
 }
 
-/// Runs a command, or returns `.None` when Go must. `tried` is set when Go need
-/// not wait for the relay again.
-fn command(args: Vec<str>, mut tried: bool) -> Option<u8> needs { Work, std.sys.Env, std.sys.FsSys } {
+/// Runs a command, or returns `.None` when Go must. `h` is what
+/// Go must know when this had begun.
+fn command(args: Vec<str>, mut h: Handover) -> Option<u8> needs { Work, std.sys.Env, std.sys.FsSys } {
     // --config and --agent may come before the command.
     let i: u64 = 0
     while i < args.len() && args[i].starts_with("-") {
@@ -215,13 +215,17 @@ fn command(args: Vec<str>, mut tried: bool) -> Option<u8> needs { Work, std.sys.
     }
     let hook = name == "hook claude-code"
     let c = new_caller(config, if hook || over != "" { "" } else { env_or("TINCAN_SESSION") }, if hook { project_label(repo_name(working_dir())) } else { "" }, until)
-    if over == "" { c.hint = c.config.relay.clone() }
+    if hook { c.hint = "<relay url>" } else if over == "" { c.hint = c.config.relay.clone() }
     if config.stale && !hook { learn_relay(c) }
     let r = if hook { hook_command(c, g) } else { try run_command(c, name, g) }
     // Go would start its time again.
     if r is .Err(.UseGo) && !hook && time_left(c, 1) == 0 { r = .Ok(End { code: 1, error: TIME_UP }) }
     let held = c.held.with { mut h => h.clone() }
-    tried = c.tried.load(.Acquire)
+    if r is .Err(_) {
+        // The relay may have moved and another process have found it.
+        let _ = follow_config(c)
+        h = Handover { tried: c.tried.load(.Acquire), bound: bound_to(c), left: if until == 0 { 0 } else { std.num.max(1, time_left(c, HOOK_TIMEOUT_MS * 1_000_000)) } }
+    }
     close_caller(move c)
     let .Ok(end) = r else { return .None }
     if names_held(name, g) {
@@ -665,7 +669,7 @@ fn wait_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
     let pause: i64 = SECOND
     loop {
         let got = try relay_call(c, "GET", "/v1/poll?hold=25&replies=keep&task_host=1", "", API_TIMEOUT_MS + 25_000)
-        if got is .Ok(a) { if !readable(a.body) { got = .Err(.Lost) } }
+        if got is .Ok(a) { if !takeable(a.body) { got = .Err(.Lost) } }
         if got is .Ok(a) {
             let body = a.body.clone()
             // The limit is for the wait. What it brought is claimed and printed
@@ -817,9 +821,8 @@ fn save_as(path: str, data: [u8]) -> str needs { std.sys.Fs, std.sys.Random } fa
 const NO_TASKS: str = "Agent Tincan: visible tasks could not load. Try list_tasks or tincan tasks."
 
 /// `hook claude-code`: one look at the relay, which takes nothing, and with
-/// --tasks one at the task list beside it, both within HOOK_TIMEOUT_MS. Any
-/// failure but a timeout goes to Go, so a moved relay is still found and
-/// errors read the same. A timeout does not: the hook has used its time.
+/// --tasks one at the task list beside it, both within HOOK_TIMEOUT_MS. A relay
+/// that cannot be reached is Go's to find, in the time that is left.
 fn hook_command(c: Caller, g: Given) -> Result<End, ToolError> needs { Work } {
     let tasks = on(g, "tasks")
     let both = std.tasks.par_map([false, true], { is_tasks =>
@@ -837,8 +840,8 @@ fn hook_peek(c: Caller) -> str needs { Net } {
     let a = match try raw_call(c, "GET", "/v1/poll?peek=1&hold=0&replies=keep", .None, "", HOOK_TIMEOUT_MS, MAX_RESPONSE) {
         .Ok(x) => if x.status == 204 { std.json.Value.Null } else { std.json.Value.parse_bytes(x.body) catch { std.json.Bad { .. } => return HOOK_GO } },
         .Err(e) => {
-            if time_left(c, 1) > 0 { return HOOK_GO }
-            complain("tincan hook claude-code: the relay at ${c.config.relay} did not answer in time")
+            if e is .Unsent && time_left(c, 1) > 0 { return HOOK_GO }
+            complain("tincan hook claude-code: ${match e { .Refused { code, message, .. } => refusal_text(c, code, message), .TooLarge => call_error_text(e), _ => "the relay at ${c.config.relay} did not answer in time" }}")
             return ""
         },
     }

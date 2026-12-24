@@ -70,7 +70,7 @@ const CONNECT_RETRY_MS: [u64; 4] = [1000, 2000, 4000, 8000]
 const CONNECT_MS: u64 = 5000
 
 /// Makes one relay call with a JSON answer. `body` is JSON, "" for none. An
-/// answer with nothing in it, but for a 204 that says so, is none.
+/// answer with nothing in it is none, but for a look's 204 that says so.
 fn relay_call(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> Answer needs { Net } fails { CallError } {
     ask_relay(c, method, path, body, timeout_ms, false)?
 }
@@ -83,9 +83,11 @@ fn tell_relay(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> 
 fn ask_relay(c: Caller, method: str, path: str, body: str, timeout_ms: u64, empty_ok: bool) -> Answer needs { Net } fails { CallError } {
     let r = raw_call(c, method, path, if body == "" { .None } else { .Some(std.bytes.of_str(body)) }, "application/json", timeout_ms, MAX_RESPONSE)?
     let held = r.header("X-Tincan-Held") ?? ""
-    if r.body.len() == 0 && r.status != 204 && !empty_ok { fail .Lost }
+    // What changes something answers with what it made or changed.
+    if r.body.len() == 0 && !empty_ok && (r.status != 204 || method != "GET") { fail .Lost }
     if r.body.len() == 0 { return Answer { body: .Null, held } }
     let v = std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => fail .Lost }
+    if method != "GET" && !empty_ok && !v.is_object() { fail .Lost }
     Answer { body: v, held }
 }
 

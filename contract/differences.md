@@ -35,5 +35,13 @@ The suites in this folder hold everything else equal.
   still answered, with what it claimed. Its replies stay unread.
 - A call the app cancels is answered in Blood's words, and says that something
   may already have been sent. Go prints its HTTP library's error.
-- More than 256 calls at once, or a message over 64 MB, is refused.
+- More than 256 calls at once, or a message over 64 MB, is refused. A session
+  with Content-Length headers is Go's alone and has no such limit.
+- Calls the relay may hold, such as looks at the inbox, run at most 60 at once,
+  so that others always have room.
+- A tool that needs Go gets an error when Go says nothing for two minutes.
+- A look at the inbox with a request or reply that cannot be shown or marked
+  read takes nothing.
+- A command that began in Blood and goes to Go keeps its agent, relay and time
+  limit, whatever the config says by then.
 - A wake notice names only senders whose name could be an agent's.

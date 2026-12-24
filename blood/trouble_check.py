@@ -54,8 +54,8 @@ assert x["result"]["isError"] and "not known" in h.text(x) and len(keys) == 2 an
 for end in ("cancel", "leave", "queued"):
     gate = threading.Event(); h = scripted_host(lambda m, p, b: gate.wait(20) and None if p == "/v1/capabilities" or "/poll" in p else None)
     if end == "queued":
-        for k in range(64): call(h, f"look{k}", "check_inbox")
-        assert until(lambda: len(h.front.seen("/v1/poll")) == 64, 5)
+        for k in range(60): call(h, f"look{k}", "check_inbox")
+        assert until(lambda: len(h.front.seen("/v1/poll")) == 60, 5)
     call(h, "ask", "ask", to="bob", message="stop me", wait_seconds=1)
     if end != "queued": assert until(lambda: h.front.seen("/v1/capabilities"), 5)
     if end == "leave": t = time.time(); assert h.close() == 0 and time.time() - t < 3
@@ -63,7 +63,7 @@ for end in ("cancel", "leave", "queued"):
         h.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "ask"}}); x = h.read(5); assert x["id"] == "ask" and "cancelled" in h.text(x), x
     gate.set(); time.sleep(.5); assert not posts(h), (end, posts(h))
     if end == "cancel": assert "result" in h.tool("list_agents") and h.close() == 0
-    if end == "queued": assert sorted(h.read(5)["id"] for _ in range(64)) == sorted(f"look{k}" for k in range(64)) and h.close() == 0
+    if end == "queued": assert sorted(h.read(5)["id"] for _ in range(60)) == sorted(f"look{k}" for k in range(60)) and h.close() == 0
 
 # A reply is read once the app has it, and not before. An app can have it start with SIGPIPE ignored, so that only the write says the app is gone.
 real = subprocess.Popen; subprocess.Popen = lambda *a, **k: real(*a, **k, restore_signals=False)
@@ -194,6 +194,13 @@ p = shell(no, "wait", "--timeout", "5s"); assert p.returncode == 1 and f"tincan 
 for name, a in (("room_post", dict(room="r", message="m")), ("add_task", dict(title="x"))):
     h = scripted_host(lambda m, p, b: (200, [("Content-Type", "application/json")], b"") if m == "POST" else J(200, {"idempotency_key": True, "tasks": True}) if "capab" in p else None, tasks=True)
     x = h.tool(name, **a); assert "result" in x and x["result"]["isError"] and "not known" in h.text(x) and len([c for c in h.front.calls if c[0] == "POST"]) == 1, (name, x); assert h.close() == 0
+for got in (J(200, {}), J(200, None), (204, [], b"")):
+    h = scripted_host(lambda m, p, b: got if m == "POST" else J(200, {"idempotency_key": True, "tasks": True, "schedules": True}) if "capab" in p else None)
+    for name, a in (("room_post", dict(room="r", message="m")), ("add_task", dict(title="x")), ("ask", dict(to="bob", message="m", at="1h"))): x = h.tool(name, **a); assert "result" in x and x["result"].get("isError") and "not known" in h.text(x), (got, name, x)
+    h.close()
+# A look that cannot show or mark all it found takes nothing.
+for found in ({"requests": [{"id": "a" * 20, "from": "ann", "to": "muse", "kind": "notify"}], "replies": []}, {"requests": [], "replies": [{"reply": {"generation": 1, "body": "b"}}]}):
+    h = scripted_host(lambda m, p, b: J(200, found) if "/poll" in p else None); x = h.tool("check_inbox"); assert x["result"].get("isError") and not [c for c in h.front.calls if c[0] == "POST"], x; h.close()
 h = scripted_host(lambda m, p, b: (200, [], b"") if m == "POST" else None); x = h.tool("cancel", request_id="a" * 20); assert "result" in x and not x["result"].get("isError") and h.close() == 0, x
 for rep in ({"generation": 1}, {"generation": 1, "body": None}, {"generation": "1", "body": "b"}):
     h = scripted_host(lambda m, p, b: J(200, {"requests": [], "replies": [{**one["replies"][0], "reply": rep}]}) if "/poll" in p else None); x = h.tool("check_inbox"); assert x["result"]["isError"] and not posts(h, "/ack"), (rep, x); h.close()
@@ -209,6 +216,69 @@ p = shell(lambda *a: None, "wait", "--timeout", "1.0000001s"); assert p.returnco
 a, b_ = pty.openpty(); front = Front("", lambda m, p, b: J(200, {"requests": [{"id": "a" * 20, "from": "ann", "to": "muse", "kind": "ping", "body": ""}], "replies": []}) if "/poll" in p else J(500, {"error": "bad \x1b]0;title\x07 end"})); f = config(relay=front.url, agent="muse", relay_key="k", relay_info_at=now)
 subprocess.run([install(None), "inbox"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f}, stdin=-3, stdout=-3, stderr=b_); said = os.read(a, 4096); assert b"claim failed" in said and b"\x1b" not in said and b"\x07" not in said, said
 print("ok   a refusal is told by the program that got it")
+
+#: steady
+# What the app says is heard while an answer waits for it to read.
+big = {"requests": [], "replies": [{**one["replies"][0], "reply": {"generation": 1, "body": "z" * 900000}}]}
+h = scripted_host(lambda m, p, b: J(200, big) if "/poll" in p else None); call(h, "slow", "check_inbox"); assert select.select([h.p.stdout], [], [], 5)[0]; time.sleep(.3)
+h.send({"jsonrpc": "2.0", "id": "p", "method": "ping"}); h.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "slow"}}); time.sleep(.3)
+x = [h.read(5)["id"] for _ in range(2)]; time.sleep(.5); assert x == ["slow", "p"] and not posts(h, "/ack"), (x, posts(h, "/ack")); assert h.close() == 0
+h = scripted_host(lambda m, p, b: J(200, big) if "/poll" in p else None); call(h, "slow", "check_inbox"); assert select.select([h.p.stdout], [], [], 5)[0]; h.send({"jsonrpc": "2.0", "id": "p", "method": "ping"}); time.sleep(.3)
+t = time.time(); h.p.send_signal(signal.SIGTERM); assert h.p.wait(5) == 1 and time.time() - t < 2
+
+# The app is gone when a helper's answer cannot be written, too.
+relay = Fake("k"); h = Host(install(gobin), relay.url); h.hello(); h.p.stdout.close(); call(h, 1, "onboard"); assert until(lambda: relay.front.seen("/v1/agents"), 10); time.sleep(1)
+try: call(h, 2, "ask", to="bob", message="x", notify=True)
+except BrokenPipeError: pass
+assert h.p.wait(5) == 1 and not relay.front.seen("/send"), relay.front.calls
+
+# A helper that started something which keeps its input does not hold up the session.
+h = Host(install(None, "exec 3<&0; sleep 20 <&3 & exec sleep 20"), dead); h.hello(); t = time.time(); call(h, 1, "onboard", x="y" * 300000); x = h.read(12); assert x != "<timeout>" and "stopped" in x["error"]["message"] and time.time() - t < 8, x; assert h.close() == 0
+
+# However many looks hang, other calls go on. How a number is written does not choose the program.
+gate = threading.Event(); h = scripted_host(lambda m, p, b: gate.wait(20) and None if "/poll" in p else None)
+for k in range(100): call(h, k, "check_inbox")
+assert until(lambda: len(h.front.seen("/poll")) >= 60, 5)
+for k in range(100): h.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": k}})
+for k in range(100): h.read(5)
+call(h, "after", "list_agents"); x = h.read(3); assert x != "<timeout>" and x["id"] == "after", x; gate.set(); assert h.close() == 0
+h = scripted_host(lambda m, p, b: (time.sleep(.3), J(200, one))[1] if "/poll" in p else J(200, {}) if "/ack" in p else None)
+for k, n in enumerate((1, 1.0)): call(h, k, "check_inbox", wait_seconds=n)
+x = [h.read(5) for _ in range(2)]; assert all("result" in y for y in x) and sum("Request r" in h.text(y) for y in x) == 1 and len(posts(h, "/ack")) == 1 and h.close() == 0, x
+
+# The limit holds in a session Go has, and a stalled look at the relay's key does not hold up the end.
+h = Host(install(gobin), Fake("k").url); h.hello("2099-01-01"); meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": {"name": "x", "version": "1"}, "io.modelcontextprotocol/clientCapabilities": {}}
+for k in range(260): h.send({"jsonrpc": "2.0", "id": f"s{k}", "method": "subscriptions/listen", "params": {"notifications": {"toolsListChanged": True}, "_meta": meta}})
+x = [h.read(10) for _ in range(260)]; assert sum("error" in y for y in x) == 4, x[-1]; h.close()
+gate = threading.Event(); front = Front("", lambda m, p, b: (gate.wait(9), J(200, {}))[1]); f = config(relay=front.url, agent="muse"); h = Host.__new__(Host); h.home, h.framed, h.buf, h.n = tempfile.mkdtemp(), False, b"", 0
+h.p = subprocess.Popen([install(None), "mcp"], env={"HOME": h.home, "PATH": os.environ["PATH"], "TINCAN_CONFIG": f}, stdin=-1, stdout=-1, stderr=-3); h.hello(); assert until(lambda: front.seen("/whoami"), 5); t = time.time(); assert h.close() == 0 and time.time() - t < 1.5, time.time() - t; gate.set()
+print("ok   nothing the app or a helper leaves unread or unanswered holds up a session")
+
+#: handover
+# A command that goes to Go on its way goes there for the same agent and relay.
+other = Fake("other")
+def moved(m, p, b):
+    if p != "/v1/capabilities": return None
+    json.dump({"relay": other.url, "agent": "ann", "relay_key": "other", "relay_info_at": now}, open(f, "w")); front.s.socket.close(); return J(200, {"idempotency_key": True})
+front = Front("", moved); f = config(relay=front.url, agent="muse", relay_key="k", relay_info_at=now)
+p = subprocess.run([install(gobin), "ask", "bob", "private", "--notify"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f}, stdin=-3, capture_output=True, text=True, timeout=60)
+assert p.returncode == 1 and "another agent or relay" in p.stderr and not other.front.seen("/send"), (p, other.front.calls)
+
+# A config Go would read otherwise, or not at all, is Go's.
+for text in ('{"relay":"%s","agent":123}', '{"relay":"%s","Relay":"http://127.0.0.1:2","agent":"muse"}', '{"relay":"http://127.0.0.1:2","relay":"%s","agent":"muse"}', '{"relay":"%s","agent":"muse","relay_urls":[1]}'):
+    front = Fake("k").front; f = config(); open(f, "w").write(text % front.url); p = subprocess.run([install(None), "ask", "bob", "x", "--notify"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f}, stdin=-3, capture_output=True, text=True, timeout=60); assert p.returncode == 99 and not front.calls, (text, p, front.calls)
+# Addresses that are none are not saved, as Go could then not read the config.
+front = Front("", lambda m, p, b: J(200, {"relay_key": "k", "relay_urls": [123]} if "/whoami" in p else {"agents": []})); f = config(relay=front.url, agent="muse"); was = open(f).read()
+subprocess.run([install(None), "agents"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f}, stdin=-3, capture_output=True, timeout=60); assert front.seen("/whoami") and open(f).read() == was, open(f).read()
+
+# The hook looks once, in its time, and says nothing raw to a terminal.
+p = shell(lambda m, p, b: (time.sleep(2), J(500, {"error": "late"}))[1] if "/poll" in p else None, "hook", "claude-code", companion=gobin); assert p.returncode == 0 and "late (HTTP 500)" in p.stderr and len(p.front.seen("/poll")) == 1 and p.took < 3.5, (p, p.took)
+f = config(relay=dead, agent="muse", relay_key="k", relay_info_at=now); exe = install(None, 'echo "$TINCAN_TIME_LEFT_MS" > "$0.left"'); subprocess.run([exe, "hook", "claude-code"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f}, stdin=-3); assert 0 < int(open(exe + "-go.left").read()) <= 3000
+t = time.time(); p = subprocess.run([gobin, "wait", "--timeout", "30s"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f, "TINCAN_TIME_LEFT_MS": "700"}, stdin=-3, capture_output=True, text=True, timeout=60); assert p.returncode == 1 and time.time() - t < 3, p
+for companion in (None, gobin):
+    a, b_ = pty.openpty(); front = Front("", lambda m, p, b: J(500, {"error": "bad \x1b]0;title\x07 end"})); f = config(relay=front.url, agent="muse", relay_key="k", relay_info_at=now)
+    subprocess.run([install(None) if companion is None else gobin, "hook", "claude-code"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f}, stdin=-3, stdout=-3, stderr=b_); said = os.read(a, 4096); assert b"bad" in said and b"\x1b" not in said and b"\x07" not in said, said
+print("ok   what goes to Go keeps its agent, relay and time")
 
 #: bound
 # The real companion, with a config that was given to another while the session ran.
@@ -261,6 +331,7 @@ subprocess.run([install(None), "agents"], env={"HOME": tempfile.mkdtemp(), "PATH
 # Times at the ends of what can be written.
 for at in ("1700-01-01T00:00:00Z", "2262-04-01T00:00:00Z", "9999-12-31T23:59:59Z", "0001-01-01T00:00:00Z"):
     p = shell(lambda m, p, b: J(200, {"waiting": 1, "queued": 1, "pending": [{"id": "a", "kind": "ask", "created_at": at}]}) if "/poll" in p else None, "hook", "claude-code"); assert p.returncode == 0 and "1 teammate request" in p.stdout, (at, p)
+    h = scripted_host(lambda m, p, b: J(200, {"tasks": True, "task_zone": "UTC"}) if "capab" in p else None); h.tool("add_task", title="x", due=at.replace("1700-01-01T00:00:00Z", "1677-09-21T00:12:43.5Z")); assert "result" in h.ask("tools/list"), at; h.close()
     f = config(relay=front.url, agent="muse", relay_key="k", relay_info_at=at); p = subprocess.run([install(None), "agents"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f}, stdin=-3, capture_output=True, text=True); assert p.returncode == 1 and "bad" in p.stderr, (at, p)
 print("ok   commands keep their limits and say what went wrong")
 

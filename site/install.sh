@@ -146,15 +146,35 @@ blood_usable() {
 	[ "$runs" = "${tag#v}" ] || why="it says it is $runs"
 }
 
-# put FILE NAME moves a checked file into the install directory as NAME.
-put() {
-	staged="$dir/.$2.install.$$"
-	cp "$tmp/$1" "$staged" || die "cannot write to $dir; set TINCAN_INSTALL_DIR to a directory you can write"
+# stage FILE NAME copies a checked file into the install directory, beside the
+# NAME it will replace, and sees that it runs there. It keeps the old program as
+# NAME.previous, as tincan upgrade does.
+stage() {
+	staged="$dir/.$2.install"
+	cp "$tmp/$1" "$staged" || die "cannot write to $dir; set TINCAN_INSTALL_DIR to a directory you can write. Nothing was installed."
 	chmod +x "$staged"
-	if ! mv -f "$staged" "$dir/$2"; then
-		rm -f "$staged"
-		die "cannot replace $dir/$2"
+	TINCAN_ENGINE="" "$staged" version >/dev/null || die "$1 does not run in $dir. Nothing was installed."
+	[ ! -f "$dir/$2" ] || cp -p "$dir/$2" "$dir/$2.previous" || die "cannot keep the old $dir/$2. Nothing was installed."
+}
+
+# put NAME moves a staged program into place.
+put() {
+	mv -f "$dir/.$1.install" "$dir/$1"
+}
+
+# put_both moves the staged pair into place, or neither: tincan and tincan-go
+# belong to one version.
+put_both() {
+	trap '' HUP INT TERM
+	had=
+	[ ! -f "$dir/tincan-go" ] || had=1
+	put tincan-go || die "cannot replace $dir/tincan-go. Nothing was installed."
+	if ! put tincan; then
+		# Without an old one, the new Go program works beside any tincan.
+		[ -z "$had" ] || mv -f "$dir/tincan-go.previous" "$dir/tincan-go"
+		die "cannot replace $dir/tincan. Nothing was installed."
 	fi
+	trap 'exit 1' HUP INT TERM
 }
 
 main() {
@@ -199,14 +219,18 @@ from $REPO_URL/releases"
 	for name in tincan tincan-go; do
 		[ ! -d "$dir/$name" ] || die "$dir/$name is a directory; move it away or set TINCAN_INSTALL_DIR. Nothing was installed."
 	done
-	# The order keeps tincan working if this stops halfway: a new Go program
-	# works beside any tincan, and tincan itself works alone when it is Go.
 	if [ -n "$pair" ]; then
-		put "$asset" tincan-go
-		put "$blood" tincan
+		stage "$asset" tincan-go
+		stage "$blood" tincan
+		put_both
 	else
-		put "$asset" tincan
-		[ ! -f "$dir/tincan-go" ] || put "$asset" tincan-go
+		stage "$asset" tincan
+		if [ -f "$dir/tincan-go" ]; then
+			stage "$asset" tincan-go
+			put_both
+		else
+			put tincan || die "cannot replace $dir/tincan. Nothing was installed."
+		fi
 	fi
 
 	say "Installed $dest"

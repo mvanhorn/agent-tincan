@@ -74,6 +74,32 @@ fn load_config() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fail
     read_config(config_path()?, env_or("TINCAN_RELAY"))?
 }
 
+const CONFIG_KEYS: [str; 7] = ["relay", "proxy", "agent", "relay_key", "relay_urls", "relay_info_at", "proxy_credentials_from_env"]
+
+/// Whether `s` has the shape of a time. Go reads years this program's times
+/// cannot hold.
+fn dated(s: str) -> bool { s.len() >= 20 && s.byte(4) == '-' && s.byte(7) == '-' && s.byte(10) == 'T' && s.byte(13) == ':' && s.byte(16) == ':' }
+
+/// Whether Go would read `v` as this program does. Go takes a name in any case,
+/// and the last when there are two, and refuses a value of the wrong kind.
+fn plain_config(v: std.json.Value) -> bool {
+    if !v.is_object() { return false }
+    let seen: Vec<str> = []
+    for (name, _) in members(v) {
+        for b in std.bytes.of_str(name) { if b >= 128 { return false } }
+        let known = std.text.ascii_lower_str(name).clone()
+        if !CONFIG_KEYS.to_vec().contains(known) { continue }
+        if name != known || seen.contains(known) { return false }
+        seen.push(known)
+        let .Some(x) = v.get_view(name) else { return false }
+        if x.is_null() { continue }
+        let ok = if name == "relay_urls" { all_text(x) } else if name == "proxy_credentials_from_env" { x.is_bool() } else { x.is_str() }
+        if !ok || (name == "relay_info_at" && !dated(x.as_str() ?? "")) { return false }
+        if (name == "agent" || name == "relay") && (x.as_str() ?? "").contains(" ") { return false }
+    }
+    true
+}
+
 /// Reads the config at `path`, with `over` in place of its relay unless "".
 fn read_config(path: str, over: str) -> Config needs { std.sys.Fs, std.sys.Clock } fails { NeedsGo } {
     let c = Config { relay: "", agent: "", path: path.clone(), key: "", urls: [], fixed: over != "", stale: false }
@@ -84,7 +110,7 @@ fn read_config(path: str, over: str) -> Config needs { std.sys.Fs, std.sys.Clock
             std.Malformed { .. } => fail NeedsGo {},
         }
         let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail NeedsGo {} }
-        if field(v, "proxy") != "" { fail NeedsGo {} }
+        if !plain_config(v) || field(v, "proxy") != "" { fail NeedsGo {} }
         c.relay = field(v, "relay")
         c.agent = field(v, "agent")
         c.key = field(v, "relay_key")

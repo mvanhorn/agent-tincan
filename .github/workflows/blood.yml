@@ -1,4 +1,6 @@
 name: blood
+# `make blood-linux` finds the run it asked for by this name.
+run-name: ${{ inputs.request && format('blood {0} {1}', inputs.version, inputs.request) || '' }}
 
 # Builds the client written in Blood and holds it to the Go program's behavior.
 # `make blood-linux` also starts this workflow by hand with a version, and puts
@@ -13,6 +15,8 @@ on:
       version:
         description: version to build, without a leading v
         required: true
+      request:
+        description: names this run for the one who asked for it
 
 env:
   BLOOD_VERSION: 0.0.21
@@ -93,6 +97,6 @@ jobs:
           python3 blood/trouble_check.py pair/tincan pair/tincan-go pair/testrelay
       - uses: actions/upload-artifact@v4
         with:
-          name: tincan-blood_${{ matrix.platform }}
+          name: tincan-blood_${{ matrix.platform }}-${{ steps.version.outputs.version }}
           path: dist/tincan-blood_${{ matrix.platform }}
           if-no-files-found: error

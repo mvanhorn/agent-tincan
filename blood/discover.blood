@@ -23,8 +23,10 @@ fn learn_relay(c: Caller) needs { Net } {
     // An answer from an address this caller has since left says nothing of the
     // relay it uses now.
     if key == "" || c.config.fixed || now_at != asked { return }
-    c.key.with { mut k => k = key.clone() }
+    // Go could not read a config with anything else in it.
     let urls = node(v, "relay_urls")
+    if !urls.is_null() && !all_text(urls) { return }
+    c.key.with { mut k => k = key.clone() }
     let _ = change_config(c, asked, before, [
         ("relay_key", std.json.encode(key)),
         ("relay_urls", if items(v, "relay_urls") == 0 { "" } else { std.json.encode(urls) }),

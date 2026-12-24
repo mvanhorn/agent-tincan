@@ -90,7 +90,7 @@ fn parse_due(text: str, t: Tasks) -> Due needs { std.sys.Clock } fails { ToolErr
     let now_ns = std.sys.Clock.wall().ns
     let now = now_ns / SECOND
     if phrase.contains("t") && phrase.len() >= 20 && phrase.byte(0) >= '0' && phrase.byte(0) <= '9' {
-        if (try std.time.parse_rfc3339(phrase.replace("t", "T").replace("z", "Z"))) is .Ok(at) { return timed(zone, (at.ns - (at.ns % SECOND + SECOND) % SECOND) / SECOND) }
+        if (try std.time.parse_rfc3339(phrase.replace("t", "T").replace("z", "Z"))) is .Ok(at) { return timed(zone, at.ns / SECOND - (if at.ns % SECOND < 0 { 1 } else { 0 })) }
         fail .UseGo
     }
     if phrase.starts_with("in ") {
@@ -213,9 +213,14 @@ fn read_task(c: Caller, t: Tasks, id: i64, host: bool) -> Result<TaskStory, Done
     }
 }
 
-/// Posts to a task route and returns the whole answer.
+/// Posts to a task route and returns the whole answer, which names the task.
 fn task_post(c: Caller, path: str, body: str) -> Result<std.json.Value, Done> needs { Net } fails { ToolError } {
-    match first(c, "POST", path, body, API_TIMEOUT_MS)? { .Ok(a) => .Ok(a.body.clone()), .Err(d) => .Err(d.clone()) }
+    numbered(match first(c, "POST", path, body, API_TIMEOUT_MS)? { .Ok(a) => Result<std.json.Value, Done>.Ok(a.body.clone()), .Err(d) => .Err(d.clone()) }, "task")
+}
+
+/// Tells the relay that the owner has the notices `ids`, a JSON list.
+fn tell_notices(c: Caller, ids: str) -> Result<Answer, Done> needs { Net } fails { ToolError } {
+    first_of(c, "POST", try tell_relay(c, "POST", "/v1/tasks/told", "{\"notice_ids\":$ids}", API_TIMEOUT_MS))?
 }
 
 /// A task to file, in the words it was asked for.
@@ -257,7 +262,7 @@ fn text_member(name: str, value: str) -> str {
 
 fn task_tool(c: Caller, name: str, args: std.json.Value) -> Done needs { Work } fails { ToolError } {
     if name == "tell_task_notices" {
-        return match task_post(c, "/v1/tasks/told", "{\"notice_ids\":${std.json.encode(node(args, "notice_ids"))}}")? {
+        return match tell_notices(c, std.json.encode(node(args, "notice_ids")))? {
             .Ok(_) => done("Task notice acknowledgment recorded."),
             .Err(d) => d.clone(),
         }

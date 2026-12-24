@@ -39,7 +39,7 @@ fn team_tool(c: Caller, name: str, args: std.json.Value) -> Done needs { Work } 
         return match search(c, field(args, "query"), num(args, "limit"))? { .Ok(v) => done(go_json(v)), .Err(d) => d.clone() }
     }
     if name == "room_post" {
-        return match room_call(c, "POST", "${room_path(field(args, "room"))}/posts", "{\"body\":${std.json.encode(field(args, "message"))}}")? {
+        return match numbered(room_call(c, "POST", "${room_path(field(args, "room"))}/posts", "{\"body\":${std.json.encode(field(args, "message"))}}")?, "post") {
             .Ok(v) => done(room_posted_text(v)),
             .Err(d) => d.clone(),
         }
@@ -147,7 +147,7 @@ fn schedule_ask(c: Caller, a: Ask, at: str, every: str) -> Result<std.json.Value
     }
     b.push_str("}")
     if need_schedules(c)? is .Some(d) { return .Err(d) }
-    match first(c, "POST", "/v1/schedules", b.finish(), API_TIMEOUT_MS)? { .Ok(x) => .Ok(x.body.clone()), .Err(d) => .Err(d.clone()) }
+    numbered(match first(c, "POST", "/v1/schedules", b.finish(), API_TIMEOUT_MS)? { .Ok(x) => Result<std.json.Value, Done>.Ok(x.body.clone()), .Err(d) => .Err(d.clone()) }, "")
 }
 
 fn schedules(c: Caller) -> Result<Vec<std.json.Value>, Done> needs { Net } fails { ToolError } {
@@ -157,7 +157,7 @@ fn schedules(c: Caller) -> Result<Vec<std.json.Value>, Done> needs { Net } fails
 
 fn cancel_schedule(c: Caller, id: i64) -> Result<std.json.Value, Done> needs { Net } fails { ToolError } {
     if need_schedules(c)? is .Some(d) { return .Err(d) }
-    match first(c, "DELETE", "/v1/schedules/$id", "", API_TIMEOUT_MS)? { .Ok(x) => .Ok(x.body.clone()), .Err(d) => .Err(d.clone()) }
+    numbered(match first(c, "DELETE", "/v1/schedules/$id", "", API_TIMEOUT_MS)? { .Ok(x) => Result<std.json.Value, Done>.Ok(x.body.clone()), .Err(d) => .Err(d.clone()) }, "")
 }
 
 /// Every item under `key` in a listing that comes in pages.

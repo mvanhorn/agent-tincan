@@ -31,7 +31,7 @@ func connect() (*client.Relay, client.Config, error) {
 	if err != nil {
 		return nil, cfg, err
 	}
-	if err := boundTo(os.Getenv(BoundEnv), cfg); err != nil {
+	if err := boundTo(bound, cfg); err != nil {
 		return nil, cfg, err
 	}
 	if cfg.Relay == "" {
@@ -51,11 +51,33 @@ func connect() (*client.Relay, client.Config, error) {
 	return r, cfg, err
 }
 
-// BoundEnv is set by the Blood client on the helpers it starts: the agent and
-// the relay addresses its session works with, separated by spaces. A helper
-// reads the config again, which may have been given to another agent or relay
-// since, and must not send the session's messages there.
+// BoundEnv is set by the Blood client on the helpers it starts and the
+// commands it hands over: the agent and the relay addresses they work with,
+// separated by spaces. Go reads the config again, which may have been given to
+// another agent or relay since, and must not send their messages there.
 const BoundEnv = "TINCAN_BOUND"
+
+// TimeLeftEnv is set by the Blood client on a command with a time limit that it
+// hands over: how many milliseconds of it are left.
+const TimeLeftEnv = "TINCAN_TIME_LEFT_MS"
+
+var bound, timeLeft = takeEnv(BoundEnv), takeEnv(TimeLeftEnv)
+
+// takeEnv reads a variable that speaks of this command only, not of ones it
+// starts.
+func takeEnv(name string) string {
+	v := os.Getenv(name)
+	os.Unsetenv(name)
+	return v
+}
+
+// WithTimeLeft is ctx, ending when the time a command was handed over with is up.
+func WithTimeLeft(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ms, err := strconv.Atoi(timeLeft); err == nil && ms > 0 {
+		return context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
+	}
+	return context.WithCancel(ctx)
+}
 
 func boundTo(bound string, cfg client.Config) error {
 	if bound == "" {
@@ -63,7 +85,7 @@ func boundTo(bound string, cfg client.Config) error {
 	}
 	agent, relays, _ := strings.Cut(bound, " ")
 	if cfg.Agent != agent || !slices.ContainsFunc(strings.Fields(relays), func(r string) bool { return strings.TrimRight(r, "/") == strings.TrimRight(cfg.Relay, "/") }) {
-		return errors.New("the config now names another agent or relay than the session that started this")
+		return errors.New("nothing was sent: the config was given to another agent or relay meanwhile")
 	}
 	return nil
 }
@@ -451,6 +473,9 @@ func relayFor(override string) (*client.Relay, client.Config, error) {
 	}
 	cfg, _ := client.LoadConfig()
 	cfg.Relay = override
+	if err := boundTo(bound, cfg); err != nil {
+		return nil, cfg, err
+	}
 	r, err := client.NewRelayFor(cfg)
 	return r, cfg, err
 }

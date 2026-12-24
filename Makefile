@@ -113,11 +113,11 @@ BLOOD_FETCH = linux_amd64 linux_arm64 $(if $(filter darwin_arm64,$(BLOOD_PLATFOR
 blood-linux:
 	@set -e; \
 	head=$$(git rev-parse HEAD); \
-	since=$$(date -u +%Y-%m-%dT%H:%M:%SZ); \
-	gh workflow run blood.yml --repo "$(RELEASE_REPO)" --ref "$(RELEASE_BRANCH)" -f version="$(VERSION)"; \
+	request=$$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n'); \
+	gh workflow run blood.yml --repo "$(RELEASE_REPO)" --ref "$(RELEASE_BRANCH)" -f version="$(VERSION)" -f request="$$request"; \
 	run=; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do \
 		sleep 5; \
-		run=$$(gh run list --repo "$(RELEASE_REPO)" --workflow blood.yml --event workflow_dispatch --commit "$$head" --created ">=$$since" --limit 1 --json databaseId --jq '.[0].databaseId // empty'); \
+		run=$$(gh run list --repo "$(RELEASE_REPO)" --workflow blood.yml --event workflow_dispatch --commit "$$head" --json databaseId,displayTitle --jq ".[] | select(.displayTitle == \"blood $(VERSION) $$request\") | .databaseId"); \
 		[ -z "$$run" ] || break; \
 	done; \
 	[ -n "$$run" ] || { echo "make blood-linux: no workflow run for $$head; is $(RELEASE_BRANCH) at HEAD?" >&2; exit 1; }; \
@@ -126,7 +126,7 @@ blood-linux:
 	mkdir -p dist; \
 	for p in $(BLOOD_FETCH); do \
 		rm -f "dist/tincan-blood_$$p"; \
-		gh run download "$$run" --repo "$(RELEASE_REPO)" --name "tincan-blood_$$p" --dir dist; \
+		gh run download "$$run" --repo "$(RELEASE_REPO)" --name "tincan-blood_$$p-$(VERSION)" --dir dist; \
 		chmod +x "dist/tincan-blood_$$p"; \
 	done
 

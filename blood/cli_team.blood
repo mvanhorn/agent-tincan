@@ -176,7 +176,7 @@ fn tasks_command(c: Caller, name: str, g: Given) -> End needs { Work } fails { T
     if name == "tasks told" {
         let ids: Vec<str> = []
         for id in g.pos { ids.push(std.json.encode(id)) }
-        return match task_post(c, "/v1/tasks/told", "{\"notice_ids\":[${std.text.join(ids, ",")}]}")? { .Ok(_) => ok(), .Err(d) => oops(d) }
+        return match tell_notices(c, "[${std.text.join(ids, ",")}]")? { .Ok(_) => ok(), .Err(d) => oops(d) }
     }
     if name == "tasks add" { return add_command(c, g)? }
     let id: i64 = 0

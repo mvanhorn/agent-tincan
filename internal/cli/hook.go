@@ -54,7 +54,7 @@ the notice came, one started without channels, and SDK or desktop sessions.`,
 			defer cancel()
 			r, err := hookRelay()
 			if err != nil {
-				fmt.Fprintf(cmd.ErrOrStderr(), "tincan hook claude-code: %v\n", client.RejoinHint(err, ""))
+				fmt.Fprintf(cmd.ErrOrStderr(), "tincan hook claude-code: %v\n", terminalSafeLines(client.RejoinHint(err, "").Error()))
 				if tasks {
 					fmt.Fprintln(cmd.OutOrStdout(), hookTasksUnavailable)
 				}
@@ -67,7 +67,7 @@ the notice came, one started without channels, and SDK or desktop sessions.`,
 			}
 			line, err := claudeCodeHookLine(ctx, r, time.Now())
 			if err != nil {
-				fmt.Fprintf(cmd.ErrOrStderr(), "tincan hook claude-code: %v\n", client.RejoinHint(err, ""))
+				fmt.Fprintf(cmd.ErrOrStderr(), "tincan hook claude-code: %v\n", terminalSafeLines(client.RejoinHint(err, "").Error()))
 			} else if line != "" {
 				fmt.Fprintln(cmd.OutOrStdout(), line)
 			}
@@ -93,6 +93,9 @@ type hookClient interface {
 var hookRelay = func() (hookClient, error) {
 	cfg, err := client.LoadConfig()
 	if err != nil {
+		return nil, err
+	}
+	if err := boundTo(bound, cfg); err != nil {
 		return nil, err
 	}
 	if cfg.Relay == "" {
