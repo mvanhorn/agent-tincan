@@ -350,7 +350,8 @@ func TestRelayUpgradeFromGitHub(t *testing.T) {
 		"checksums.txt": sha([]byte("release binary")) + "  " + platformFile + "\n" +
 			sha([]byte("other platform")) + "  " + other + "\n",
 	}
-	rig := newSelfUpgradeRig(t, map[string]string{"VERSION": "0.7.0\n"})
+	// This release has no Blood client, so an earlier one must not stay.
+	rig := newSelfUpgradeRig(t, map[string]string{"VERSION": "0.7.0\n", "tincan-blood_linux_arm64": "old blood"})
 	rig.u.releaseURL = releaseServer(t, "v0.8.0", rel).URL
 	res, err := rig.upgrade(t, "admin", client.RelayUpgradeRequest{FromGitHub: "v0.8.0"})
 	if err != nil || res.To != "0.8.0" {
@@ -465,7 +466,8 @@ func TestPublishDistRollsBack(t *testing.T) {
 		arm = "tincan_darwin_arm64"
 	}
 	dist := t.TempDir()
-	for name, body := range map[string]string{platformFile: "old build", "checksums.txt": "old sums", "VERSION": "0.7.0\n"} {
+	blood := "tincan-blood_linux_arm64"
+	for name, body := range map[string]string{platformFile: "old build", blood: "old blood", "checksums.txt": "old sums", "VERSION": "0.7.0\n"} {
 		if err := os.WriteFile(filepath.Join(dist, name), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -491,14 +493,14 @@ func TestPublishDistRollsBack(t *testing.T) {
 		}
 		return orig(from, to)
 	}
-	intact, err := publishDist(dist, stage, []string{platformFile, arm, "checksums.txt", "VERSION"})
+	intact, err := publishDist(dist, stage, []string{platformFile, arm, "checksums.txt", "VERSION"}, []string{blood, "tincan-blood_linux_amd64"})
 	if err == nil || !intact || !strings.Contains(err.Error(), "not changed") {
 		t.Fatalf("intact = %v, err = %v", intact, err)
 	}
-	if entries, _ := os.ReadDir(dist); len(entries) != 3 {
+	if entries, _ := os.ReadDir(dist); len(entries) != 4 {
 		t.Fatalf("dist holds %v, want only the old files", entries)
 	}
-	for name, want := range map[string]string{platformFile: "old build", "checksums.txt": "old sums", "VERSION": "0.7.0\n"} {
+	for name, want := range map[string]string{platformFile: "old build", blood: "old blood", "checksums.txt": "old sums", "VERSION": "0.7.0\n"} {
 		if raw, _ := os.ReadFile(filepath.Join(dist, name)); string(raw) != want {
 			t.Fatalf("%s = %q, want %q", name, raw, want)
 		}

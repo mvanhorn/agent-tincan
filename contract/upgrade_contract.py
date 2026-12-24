@@ -5,7 +5,11 @@ OLD is the starting program, such as a published release. BRIDGE and NEW are
 builds of this checkout as versions 9.0.0 and 9.1.0. The Blood client of the
 9.1.0 release is a stand-in script that hands every command to tincan-go.
 """
-import hashlib, os, platform, shutil, stat, subprocess, sys, tempfile, time
+import atexit, hashlib, os, platform, shutil, stat, subprocess, sys, tempfile, time
+
+# Everything this run writes goes here and is removed when it ends.
+tempfile.tempdir = os.environ["TMPDIR"] = tempfile.mkdtemp(prefix="tincan-contract-")
+atexit.register(shutil.rmtree, tempfile.tempdir, ignore_errors=True)
 
 old, bridge, new, relaybin = map(os.path.abspath, sys.argv[1:5])
 goos = {"darwin": "darwin", "linux": "linux"}[sys.platform]

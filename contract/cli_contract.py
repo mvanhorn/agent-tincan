@@ -4,7 +4,11 @@ Usage: cli_contract.py GO_BINARY OTHER_BINARY RELAY_TEST_BINARY
 Covers the help of every command in inventory.json, usage errors, and one
 conversation between two agents, each binary against its own fresh relay.
 """
-import json, os, re, subprocess, sys, tempfile, time
+import atexit, json, os, re, shutil, subprocess, sys, tempfile, time
+
+# Everything this run writes goes here and is removed when it ends.
+tempfile.tempdir = os.environ["TMPDIR"] = tempfile.mkdtemp(prefix="tincan-contract-")
+atexit.register(shutil.rmtree, tempfile.tempdir, ignore_errors=True)
 
 go, other, relaybin = map(os.path.abspath, sys.argv[1:4])
 here = os.path.dirname(os.path.abspath(__file__))

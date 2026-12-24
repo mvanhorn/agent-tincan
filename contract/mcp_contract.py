@@ -3,7 +3,11 @@
 Usage: mcp_contract.py GO_BINARY OTHER_BINARY RELAY_TEST_BINARY
 Each binary gets a fresh loopback relay, so state cannot leak between them.
 """
-import json, os, re, select, subprocess, sys, tempfile, time
+import atexit, json, os, re, select, shutil, subprocess, sys, tempfile, time
+
+# Everything this run writes goes here and is removed when it ends.
+tempfile.tempdir = os.environ["TMPDIR"] = tempfile.mkdtemp(prefix="tincan-contract-")
+atexit.register(shutil.rmtree, tempfile.tempdir, ignore_errors=True)
 go, other, relaybin = map(os.path.abspath, sys.argv[1:4])
 def scrub(s):
     "Hide values that differ on every run: ids, times, ports, sessions."

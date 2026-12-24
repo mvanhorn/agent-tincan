@@ -3,7 +3,11 @@
 Usage: hook_contract.py GO_BINARY OTHER_BINARY
 The relay is a fake on loopback that records what each binary sent.
 """
-import datetime as dt, http.server, json, os, subprocess, sys, tempfile, threading
+import atexit, datetime as dt, http.server, json, os, shutil, subprocess, sys, tempfile, threading
+
+# Everything this run writes goes here and is removed when it ends.
+tempfile.tempdir = os.environ["TMPDIR"] = tempfile.mkdtemp(prefix="tincan-contract-")
+atexit.register(shutil.rmtree, tempfile.tempdir, ignore_errors=True)
 
 go, other = map(os.path.abspath, sys.argv[1:3])
 now = dt.datetime.now(dt.timezone.utc)
