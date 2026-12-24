@@ -53,10 +53,8 @@ have() {
 fetch() {
 	if have curl; then
 		curl -fsSL --proto '=https,http' -o "$2" "$1"
-	elif have wget; then
-		wget -q -O "$2" "$1"
 	else
-		die "curl or wget is required"
+		wget -q -O "$2" "$1"
 	fi
 }
 
@@ -223,6 +221,7 @@ TINCAN_VERSION to its tag." ;;
 }
 
 main() {
+	have curl || have wget || die "curl or wget is required"
 	detect_platform
 	asset="tincan_${os}_${arch}"
 	blood="tincan-blood_${os}_${arch}"

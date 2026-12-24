@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -249,7 +250,10 @@ func TestInstallScriptSurvivesAPILimit(t *testing.T) {
 
 			var env []string
 			if tool == "wget" {
-				env = append(env, "PATH="+pathWithoutCurl(t))
+				if _, err := exec.LookPath("wget"); err != nil {
+					t.Skip("no wget")
+				}
+				env = append(env, "PATH="+pathWithout(t, "curl"))
 			}
 			dir, out, err := runInstallScript(t, srv, env...)
 			if err != nil {
@@ -269,18 +273,25 @@ func TestInstallScriptSurvivesAPILimit(t *testing.T) {
 	}
 }
 
-// pathWithoutCurl returns a PATH holding every program of the current one
-// except curl, so the installer uses wget.
-func pathWithoutCurl(t *testing.T) string {
-	t.Helper()
-	if _, err := exec.LookPath("wget"); err != nil {
-		t.Skip("no wget")
+func TestInstallScriptNeedsADownloader(t *testing.T) {
+	srv := httptest.NewServer(newFakeRelease(t, "v9.9.9", "9.9.9"))
+	defer srv.Close()
+
+	_, out, err := runInstallScript(t, srv, "PATH="+pathWithout(t, "curl", "wget"))
+	if err == nil || !strings.Contains(out, "curl or wget is required") {
+		t.Fatalf("install.sh did not say what is missing (%v):\n%s", err, out)
 	}
+}
+
+// pathWithout returns a PATH holding every program of the current one except
+// the named ones.
+func pathWithout(t *testing.T, names ...string) string {
+	t.Helper()
 	dir := t.TempDir()
 	for _, from := range filepath.SplitList(os.Getenv("PATH")) {
 		entries, _ := os.ReadDir(from)
 		for _, e := range entries {
-			if e.Name() != "curl" {
+			if !slices.Contains(names, e.Name()) {
 				_ = os.Symlink(filepath.Join(from, e.Name()), filepath.Join(dir, e.Name()))
 			}
 		}
