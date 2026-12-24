@@ -19,3 +19,10 @@ The suites in this folder hold everything else equal.
 - A call that found no way to the relay on its whole schedule goes to Go, which
   tries once more, then searches the tailnet and words the error. Blood itself
   looks only at the addresses the relay named.
+- `check_inbox` marks replies read after the app has the result, not before, so
+  a reply is not lost when the app goes away in between. A mark that fails is
+  reported on stderr, since the result is already out.
+- A call the app cancels is answered in Blood's words, and says that something
+  may already have been sent. Go prints its HTTP library's error.
+- More than 256 calls at once, or a message over 64 MB, is refused.
+- A wake notice names only senders whose name could be an agent's.

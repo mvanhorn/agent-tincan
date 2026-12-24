@@ -74,15 +74,16 @@ fn rev_key_id(k: str) -> str {
 }
 
 /// The text for `queued` requests, listed in `pending` as far as the relay
-/// lists them, and `replies`. It holds counts and names only.
+/// lists them, and `replies`. It holds counts and agent names only: it becomes a
+/// message to the model, so a name that is not one is left out.
 fn wake_notice(pending: Vec<Item>, replies: Vec<ReplyItem>, queued: i64, urgent_total: i64) -> str {
     let names: Vec<str> = []
     let urgent: i64 = 0
     for p in pending {
         if p.urgent { urgent += 1 }
-        if p.from != "" && !names.contains(p.from) { names.push(p.from.clone()) }
+        if safe_name(p.from, "-") && !names.contains(p.from) { names.push(p.from.clone()) }
     }
-    for r in replies { if r.to != "" && !names.contains(r.to) { names.push(r.to.clone()) } }
+    for r in replies { if safe_name(r.to, "-") && !names.contains(r.to) { names.push(r.to.clone()) } }
     urgent = std.num.max(urgent, urgent_total)
     let count = queued + replies.len().to_i64()
     let who = if names.is_empty() { "" } else { " from ${std.text.join(names, ", ")}" }

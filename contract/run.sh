@@ -67,5 +67,7 @@ sys.exit(p.wait())
 ALTERED
 chmod +x "$tmp/altered"
 suites "$tmp/altered" differs
+# A suite that could not run has rejected nothing.
+for s in $failed; do grep -q FAIL "$tmp/$s.log" || { echo "contract: the $s suite did not finish" >&2; exit 1; }; done
 [ "$failed" = " hook cli render mcp claude" ] || { echo "contract: an altered program was only caught by:$failed" >&2; exit 1; }
 echo "contract: every suite rejects an altered program"

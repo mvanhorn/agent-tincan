@@ -122,6 +122,8 @@ fn write_private(path: str, data: [u8]) needs { std.sys.Fs, std.sys.Random } fai
 fn fail_later(e: std.sys.IoError) -> Result<(), std.sys.IoError> { .Err(e.clone()) }
 
 fn save_attachment(dir: str, id: str, mime: str, data: [u8]) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Random } fails { std.sys.IoError } {
+    // The relay chose the id. Nothing but a plain name may become a path.
+    if !safe_id(id) { fail std.sys.IoError { kind: .Denied, path: id.clone() } }
     make_private(dir)?
     let ext = lookup(EXTENSIONS, mime)
     let path = "$dir/$id${if ext == "" { ".bin" } else { ext }}"
@@ -182,6 +184,7 @@ fn show_file(c: Caller, id: str, label: str, f: Fetched, mut d: Done) needs { Wo
         d.more.push("{\"type\":\"image\",\"mimeType\":\"$shown\",\"data\":\"${std.enc.base64_str(f.data, .Standard)}\"}")
         return
     }
+    if !safe_id(id) { d.text.push("Attachment $label: could not save it: attachment id ${quote(id)} is not safe to use as a file name\n"); return }
     let path = save_attachment(attachment_dir(c.config), id, f.mime, f.data) catch {
         std.sys.IoError { path, kind } => { d.text.push("Attachment $label: could not save it: $path: $kind\n"); return },
     }

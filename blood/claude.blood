@@ -95,7 +95,7 @@ fn find_target(own: ClaudeEnv) -> Result<Target, str> needs { std.sys.Fs, Parent
 /// nothing: a window idle for hours is the one most in need of waking.
 fn target_idle(t: Target) -> bool needs { std.sys.Fs, std.sys.Process } {
     let .Ok(s) = read_claude(t.registry) else { return false }
-    s.status == "idle" && s.pid == t.ppid && s.proc_start == t.proc_start && alive(s.pid)
+    s.status == "idle" && s.socket == t.socket && s.pid == t.ppid && s.proc_start == t.proc_start && alive(s.pid)
 }
 
 fn alive(pid: i64) -> bool needs { std.sys.Process } {

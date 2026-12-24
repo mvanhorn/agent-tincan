@@ -144,8 +144,8 @@ fn ack_body(replies: std.json.Value, pings: bool) -> str {
     "{\"ids\":${if ids.is_empty() { "null" } else { "[${std.text.join(ids, ",")}]" }}${if acks.is_empty() { "" } else { ",\"acks\":[${std.text.join(acks, ",")}]" }}}"
 }
 
-/// The check_inbox tool. Replies are marked read only after they are in the
-/// text.
+/// The check_inbox tool. Its replies are marked read by the caller, once the
+/// app has the result.
 fn inbox_tool(c: Caller, args: std.json.Value) -> Done needs { Work } fails { ToolError } {
     let wait = clamp_wait(num(args, "wait_seconds"))
     let a = match first(c, "GET", "/v1/poll?hold=$wait&replies=take&task_host=1", "", API_TIMEOUT_MS + 25_000)? {
@@ -154,9 +154,7 @@ fn inbox_tool(c: Caller, args: std.json.Value) -> Done needs { Work } fails { To
     }
     let d = take_inbox(c, a.body, "check_inbox")
     fetch_shown(c, mut d)
-    if ack_replies(c, ack_body(node(a.body, "replies"), true)) is .Some(e) {
-        d.more.push(text_item("(could not mark these replies read, so they may show again: ${call_error_text(e)})\n"))
-    }
+    d.acks = ack_body(node(a.body, "replies"), true)
     d.held = c.held.with { mut h => h.clone() }
     d
 }

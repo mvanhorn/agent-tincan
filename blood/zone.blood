@@ -54,7 +54,15 @@ fn read_zone(data: [u8]) -> Option<Zone> {
     .Some(z)
 }
 
-fn offset_at(z: Zone, t: i64) -> Offset {
+/// The years a date is written in, 1 to 9999, as Unix seconds. Nanoseconds in 64
+/// bits hold only 1677 to 2262, and the relay takes due dates outside that.
+fn within(t: i64) -> i64 { std.num.min(std.num.max(t, -62_135_596_800 + 172_800), 253_402_300_799 - 172_800) }
+
+/// The UTC day `t` falls on, counted from 1970-01-01.
+fn day_of(t: i64) -> i64 { (t - (t % 86400 + 86400) % 86400) / 86400 }
+
+fn offset_at(z: Zone, moment: i64) -> Offset {
+    let t = within(moment)
     let n = z.times.len()
     if n > 0 && t < z.times[0] || n == 0 && z.rule == "" { return Offset { seconds: z.offsets[0], name: z.names[0].clone() } }
     if (n == 0 || t >= z.times[n - 1]) && z.rule != "" {
@@ -136,7 +144,7 @@ fn rule_offset(rule: str, t: i64) -> Option<Offset> {
     let summer = rule_name(mut r)
     let ahead = base + 3600
     if peek(r) != ',' && peek(r) != 0 { ahead = -rule_time(mut r) }
-    let year = std.time.utc(std.time.Timestamp { ns: (t + base) * SECOND }).date.year
+    let year = std.time.civil_from_days(day_of(t + base)).year
     let .Some(from) = rule_change(mut r, year) else { return .None }
     let .Some(to) = rule_change(mut r, year) else { return .None }
     let start = from - base
@@ -147,7 +155,11 @@ fn rule_offset(rule: str, t: i64) -> Option<Offset> {
 
 /// The date and time of `t` in `z`.
 fn in_zone(z: Zone, t: i64) -> std.time.DateTime {
-    std.time.utc(std.time.Timestamp { ns: (t + offset_at(z, t).seconds) * SECOND })
+    let at = within(t) + offset_at(z, t).seconds
+    let day = day_of(at)
+    let shown = std.time.utc(std.time.Timestamp { ns: (at - day * 86400) * SECOND })
+    shown.date = std.time.civil_from_days(day)
+    shown
 }
 
 /// The moment a clock in `z` shows `seconds` past midnight on day `days`,

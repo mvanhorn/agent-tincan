@@ -206,7 +206,7 @@ def follow_on(b, r):
         x = h.tool(tool, **a); out.append(x); assert bool(x["result"].get("isError")) != ok, (tool, a, x); return h.text(x)
     then = {"to": "grokbot", "message": "file it"}; step(m, "ask", to="instinct", message="nulls", then=None, also=None, attach=None, wait_seconds=1); step(i, "check_inbox")
     id = ident(step(m, "ask", to="instinct", message="first", then=then, wait_seconds=1)); step(i, "check_inbox"); step(i, "reply", request_id=id, message="receipt"); step(k, "check_inbox"); step(m, "check_inbox")
-    for a in (dict(also=["grokbot"]), dict(notify=True), dict(attach=["/etc/hosts"]), dict(then={"to": "nobody", "message": "x"}), dict(then={"to": "grokbot"}), dict(then=3), dict(then={}), dict(at="2h")): step(m, "ask", ok=False, **{"to": "instinct", "message": "x", "then": then, **a})
+    for a in (dict(also=["grokbot"]), dict(notify=True), dict(attach=["/etc/hosts"]), dict(then={"to": "nobody", "message": "x"}), dict(then={"to": "grokbot"}), dict(then={"to": "", "message": "x"}), dict(then=3), dict(then={}), dict(at="2h")): step(m, "ask", ok=False, **{"to": "instinct", "message": "x", "then": then, **a})
     return out + [m.close(), i.close(), k.close()]
 def team(b, r):
     "Schedules, rooms, leases, search and trace."
@@ -242,7 +242,7 @@ def tasks(b, r):
     step(m, "decide_task", ok=False, task_id=1, decision="reopen", owner_words="x"); look()
     step(m, "update_task", task_id=7, action="comment", message="note"); step(m, "update_task", task_id=6, action="comment", message="note"); step(m, "update_task", task_id=7, action="assign", to="instinct"); step(m, "update_task", ok=False, task_id=7, action="assign"); step(m, "update_task", ok=False, task_id=7, action="assign", to="nobody"); step(m, "update_task", ok=False, task_id=7, action="nope"); step(m, "update_task", ok=False, task_id=99, action="drop"); step(m, "update_task", ok=False, task_id=7, action="comment")
     step(m, "add_task", title="dated"); last = int(re.search(r"#(\d+)", m.text(out[-1])).group(1))
-    for when in ("today", "Tomorrow", " friday ", "fri 3pm", "mon 12am", "Sunday 12pm", "wed 9:05 PM", "thu 15:04", "2027-03-14", "2027-03-14 1:59am", "2027-03-14 3am", "2027-11-07 1:30am", "2027-11-07 2am", "2045-07-01 3pm", "2045-12-01 3pm", "2036-02-29 0:00", "in 2h", "in 1h30m", "2027-06-01T10:00:00Z", "2027-01-01T03:00:00+09:00", "2020-01-01 5pm", "today 0:01", "clear"):
+    for when in ("today", "Tomorrow", " friday ", "fri 3pm", "mon 12am", "Sunday 12pm", "wed 9:05 PM", "thu 15:04", "2027-03-14", "2027-03-14 1:59am", "2027-03-14 3am", "2027-11-07 1:30am", "2027-11-07 2am", "2045-07-01 3pm", "2045-12-01 3pm", "2036-02-29 0:00", "2500-01-01 9am", "2300-07-01", "in 2h", "in 1h30m", "2027-06-01T10:00:00Z", "2027-01-01T03:00:00+09:00", "2020-01-01 5pm", "today 0:01", "clear"):
         step(m, "update_task", task_id=last, action="due", when=when); step(m, "list_tasks")
     for when in ("", "someday", "2027-02-30", "2027-03-14 2:30am", "fri 25:00", "fri 13pm", "fri 3", "in -2h", "in a bit", "today 3:4pm", "2027-1-2", "2027-06-01T10:00Z", "fri 3 pm x"): step(m, "update_task", ok=False, task_id=last, action="due", when=when)
     step(m, "update_task", task_id=last, action="drop", message="why"); step(m, "get_task", task_id=last); step(m, "ask", to="instinct", message="small", quiet=True, wait_seconds=1); look(); step(k, "check_inbox")

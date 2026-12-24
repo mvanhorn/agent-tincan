@@ -344,3 +344,24 @@ func TestInstallScriptBadBloodChecksumAborts(t *testing.T) {
 		t.Errorf("install dir not empty after abort: %v", entries)
 	}
 }
+
+// mv would put a program inside a directory of its name and call it done.
+func TestInstallScriptRefusesADirectoryInTheWay(t *testing.T) {
+	for _, name := range []string{"tincan", "tincan-go"} {
+		f := newFakeRelease(t, "v9.9.9", "9.9.9")
+		f.addBlood(t, "echo 9.9.9")
+		srv := httptest.NewServer(f)
+		defer srv.Close()
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, out, err := runInstallScript(t, srv, "TINCAN_INSTALL_DIR="+dir)
+		if err == nil || !strings.Contains(out, name+" is a directory") {
+			t.Fatalf("%s: err = %v:\n%s", name, err, out)
+		}
+		if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+			t.Errorf("%s: something was installed: %v", name, entries)
+		}
+	}
+}

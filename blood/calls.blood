@@ -18,6 +18,8 @@ struct Done {
     pongs: Vec<str>,
     /// Attachments still to fetch: id, name and type.
     files: Vec<(str, str, str)>,
+    /// What marks the replies in this result read, once the app has it.
+    acks: str,
 }
 
 @derive(Copy)
@@ -27,7 +29,7 @@ enum ToolError {
 }
 
 fn done(text: str) -> Done {
-    Done { text: text.clone(), is_error: false, held: "", data: "", more: [], upgrade: "", pongs: [], files: [] }
+    Done { text: text.clone(), is_error: false, held: "", data: "", more: [], upgrade: "", pongs: [], files: [], acks: "" }
 }
 
 fn failed(text: str) -> Done {
@@ -113,6 +115,8 @@ fn is_native(name: str, args: std.json.Value) -> bool {
         let attach = items(args, "attach") > 0
         let then = !node(args, "then").is_null()
         if then && !args_ok(node(args, "then"), ["to", "message"], [.Text, .Text], 2) { return false }
+        // The relay refuses a follow-on to nobody, and Go passes that on.
+        if then && field(node(args, "then"), "to") == "" { return false }
         if args.get_view("at") is .Some(_) || args.get_view("every") is .Some(_) {
             return about == "" && source == "" && !also && !notify && field(args, "parent_id") == "" && !attach && field(args, "project") == "" && !then
         }
@@ -328,8 +332,15 @@ fn ask_body(a: Ask, key: str) -> str {
     b.finish()
 }
 
+const MAX_SENT: u64 = 4096
+
 fn note_sent_ask(c: Caller, id: str) {
-    c.sent.with { mut sent => let _ = sent.insert(id.clone()) }
+    c.sent.with { mut sent =>
+        // Past this it starts over, as Go's does. A reply to a forgotten ask is
+        // treated like one the relay shows every session.
+        if sent.len() >= MAX_SENT { sent.clear() }
+        let _ = sent.insert(id.clone())
+    }
 }
 
 const ASK_UNSURE: str = "it is not known whether it took this ask; check with check_inbox or list_tasks before you ask again"
@@ -340,7 +351,8 @@ fn send_ask(c: Caller, a: Ask, keyed: bool) -> Result<Answer, Done> needs { Net 
     if keyed { key = std.enc.hex_str(std.sys.Random.bytes(16) catch { e => fail .UseGo }) }
     let body = ask_body(a, key)
     let sent = try relay_call(c, "POST", "/v1/send", body, API_TIMEOUT_MS)
-    if keyed && sent is .Err(.Lost) {
+    let unsure = keyed && sent is .Err(.Lost)
+    if unsure {
         // The relay may have taken it. The same key returns that request, if
         // the relay that answers now still knows about keys.
         let still = try capable(c, "idempotency_key")
@@ -352,6 +364,9 @@ fn send_ask(c: Caller, a: Ask, keyed: bool) -> Result<Answer, Done> needs { Net 
         .Ok(x) => { note_sent_ask(c, field(x.body, "id")); .Ok(x) },
         .Err(.Unsent) => { if a.files.is_empty() { fail .UseGo }; .Err(failed(call_error_text(.Unsent))) },
         .Err(.Refused { code, message, .. }) => {
+            // This refuses the second try. The first may have been taken, so
+            // Go must not send it again under a key of its own.
+            if unsure { return .Err(failed("relay: $message (HTTP $code) when asked again, so $ASK_UNSURE")) }
             if message.contains("not a joined agent") && a.files.is_empty() { fail .UseGo }
             .Err(failed("relay: $message (HTTP $code)"))
         },

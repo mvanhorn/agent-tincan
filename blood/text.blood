@@ -15,8 +15,14 @@ fn num(v: std.json.Value, key: str) -> i64 {
 fn when(v: std.json.Value, key: str) -> Option<i64> {
     let s = field(v, key)
     if s == "" || s.starts_with("0001-") { return .None }
+    moment(s)
+}
+
+/// An RFC 3339 time as Unix nanoseconds, or `.None` when it is not one or is so
+/// far off (before 1748 or after 2258) that sums with it would not fit.
+fn moment(s: str) -> Option<i64> {
     let t = std.time.parse_rfc3339(s) catch { std.Malformed { .. } => return .None }
-    .Some(t.ns)
+    if t.ns < -7_000_000_000 * SECOND || t.ns > 9_100_000_000 * SECOND { .None } else { .Some(t.ns) }
 }
 
 fn items(v: std.json.Value, key: str) -> u64 {

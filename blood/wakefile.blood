@@ -29,7 +29,7 @@ fn wake_read(f: WakeFile) -> Map<str, i64> needs { std.sys.Fs } {
         .Object { keys, values } => {
             for i in 0..keys.len() {
                 // A time that cannot be read is long past, as it is to Go.
-                let at = if (try std.time.parse_rfc3339(values[i].as_str() ?? "")) is .Ok(t) { t.ns } else { 0 }
+                let at = moment(values[i].as_str() ?? "") ?? 0
                 rec.insert(keys[i].clone(), at)
             }
         },

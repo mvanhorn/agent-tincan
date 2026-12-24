@@ -780,6 +780,24 @@ func TestMakeReleaseFailureDeletesLocalTag(t *testing.T) {
 	}
 }
 
+// A program that was not built stops the release while it is still local.
+func TestMakeReleaseNeedsEveryAsset(t *testing.T) {
+	repo, remote, logFile, env := releaseRepo(t, "rm dist/tincan-blood_darwin_arm64")
+	notes := filepath.Join(t.TempDir(), "NOTES.md")
+	os.WriteFile(notes, []byte("notes\n"), 0o644)
+	out, err := runRelease(t, repo, env, "VERSION=0.0.3", "NOTES="+notes, "SIGN=0", "CWS=0",
+		"RELEASE_REMOTE="+remote, "RELEASE_TINCAN=faketincan")
+	if err == nil || !strings.Contains(out, "dist/tincan-blood_darwin_arm64 was not built") {
+		t.Fatalf("err = %v:\n%s", err, out)
+	}
+	if tagExists(t, env, repo, "refs/tags/v0.0.3") || tagExists(t, env, remote, "refs/tags/v0.0.3") {
+		t.Fatalf("tag left behind:\n%s", out)
+	}
+	if _, err := os.Stat(logFile); err == nil {
+		t.Fatal("gh ran although a program is missing")
+	}
+}
+
 // The checks stop a real run: VERSION is required and must be semver, the
 // notes must exist, the tree must be clean, and HEAD must be the remote's
 // main.

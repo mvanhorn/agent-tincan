@@ -195,6 +195,10 @@ from $REPO_URL/releases"
 	dir="${TINCAN_INSTALL_DIR:-$HOME/.local/bin}"
 	mkdir -p "$dir" || die "cannot create $dir; set TINCAN_INSTALL_DIR to a directory you can write"
 	dest="$dir/tincan"
+	# mv would put the program inside a directory of that name.
+	for name in tincan tincan-go; do
+		[ ! -d "$dir/$name" ] || die "$dir/$name is a directory; move it away or set TINCAN_INSTALL_DIR. Nothing was installed."
+	done
 	# The order keeps tincan working if this stops halfway: a new Go program
 	# works beside any tincan, and tincan itself works alone when it is Go.
 	if [ -n "$pair" ]; then
@@ -208,6 +212,9 @@ from $REPO_URL/releases"
 	say "Installed $dest"
 	[ -z "$pair" ] || say "It is the Blood client, with the Go program beside it as tincan-go."
 	"$dest" version || die "$dest did not run"
+	if [ -n "$pair" ]; then
+		"$dir/tincan-go" version >/dev/null || die "$dir/tincan-go did not run"
+	fi
 
 	case ":$PATH:" in
 	*":$dir:"*) ;;

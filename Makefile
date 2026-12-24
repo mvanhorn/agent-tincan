@@ -104,9 +104,12 @@ blood:
 	printf 'namespace tincan\n\nconst VERSION: str = "%s"\nconst PLATFORM: str = "%s"\n' "$(VERSION)" "$(BLOOD_PLATFORM)" > blood/build.blood; \
 	(cd blood && BLOOD_CPU=generic $(BLOOD) build -o ../dist/tincan-blood_$(BLOOD_PLATFORM))
 
-# blood-linux puts the Linux Blood clients of VERSION in dist/. They are built
+# blood-linux puts the Linux Blood clients of VERSION in dist/, and the Mac one
+# when this machine cannot build it. They are built
 # and tested by the blood workflow on GitHub, from RELEASE_BRANCH, which must
 # be at HEAD.
+BLOOD_FETCH = linux_amd64 linux_arm64 $(if $(filter darwin_arm64,$(BLOOD_PLATFORM)),,darwin_arm64)
+
 blood-linux:
 	@set -e; \
 	head=$$(git rev-parse HEAD); \
@@ -121,7 +124,7 @@ blood-linux:
 	echo "waiting for https://github.com/$(RELEASE_REPO)/actions/runs/$$run"; \
 	gh run watch "$$run" --repo "$(RELEASE_REPO)" --exit-status --interval 30 >/dev/null; \
 	mkdir -p dist; \
-	for p in linux_amd64 linux_arm64; do \
+	for p in $(BLOOD_FETCH); do \
 		rm -f "dist/tincan-blood_$$p"; \
 		gh run download "$$run" --repo "$(RELEASE_REPO)" --name "tincan-blood_$$p" --dir dist; \
 		chmod +x "dist/tincan-blood_$$p"; \
@@ -289,6 +292,7 @@ release:
 	run sh -c 'cd dist && shasum -a 256 -c checksums.txt'; \
 	run $(MAKE) store; \
 	if [ "$(CWS)" != 0 ]; then run $(RELEASE_TINCAN) release-tools cws-upload --dry-run $(STORE_ZIP); fi; \
+	if [ -z "$$dry" ]; then for f in $$assets; do [ -f "$$f" ] || fail "$$f was not built, so the tag was not pushed"; done; fi; \
 	run git push "$(RELEASE_REMOTE)" "refs/tags/$$tag"; \
 	pushed=1; \
 	run gh release create "$$tag" --repo "$(RELEASE_REPO)" --verify-tag --title "$$tag" --notes-file "$(NOTES)" $$pre $$assets; \

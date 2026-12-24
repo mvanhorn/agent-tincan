@@ -132,7 +132,10 @@ def own_reply(b, r):
 def helper_reply(b, r):
     "The same for an ask that only Go can send."
     home = tempfile.mkdtemp(); a, w = Window(b, r.muse, home), Window(b, r.muse, home); a.hello(); w.hello(); ready(a, w); i, g = Host(go, r.instinct), Host(go, r.grokbot); i.hello(); g.hello()
-    a.tool("ask", to="instinct", also=["grokbot"], message="both?", wait_seconds=1); id = ident(i.text(i.tool("check_inbox"))); i.tool("reply", request_id=id, message="yes")
+    # Go decides what a key given twice means.
+    a.raw(b'{"jsonrpc":"2.0","id":"twice","method":"tools/call","params":{"name":"ask","arguments":{"to":"grokbot","to":"instinct","message":"both?","wait_seconds":1}}}\n'); assert a.read()["id"] == "twice"
+    assert b == go or subprocess.run(["pgrep", "-P", str(a.p.pid)], capture_output=True).stdout, "no helper made the call"
+    id = ident(i.text(i.tool("check_inbox"))); i.tool("reply", request_id=id, message="yes")
     assert until(lambda: a.turns, 5); time.sleep(1); assert not w.turns, w.turns
     return [a.turns, a.close(), w.close()]
 def busy(b, r):
@@ -157,6 +160,12 @@ def reused_pid(b, r):
     w = Window(b, r.muse); w.hello(); ready(w); w.save(procStart="Thu Dec 24 09:00:00 2026"); i = Host(go, r.instinct); i.hello()
     i.tool("ask", to="muse", message="hello?", wait_seconds=1); time.sleep(RECHECK + 3); assert not w.turns, w.turns
     return [w.front.polls(), w.front.busy(), w.close()]
+def moved_socket(b, r):
+    "A session that now listens elsewhere gets nothing at the old path, and is told once it is back."
+    w = Window(b, r.muse); w.hello(); ready(w); w.save(messagingSocketPath=w.path + "-new"); i = Host(go, r.instinct); i.hello()
+    i.tool("ask", to="muse", message="hello?", wait_seconds=1); time.sleep(3); assert not w.turns, w.turns
+    w.save(messagingSocketPath=w.path); assert until(lambda: w.turns, RECHECK + 5), "not told once back"
+    return [w.turns, w.front.busy(), w.close()]
 def bad_socket(kind):
     def run(b, r):
         w = Window(b, r.muse, sock=kind); w.hello(); ready(w); i = Host(go, r.instinct); i.hello(); i.tool("ask", to="muse", message="hello?", wait_seconds=1)
@@ -277,7 +286,7 @@ def lock(b, r):
 
 
 bad = 0
-tests = [three_windows, own_reply, helper_reply, busy, refused, reused_pid, bad_socket("missing"), bad_socket("refuse"), ending, pings, title, deliveries, own_and_shared, lock]
+tests = [three_windows, own_reply, helper_reply, busy, refused, reused_pid, moved_socket, bad_socket("missing"), bad_socket("refuse"), ending, pings, title, deliveries, own_and_shared, lock]
 if os.environ.get("LONG"): tests = [recovery]
 if os.environ.get("ONLY"): tests = [t for t in tests if t.__name__ in os.environ["ONLY"].split(",")]
 def attempt(t, b):
