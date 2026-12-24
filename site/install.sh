@@ -142,7 +142,7 @@ blood_usable() {
 		mac=$(sw_vers -productVersion 2>/dev/null || echo 0)
 		[ "${mac%%.*}" -ge 15 ] 2>/dev/null || { why="it needs macOS 15 or newer, and this is $mac"; return; }
 	fi
-	runs=$(TINCAN_ENGINE= "$tmp/$blood" version 2>/dev/null) || { why="it does not start here"; return; }
+	runs=$(TINCAN_ENGINE="" "$tmp/$blood" version 2>/dev/null) || { why="it does not start here"; return; }
 	[ "$runs" = "${tag#v}" ] || why="it says it is $runs"
 }
 
