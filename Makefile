@@ -136,11 +136,11 @@ blood-linux:
 		fi; \
 		sleep 30; \
 	done; \
-	mkdir -p dist; \
+	mkdir -p dist; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	for p in $(BLOOD_FETCH); do \
 		rm -f "dist/tincan-blood_$$p"; \
 		missed=0; while :; do \
-			into=$$(mktemp -d); \
+			into="$$tmp/$$p.$$missed"; mkdir "$$into"; \
 			! gh run download "$$run" --repo "$(RELEASE_REPO)" --name "tincan-blood_$$p-$(VERSION)" --dir "$$into" || break; \
 			missed=$$((missed + 1)); \
 			[ "$$missed" -lt 5 ] || { echo "make blood-linux: could not download tincan-blood_$$p" >&2; exit 1; }; \

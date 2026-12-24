@@ -658,7 +658,8 @@ func TestMakeBloodLinuxWaits(t *testing.T) {
 		wantErr              string
 	}{
 		{"calls fail now and then",
-			`case $n in 1|3|4) exit 1;; 2) echo "in_progress ";; *) echo "completed success";; esac`,
+			// 19 failures, an answer, 19 more: only those in a row count.
+			`case $n in 20) echo "in_progress ";; 40) echo "completed success";; *) exit 1;; esac`,
 			`[ $n -ne 1 ] || { echo part > "$dir/tincan-blood_$p"; exit 1; }`, ""},
 		{"the build fails", `echo "completed failure"`, ``, "ended with failure"},
 		{"no answer", `exit 1`, ``, "did not answer 20 times"},
@@ -692,8 +693,15 @@ esac
 			os.WriteFile(filepath.Join(bin, "sleep"), []byte("#!/bin/sh\n"), 0o755)
 
 			cmd := exec.Command("make", "-s", "blood-linux", "VERSION=0.0.0", "BLOOD_PLATFORM=darwin_arm64")
-			cmd.Dir, cmd.Env = repo, append(env, "TMPDIR="+t.TempDir())
+			// The fake mktemp makes its folder where the test can see it:
+			// macOS's own ignores TMPDIR.
+			tmp := t.TempDir()
+			os.WriteFile(filepath.Join(bin, "mktemp"), []byte("#!/bin/sh\nmkdir '"+tmp+"/d' && echo '"+tmp+"/d'\n"), 0o755)
+			cmd.Dir, cmd.Env = repo, env
 			out, err := cmd.CombinedOutput()
+			if left, _ := os.ReadDir(tmp); len(left) != 0 {
+				t.Errorf("a download folder was left behind: %v", left)
+			}
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(string(out), tc.wantErr) {
 					t.Fatalf("err = %v, want %q:\n%s", err, tc.wantErr, out)
