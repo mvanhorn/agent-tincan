@@ -76,6 +76,23 @@ def versions(b, r):
 def discover(b, r):
     h = Host(b, r.instinct)
     return [h.ask("server/discover", {}), h.close()]
+def modern(b, r):
+    "MCP 2026-07-28, which Claude Code speaks: no initialize, and every request carries its own version."
+    M = "io.modelcontextprotocol/"; meta = {M + "protocolVersion": "2026-07-28", M + "clientInfo": {"name": "claude-code", "version": "2.1"}, M + "clientCapabilities": {}}; out = []
+    def with_meta(h, method, meta=meta, **p): x = h.ask(method, {**p, "_meta": meta}); out.append(x); return x
+    call = lambda h, name, meta=meta, **a: with_meta(h, "tools/call", meta, name=name, arguments=a)
+    note = lambda h, id: h.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}})
+    h = Host(b, r.muse); with_meta(h, "server/discover"); with_meta(h, "tools/list"); call(h, "list_agents"); id = ident(h.text(call(h, "ask", to="instinct", message="hi", wait_seconds=1)))
+    call(h, "get_reply", request_id=id); call(h, "claim", request_id="0" * 20); call(h, "list_rooms"); call(h, "nope"); call(h, "ask", to=1)
+    for m in ("ping", "nope", "resources/list", "prompts/list", "events/list", "events/poll", "server/discover"): with_meta(h, m)
+    with_meta(h, "tools/list", cursor="x"); out += [h.ask("tools/list", {}), h.tool("list_agents"), h.tool("list_rooms"), h.ask("ping"), h.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "x", "version": "1"}})]
+    for bad in ({**meta, M + "protocolVersion": "2025-06-18"}, {**meta, M + "protocolVersion": "2027-01-01"}, {M + "protocolVersion": "2026-07-28"}, {**meta, M + "clientInfo": 3}): with_meta(h, "tools/list", bad); call(h, "list_agents", bad)
+    for id, wants in (("a", {"toolsListChanged": True, "promptsListChanged": True, "resourceSubscriptions": ["a://b"]}), (77, {}), ("c", {"toolsListChanged": True})): h.send({"jsonrpc": "2.0", "id": id, "method": "subscriptions/listen", "params": {"notifications": wants, "_meta": meta}}); out.append(h.read()); wants or out.append(h.read())
+    with_meta(h, "subscriptions/listen"); note(h, 77); note(h, "none"); call(h, "list_agents"); call(h, "list_rooms"); note(h, "a"); out.append(h.read())
+    out += [h.close(), h.read(5), [{k: v if k in ("client", "tool_calls") else bool(v) for k, v in l.items() if k != "parent"} for l in h.launches()]]
+    for opening in ({}, {"_meta": {M + "clientCapabilities": 3}}, {"_meta": {M + "clientInfo": 3}}, {"_meta": {M + "protocolVersion": "2025-11-25"}}, {"_meta": {M + "protocolVersion": "2027-01-01"}}, [1]):
+        h = Host(b, r.muse); out += [h.ask("server/discover", opening), h.ask("tools/list", {}), h.tool("list_agents")]; with_meta(h, "tools/list"); out.append(h.close())
+    h = Host(b, r.muse); out.append(h.hello()); with_meta(h, "tools/list"); call(h, "list_agents"); with_meta(h, "ping"); return out + [h.ask("ping"), h.hello(), h.close()]
 def framed(b, r):
     h = Host(b, r.instinct, framed=True)
     return [h.hello(), h.ask("tools/list"), h.tool("list_agents"), h.close()]
@@ -154,7 +171,7 @@ def no_relay(b, r):
     e = {"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"]}
     p = subprocess.run([b, "mcp"], env=e, input="", capture_output=True, text=True, timeout=30); return [p.returncode, p.stdout, p.stderr]
 bad = 0
-for t in [handshake, versions, discover, framed, errors, conversation, everyday, files, parallel, burst, record, no_relay]:
+for t in [handshake, versions, discover, modern, framed, errors, conversation, everyday, files, parallel, burst, record, no_relay]:
     got = []
     for b in (go, other):
         with Relay() as r:
