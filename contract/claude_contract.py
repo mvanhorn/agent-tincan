@@ -127,6 +127,7 @@ def own_reply(b, r):
         assert until(lambda: a.turns, 5), "the asking window was not told"
         time.sleep(1); assert not w.turns and len(a.turns) == 1, (a.turns, w.turns)
         got = a.tool("check_inbox"); assert "green" in a.text(got), got
+        assert until(lambda: a.front.seen("/replies/ack"), 5), "the reply was never marked read"
         out += [a.turns, hidden(record(home)), a.front.polls(), a.front.others(), w.front.polls(), a.close(), w.close(), i.close()]
     return out
 def helper_reply(b, r):

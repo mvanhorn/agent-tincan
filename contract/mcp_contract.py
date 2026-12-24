@@ -16,7 +16,7 @@ def scrub(s):
     s = re.sub(r"\b(REPLY|TASK) [A-Z2-7]{16}\b", r"\1 <mark>", s)
     s = re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:\d\d)", "<time>", s)
     s = re.sub(r"127\.0\.0\.1:\d+", "<addr>", s)
-    s = re.sub(r"\b\d{1,2}:\d\d(:\d\d)?\b( [AP]M)?", "<clock>", s)
+    s = re.sub(r"(?<!\d)\d{1,2}:\d\d(:\d\d)?\b( [AP]M)?", "<clock>", s)
     return re.sub(r"\b(just now|\d+s( ago)?)", "<age>", s)
 class Relay:
     def __init__(self, **env): self.env = env
