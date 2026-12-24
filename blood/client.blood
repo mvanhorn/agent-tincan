@@ -1,0 +1,299 @@
+namespace tincan
+
+/// Who is calling the relay. A plain value, so every worker has its own.
+struct Caller {
+    config: Config,
+    session: str,
+    project: str,
+    /// The Go helper's path and environment.
+    go: str,
+    env: Vec<str>,
+    /// Where the relay answers, which can change while this runs.
+    base: std.sync.Mutex<str>,
+    /// The relay as a hint to rejoin names it, or "" when Go must give the hint.
+    hint: str,
+    /// What that relay proves itself with, "" until it is known.
+    key: std.sync.Mutex<str>,
+    /// When a moved relay was last looked for.
+    looked: std.sync.Mutex<Option<u64>>,
+    /// When the addresses a relay named were last asked.
+    probed: std.sync.Mutex<Option<u64>>,
+    /// Whether this session is being woken by its socket. Every call says so.
+    waking: std.sync.Atomic<bool>,
+    /// The asks this session sent, whose replies it announces itself.
+    sent: std.sync.Mutex<Set<str>>,
+    /// The replies this session's calls are showing, by id and generation, and
+    /// when each was marked read, 0 before that.
+    shown: std.sync.Mutex<Map<str, u64>>,
+    /// The groups this session asked, newest last.
+    groups: std.sync.Mutex<Vec<Group>>,
+    /// The claimed asks the relay's last answer named, as its header.
+    held: std.sync.Mutex<str>,
+    /// When this caller's time is up, on the monotonic clock, or 0.
+    until: std.sync.Atomic<u64>,
+    /// Whether the last call gave up on a relay it could not reach after all
+    /// its tries, which Go need not make again.
+    tried: std.sync.Atomic<bool>,
+    /// Set once the relay has said it has rooms.
+    rooms: std.sync.Atomic<bool>,
+}
+
+/// How a relay call failed.
+enum CallError {
+    /// Nothing reached the relay, so the call can be made again.
+    Unsent,
+    /// The relay answered with an error.
+    Refused { code: u16, message: str, held: str },
+    /// The relay may have taken the call; its answer never came.
+    Lost,
+    /// The relay's answer is longer than the caller takes.
+    TooLarge,
+}
+
+/// What the relay said, and the asks it says this agent holds.
+struct Answer {
+    body: std.json.Value,
+    held: str,
+}
+
+const API_TIMEOUT_MS: u64 = 30_000
+
+/// What a tool or command may use.
+bundle Work = { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc }
+
+/// What a relay call may use.
+bundle Net = { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+
+/// How long Go waits between tries of a call that never connected: long
+/// enough for a tailnet path or a sandbox's tunnel to come back.
+const CONNECT_RETRY_MS: [u64; 4] = [1000, 2000, 4000, 8000]
+const CONNECT_MS: u64 = 5000
+
+/// Makes one relay call with a JSON answer. `body` is JSON, "" for none. An
+/// answer with nothing in it is none, but for a look's 204 that says so.
+fn relay_call(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> Answer needs { Net } fails { CallError } {
+    ask_relay(c, method, path, body, timeout_ms, false)?
+}
+
+/// `relay_call` for a caller to whom the relay's yes is enough.
+fn tell_relay(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> Answer needs { Net } fails { CallError } {
+    ask_relay(c, method, path, body, timeout_ms, true)?
+}
+
+fn ask_relay(c: Caller, method: str, path: str, body: str, timeout_ms: u64, empty_ok: bool) -> Answer needs { Net } fails { CallError } {
+    let r = raw_call(c, method, path, if body == "" { .None } else { .Some(std.bytes.of_str(body)) }, "application/json", timeout_ms, MAX_RESPONSE)?
+    let held = r.header("X-Tincan-Held") ?? ""
+    // What changes something answers with what it made or changed.
+    if r.body.len() == 0 && !empty_ok && (r.status != 204 || method != "GET") { fail .Lost }
+    if r.body.len() == 0 { return Answer { body: .Null, held } }
+    let v = std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => fail .Lost }
+    if method != "GET" && !empty_ok && !v.is_object() { fail .Lost }
+    Answer { body: v, held }
+}
+
+/// Makes one relay call and returns an answer that is not an error. A call
+/// that found no way to the relay is made again, as Go does, while a caller
+/// with a short limit has time. A refused one is not: something answered where
+/// the relay was, so the relay has likely moved. A relay that answers at
+/// another address it named is followed there.
+fn raw_call(c: Caller, method: str, path: str, body: Option<Vec<u8>>, mime: str, limit_ms: u64, max: u64) -> http.ClientResponse needs { Net } fails { CallError } {
+    let tries: u64 = 0
+    loop {
+        let timeout_ms = time_left(c, limit_ms)
+        if timeout_ms == 0 { fail .Lost }
+        let blip = false
+        let from = c.base.with { mut b => b.clone() }
+        let r = try raw_once(c, method, path, body, mime, timeout_ms, max, mut blip)
+        if !blip || tries >= CONNECT_RETRY_MS.len() || timeout_ms < CONNECT_RETRY_MS[tries] + CONNECT_MS {
+            c.tried.store(blip && tries >= CONNECT_RETRY_MS.len(), .Release)
+            let lost = r is .Err(.Unsent) && timeout_ms >= API_TIMEOUT_MS && follow_known(c, from)
+            if lost {
+                let rest = time_left(c, limit_ms)
+                if rest == 0 { fail .Unsent }
+                return raw_once(c, method, path, body, mime, rest, max, mut blip)?
+            }
+            match move r { .Ok(x) => return x, .Err(e) => fail e }
+        }
+        std.sys.Clock.sleep(std.time.millis(CONNECT_RETRY_MS[tries].to_i64()))
+        tries += 1
+    }
+}
+
+/// `limit_ms`, or what is left of the caller's time when that is less.
+fn time_left(c: Caller, limit_ms: u64) -> u64 needs { std.sys.Clock } {
+    let until = c.until.load(.Acquire)
+    if until == 0 { return limit_ms }
+    let now = std.sys.Clock.now()
+    if now >= until { 0 } else { std.num.min(limit_ms, (until - now) / 1_000_000 + 1) }
+}
+
+/// `raw_call` without its retries. `blip` is set when the connection never
+/// opened and nothing refused it.
+fn raw_once(c: Caller, method: str, path: str, body: Option<Vec<u8>>, mime: str, timeout_ms: u64, max: u64, mut blip: bool) -> http.ClientResponse needs { http.Client } fails { CallError } {
+    let url = "${c.base.with { mut b => b.clone() }}$path"
+    let features = if c.waking.load(.Acquire) { "ping,kept-open,socket-wake" } else { "ping,kept-open" }
+    let made = try {
+        let req = (if method == "GET" { http.ClientRequest.get(url) } else if method == "PUT" { http.ClientRequest.put(url) } else if method == "DELETE" { http.ClientRequest.delete(url) } else { http.ClientRequest.post(url) })
+            .with_header("X-Tincan-Features", features)?
+            .with_header("X-Tincan-Version", VERSION)?
+            .with_header("X-Tincan-Platform", PLATFORM)?
+            .with_max_response_bytes(max)
+            .with_timeout(http.ClientTimeout { connect_ms: CONNECT_MS, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms })
+        if c.config.agent != "" { req = req.with_header("X-Tincan-Agent", c.config.agent)? }
+        if c.project != "" { req = req.with_header("X-Tincan-Project", c.project)? }
+        if c.session != "" { req = req.with_header("X-Tincan-Session", c.session)? }
+        if body is .Some(b) {
+            if mime != "" { req = req.with_header("Content-Type", mime)? }
+            req = req.with_bytes_body(b.clone())
+        }
+        req
+    }
+    let .Ok(req) = made else { fail .Unsent }
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Request { kind: .Connect { detail }, .. } => { blip = !refused(detail); fail .Unsent },
+        http.ClientError.Request { kind: .Dns { .. }, .. } => { blip = true; fail .Unsent },
+        http.ClientError.Request { kind: .Timeout { phase: .Connect }, .. } => { blip = true; fail .Unsent },
+        http.ClientError.Request { .. } => fail .Lost,
+        http.ClientError.Response { kind: .BodyTooLarge { .. }, .. } => fail .TooLarge,
+        http.ClientError.Response { .. } => fail .Lost,
+    }
+    let held = resp.header("X-Tincan-Held") ?? ""
+    c.held.with { mut h => h = held.clone() }
+    if resp.status < 300 { return resp }
+    let message = ""
+    if (try std.json.Value.parse_bytes(resp.body)) is .Ok(v) { message = field(v, "error") }
+    if message == "" { message = (std.bytes.to_str(resp.body) ?? "").trim() }
+    fail .Refused { code: resp.status, message, held }
+}
+
+/// Whether a failed connection was turned away: ECONNREFUSED on macOS or Linux.
+fn refused(detail: str) -> bool {
+    detail.contains("code: 61") || detail.contains("code: 111") || detail.contains("refused")
+}
+
+/// Whether the relay does not know this machine, which Go explains.
+fn not_joined(e: CallError) -> bool {
+    match e { .Refused { message, .. } => message.contains("not a joined agent"), _ => false }
+}
+
+/// The text of a refusal. One that does not know this machine says how to
+/// rejoin, as Go does.
+fn refusal_text(c: Caller, code: u16, message: str) -> str {
+    let text = "relay: $message (HTTP $code)"
+    if message.contains("not a joined agent") { text.push("\nIf this machine was rebuilt or lost its config, run `tincan rejoin --relay ${c.hint}` yourself (add --proxy <url> if you reach the relay through a proxy). Only a machine that was never joined needs an invite from an admin.") }
+    text
+}
+
+/// The text of a failed call, as Go words it where Go has words for it.
+fn call_error_text(e: CallError) -> str {
+    match e {
+        .Unsent => "the relay cannot be reached",
+        .Refused { code, message, .. } => "relay: $message (HTTP $code)",
+        .Lost => "the relay did not answer in time",
+        .TooLarge => "the relay's answer is too long",
+    }
+}
+
+/// `id` as one path segment.
+fn path_id(id: str) -> str {
+    let b = std.text.Builder.new()
+    for c in std.bytes.of_str(id) {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || c == '$' || c == '&' || c == '+' || c == '=' || c == ':' || c == '@' {
+            b.push_byte(c)
+        } else {
+            b.push_byte('%')
+            b.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+    b.finish()
+}
+
+/// `s` as one value in a query.
+fn query_text(s: str) -> str {
+    let b = std.text.Builder.new()
+    for c in std.bytes.of_str(s) {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+            b.push_byte(c)
+        } else if c == ' ' { b.push_byte('+') } else {
+            b.push_byte('%')
+            b.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+    b.finish()
+}
+
+const FIND_EVERY_NS: u64 = 30_000_000_000
+const FIND_TIMEOUT_MS: u64 = 60_000
+
+/// Looks for a relay that no longer answers where it was, at most every
+/// FIND_EVERY_NS. Only Go can search the tailnet for it. It saves what it
+/// finds in the config, where this and every later process reads it.
+fn find_relay(c: Caller) needs { Net, std.sys.Process } {
+    let now = std.sys.Clock.now()
+    let due = c.looked.with { mut at =>
+        let ok = if at is .Some(t) { now - t >= FIND_EVERY_NS } else { true }
+        if ok { at = .Some(now) }
+        ok
+    }
+    if !due || follow_config(c) || follow_known(c, c.base.with { mut b => b.clone() }) { return }
+    let known = read_config(c.config.path, "") catch { NeedsGo { .. } => return }
+    // Without the relay's key there is no telling it from another machine.
+    if known_key(c, known) != "" { ask_go(c) }
+}
+
+/// Makes Go call the relay once, which has it search for a relay that moved.
+fn ask_go(c: Caller) needs { Net, std.sys.Process } {
+    let limit = time_left(c, FIND_TIMEOUT_MS)
+    if c.config.fixed || limit == 0 { return }
+    let cmd = std.sys.command(c.go)
+    cmd.args.push("agents")
+    cmd.env = .Some(bound_env(c))
+    cmd.timeout_ns = limit * 1_000_000
+    let _ = try std.sys.Process.run_status(cmd)
+    let _ = follow_config(c)
+}
+
+/// Moves to the relay address in the config. True when it is a new one. The
+/// file may since have been given to another agent or relay, so it must still
+/// name this agent, and what answers there must prove itself.
+fn follow_config(c: Caller) -> bool needs { Net } {
+    if c.config.fixed { return false }
+    let now = read_config(c.config.path, "") catch { NeedsGo { .. } => return false }
+    let old = c.base.with { mut b => b.clone() }
+    if now.relay == old || now.agent != c.config.agent { return false }
+    let key = known_key(c, now)
+    if key == "" || !proves(c, now.relay, key) { return false }
+    c.base.with { mut b => b = now.relay.clone() }
+    true
+}
+
+/// The key of the relay this caller uses: its own, or the one another process
+/// learned for the same agent at the same address.
+fn known_key(c: Caller, now: Config) -> str {
+    let base = c.base.with { mut b => b.clone() }
+    c.key.with { mut k =>
+        if k == "" && now.agent == c.config.agent && now.relay == base { k = now.key.clone() }
+        k.clone()
+    }
+}
+
+/// A caller for `config`, with nothing asked yet.
+fn new_caller(config: Config, session: str, project: str, until: u64) -> Caller needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    Caller {
+        config: config.clone(), session: session.clone(), project: project.clone(), go: go_path(), env: helper_env(session, config.path), hint: "",
+        base: std.sync.Mutex.new(config.relay.clone()), key: std.sync.Mutex.new(if config.fixed { "" } else { config.key.clone() }), looked: std.sync.Mutex.new(.None), probed: std.sync.Mutex.new(.None), waking: std.sync.Atomic.new(false),
+        sent: std.sync.Mutex.new(Set.new<str>()), shown: std.sync.Mutex.new(Map.new<str, u64>()), groups: std.sync.Mutex.new([]), held: std.sync.Mutex.new(""), until: std.sync.Atomic.new(until), tried: std.sync.Atomic.new(false), rooms: std.sync.Atomic.new(false),
+    }
+}
+
+fn close_caller(move c: Caller) {
+    let Caller { config: _, session: _, project: _, go: _, env: _, hint: _, base, key, looked, probed, waking: _, sent, shown, groups, held, until: _, tried: _, rooms: _ } = move c
+    let _ = std.sync.Mutex.into_inner(move base)
+    let _ = std.sync.Mutex.into_inner(move key)
+    let _ = std.sync.Mutex.into_inner(move shown)
+    let _ = std.sync.Mutex.into_inner(move looked)
+    let _ = std.sync.Mutex.into_inner(move probed)
+    let _ = std.sync.Mutex.into_inner(move sent)
+    let _ = std.sync.Mutex.into_inner(move groups)
+    let _ = std.sync.Mutex.into_inner(move held)
+}

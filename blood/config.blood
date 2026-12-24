@@ -1,0 +1,136 @@
+namespace tincan
+
+/// The saved connection to a relay, with environment overrides applied.
+pub struct Config {
+    pub relay: str,
+    pub agent: str,
+    pub path: str,
+    /// What the relay proves itself with, "" until Go has learned it.
+    pub key: str,
+    /// Where the relay said it can also be reached.
+    pub urls: Vec<str>,
+    /// Whether the environment, not the file, names the relay.
+    pub fixed: bool,
+    /// Whether the key and addresses should be learned again.
+    pub stale: bool,
+}
+
+/// Why this program cannot serve a command itself. The Go companion can.
+@derive(Copy)
+pub struct NeedsGo {}
+
+fn env_or(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+fn home_dir() -> str needs { std.sys.Env } fails { NeedsGo } {
+    let h = env_or("HOME")
+    if h == "" { fail NeedsGo {} }
+    h
+}
+
+fn expand_home(p: str) -> str needs { std.sys.Env } fails { NeedsGo } {
+    if p.starts_with("~/") { std.path.normalize("${home_dir()?}/${p[2..p.len()]}") } else { p.clone() }
+}
+
+/// Where the agent config lives: `TINCAN_CONFIG`, else the OS config directory.
+fn config_path() -> str needs { std.sys.Env } fails { NeedsGo } {
+    let p = env_or("TINCAN_CONFIG")
+    if p != "" { return expand_home(p)? }
+    default_config_path()?
+}
+
+fn default_config_path() -> str needs { std.sys.Env } fails { NeedsGo } {
+    if PLATFORM.starts_with("darwin") {
+        return "${home_dir()?}/Library/Application Support/tincan/client.json"
+    }
+    let xdg = env_or("XDG_CONFIG_HOME")
+    if xdg != "" {
+        if !xdg.starts_with("/") { fail NeedsGo {} }
+        return "$xdg/tincan/client.json"
+    }
+    "${home_dir()?}/.config/tincan/client.json"
+}
+
+fn field(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+fn trim_slashes(s: str) -> str {
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == '/' { n -= 1 }
+    s[0..n].clone()
+}
+
+/// How long what is known of the relay counts as fresh.
+const RELAY_INFO_NS: i64 = 86_400_000_000_000
+
+/// Loads the config, or fails `NeedsGo` when the relay is one this program
+/// cannot reach itself: none configured, https, or behind a proxy.
+fn load_config() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { NeedsGo } {
+    for name in ["TINCAN_PROXY", "HTTP_PROXY", "http_proxy"] {
+        if env_or(name) != "" { fail NeedsGo {} }
+    }
+    read_config(config_path()?, env_or("TINCAN_RELAY"))?
+}
+
+const CONFIG_KEYS: [str; 7] = ["relay", "proxy", "agent", "relay_key", "relay_urls", "relay_info_at", "proxy_credentials_from_env"]
+
+/// Whether `s` is a time Go reads. It reads years this program's times cannot
+/// hold, so the rest is checked in a year they can.
+fn dated(s: str) -> bool {
+    if s.len() < 20 || s.byte(10) != 'T' || s.byte(17) == '6' { return false }
+    let year: u64 = 0
+    for i in 0..4u64 {
+        let d = s.byte(i)
+        if d < '0' || d > '9' { return false }
+        year = year * 10 + (d - '0').to_u64()
+    }
+    for b in std.bytes.of_str(s) { if b == ' ' || b == ',' || b == 'z' { return false } }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    moment("${if leap { "2000" } else { "2001" }}${s[4..s.len()]}") is .Some(_)
+}
+
+/// Whether Go would read `v` as this program does. Go takes a name in any case,
+/// and the last when there are two, and refuses a value of the wrong kind.
+fn plain_config(v: std.json.Value) -> bool {
+    if !v.is_object() { return false }
+    let seen: Vec<str> = []
+    for (name, _) in members(v) {
+        for b in std.bytes.of_str(name) { if b >= 128 { return false } }
+        let known = std.text.ascii_lower_str(name).clone()
+        if !CONFIG_KEYS.to_vec().contains(known) { continue }
+        if name != known || seen.contains(known) { return false }
+        seen.push(known)
+        let .Some(x) = v.get_view(name) else { return false }
+        if x.is_null() { continue }
+        let ok = if name == "relay_urls" { all_text(x) } else if name == "proxy_credentials_from_env" { x.is_bool() } else { x.is_str() }
+        if !ok || (name == "relay_info_at" && !dated(x.as_str() ?? "")) { return false }
+        if (name == "agent" || name == "relay") && (x.as_str() ?? "").contains(" ") { return false }
+    }
+    true
+}
+
+/// Reads the config at `path`, with `over` in place of its relay unless "".
+fn read_config(path: str, over: str) -> Config needs { std.sys.Fs, std.sys.Clock } fails { NeedsGo } {
+    let c = Config { relay: "", agent: "", path: path.clone(), key: "", urls: [], fixed: over != "", stale: false }
+    let found = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail NeedsGo {} }
+    if found {
+        let raw = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => fail NeedsGo {},
+            std.Malformed { .. } => fail NeedsGo {},
+        }
+        let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail NeedsGo {} }
+        if !plain_config(v) || field(v, "proxy") != "" { fail NeedsGo {} }
+        c.relay = field(v, "relay")
+        c.agent = field(v, "agent")
+        c.key = field(v, "relay_key")
+        c.urls = texts(v, "relay_urls")
+        let learned = moment(field(v, "relay_info_at")) ?? 0
+        c.stale = !c.fixed && (c.key == "" || std.sys.Clock.wall().ns - learned > RELAY_INFO_NS)
+    }
+    if c.fixed { c.relay = over.clone() }
+    c.relay = trim_slashes(c.relay)
+    if !c.relay.starts_with("http://") { fail NeedsGo {} }
+    c
+}

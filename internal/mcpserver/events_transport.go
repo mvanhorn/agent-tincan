@@ -51,6 +51,9 @@ type EventsTransportOptions struct {
 	StreamBufferSize int
 	Now              func() time.Time
 	PingResponder    client.PingResponder
+	// After numbers the events from here on, for a server that takes over
+	// from one whose events are lost: an older cursor is then truncated.
+	After int64
 }
 
 // EventsTransport wraps a stdio (or in-memory) MCP transport to advertise and
@@ -102,6 +105,8 @@ func (t *EventsTransport) Connect(ctx context.Context) (mcp.Connection, error) {
 	if streamBufSize <= 0 {
 		streamBufSize = stdioStreamBufSize
 	}
+	ring := newStdioEventRing(maxLog, streamBufSize, nowFn)
+	ring.maxSeq, ring.evictedSeq = t.Opts.After, t.Opts.After
 	connCtx, cancel := context.WithCancel(context.Background())
 	return &eventsConn{
 		inner:           innerConn,
@@ -112,7 +117,7 @@ func (t *EventsTransport) Connect(ctx context.Context) (mcp.Connection, error) {
 		recheckDelay:    recheck,
 		minHeartbeat:    minHB,
 		now:             nowFn,
-		ring:            newStdioEventRing(maxLog, streamBufSize, nowFn),
+		ring:            ring,
 		pendingInit:     map[string]string{},
 		pendingDiscover: map[string]struct{}{},
 		activeStreams:   map[string]context.CancelFunc{},

@@ -26,7 +26,7 @@ func TestUpdateSavedRelayWaitsForConfigLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- updateSavedRelay(path, "http://old:8787", "http://new:8787") }()
+	go func() { done <- updateSavedRelay(path, "http://old:8787", "http://new:8787", "muse", "k") }()
 	select {
 	case err := <-done:
 		t.Fatalf("rewrote the config while another writer held its lock (err %v)", err)
@@ -67,7 +67,7 @@ func TestUpdateSavedRelayGivesUpOnAStuckLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- updateSavedRelay(path, "http://old:8787", "http://new:8787") }()
+	go func() { done <- updateSavedRelay(path, "http://old:8787", "http://new:8787", "muse", "k") }()
 	select {
 	case err := <-done:
 		if err == nil {
@@ -147,5 +147,25 @@ func TestRelayMoveSaveRetryLeavesAChangedFile(t *testing.T) {
 	r.retrySave("http://old:8787", "http://new:8787")
 	if c := readConfig(t, path); c.Relay != "http://chosen:8787" {
 		t.Fatalf("config %+v, want the other writer's relay kept", c)
+	}
+}
+
+// A config given to another agent or another relay while a move was looked for
+// is left as it is.
+func TestUpdateSavedRelayLeavesAnotherAgentsConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "client.json")
+	for _, c := range []Config{
+		{Relay: "http://old:8787", Agent: "ann", RelayKey: "k"},
+		{Relay: "http://old:8787", Agent: "muse", RelayKey: "theirs"},
+	} {
+		if err := SaveConfigTo(path, c); err != nil {
+			t.Fatal(err)
+		}
+		if err := updateSavedRelay(path, "http://old:8787", "http://new:8787", "muse", "k"); err != nil {
+			t.Fatal(err)
+		}
+		if got := readConfig(t, path); got.Relay != c.Relay || got.Agent != c.Agent || got.RelayKey != c.RelayKey {
+			t.Fatalf("config %+v, want %+v left alone", got, c)
+		}
 	}
 }

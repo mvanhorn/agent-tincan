@@ -591,8 +591,8 @@ func TestMakeDistListsWindowsBinaries(t *testing.T) {
 	}
 }
 
-// releaseRepo makes a git repo holding the real Makefile with dist,
-// checksums and store replaced by fakes, a bare remote with main pushed,
+// releaseRepo makes a git repo holding the real Makefile with dist, the
+// Blood builds and store replaced by fakes, a bare remote with main pushed,
 // and fake gh and tincan commands that log their arguments. storeRecipe is
 // the fake store recipe.
 func releaseRepo(t *testing.T, storeRecipe string) (repo, remote, logFile string, env []string) {
@@ -617,7 +617,8 @@ func releaseRepo(t *testing.T, storeRecipe string) (repo, remote, logFile string
 		"extension:\n\tmkdir -p dist\n" +
 		"mac-app:\n\ttrue\n" +
 		"dist:\n\tmkdir -p dist && for f in tincan_darwin_amd64 tincan_darwin_arm64 tincan_linux_amd64 tincan_linux_arm64 tincan_windows_amd64.exe tincan_windows_arm64.exe tincan-history-extension.zip; do echo $$f > dist/$$f; done\n" +
-		"checksums:\n\tcd dist && shasum -a 256 tincan_* > checksums.txt\n" +
+		"blood:\n\techo blood > dist/tincan-blood_darwin_arm64\n" +
+		"blood-linux:\n\tfor p in linux_amd64 linux_arm64; do echo blood > dist/tincan-blood_$$p; done\n" +
 		"store:\n\t" + storeRecipe + "\n"
 	if err := os.WriteFile(filepath.Join(repo, "Makefile"), append(mk, fakes...), 0o644); err != nil {
 		t.Fatal(err)
@@ -686,6 +687,7 @@ func TestMakeReleaseDryRun(t *testing.T) {
 		"git tag -a v0.0.0 -m v0.0.0",
 		"make mac-app VERSION=0.0.0",
 		"make dist VERSION=0.0.0 MACAPP=1",
+		"make blood blood-linux VERSION=0.0.0",
 		"make sign-mac notarize-mac VERSION=0.0.0",
 		"make checksums",
 		"sh -c cd dist && shasum -a 256 -c checksums.txt",
@@ -693,7 +695,8 @@ func TestMakeReleaseDryRun(t *testing.T) {
 		"faketincan release-tools cws-upload --dry-run dist/tincan-history-extension-store.zip",
 		"git push " + remote + " refs/tags/v0.0.0",
 		"gh release create v0.0.0 --repo mvanhorn/agent-tincan --verify-tag --title v0.0.0 --notes-file " + notes +
-			" dist/checksums.txt dist/tincan-history-extension.zip dist/tincan_darwin_amd64 dist/tincan_darwin_arm64 dist/tincan_linux_amd64 dist/tincan_linux_arm64 dist/tincan_windows_amd64.exe dist/tincan_windows_arm64.exe",
+			" dist/checksums.txt dist/tincan-history-extension.zip dist/tincan_darwin_amd64 dist/tincan_darwin_arm64 dist/tincan_linux_amd64 dist/tincan_linux_arm64 dist/tincan_windows_amd64.exe dist/tincan_windows_arm64.exe" +
+			" dist/tincan-blood_darwin_arm64 dist/tincan-blood_linux_amd64 dist/tincan-blood_linux_arm64",
 		"faketincan release-tools cws-upload --publish dist/tincan-history-extension-store.zip",
 	}
 	if strings.Join(steps, "\n") != strings.Join(want, "\n") {
@@ -743,6 +746,12 @@ func TestMakeReleaseRuns(t *testing.T) {
 		!strings.HasPrefix(calls[2], "faketincan release-tools cws-upload --publish") {
 		t.Fatalf("calls:\n%s", b)
 	}
+	sums, _ := os.ReadFile(filepath.Join(repo, "dist", "checksums.txt"))
+	for _, name := range []string{"tincan-blood_darwin_arm64", "tincan-blood_linux_amd64", "tincan-blood_linux_arm64"} {
+		if !strings.Contains(calls[1], "dist/"+name) || !strings.Contains(string(sums), "  "+name+"\n") {
+			t.Errorf("%s is not in the release and its checksums:\n%s\n%s", name, calls[1], sums)
+		}
+	}
 	// A second run refuses the existing tag.
 	if out, err := runRelease(t, repo, env, "VERSION=0.0.1-rc1", "NOTES="+notes, "SIGN=0",
 		"RELEASE_REMOTE="+remote, "RELEASE_TINCAN=faketincan"); err == nil || !strings.Contains(out, "already exists") {
@@ -768,6 +777,24 @@ func TestMakeReleaseFailureDeletesLocalTag(t *testing.T) {
 	}
 	if _, err := os.Stat(logFile); err == nil {
 		t.Fatal("gh or the release tools ran after a failure")
+	}
+}
+
+// A program that was not built stops the release while it is still local.
+func TestMakeReleaseNeedsEveryAsset(t *testing.T) {
+	repo, remote, logFile, env := releaseRepo(t, "rm dist/tincan-blood_darwin_arm64")
+	notes := filepath.Join(t.TempDir(), "NOTES.md")
+	os.WriteFile(notes, []byte("notes\n"), 0o644)
+	out, err := runRelease(t, repo, env, "VERSION=0.0.3", "NOTES="+notes, "SIGN=0", "CWS=0",
+		"RELEASE_REMOTE="+remote, "RELEASE_TINCAN=faketincan")
+	if err == nil || !strings.Contains(out, "dist/tincan-blood_darwin_arm64 was not built") {
+		t.Fatalf("err = %v:\n%s", err, out)
+	}
+	if tagExists(t, env, repo, "refs/tags/v0.0.3") || tagExists(t, env, remote, "refs/tags/v0.0.3") {
+		t.Fatalf("tag left behind:\n%s", out)
+	}
+	if _, err := os.Stat(logFile); err == nil {
+		t.Fatal("gh ran although a program is missing")
 	}
 }
 

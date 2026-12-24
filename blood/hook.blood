@@ -1,0 +1,58 @@
+namespace tincan
+
+/// How long the oldest request has waited: "14m", "23h", "3d".
+fn queue_age(ns: i64) -> str {
+    let minutes = if ns > 0 { ns / 60_000_000_000 } else { 0 }
+    if minutes >= 48 * 60 { return "${minutes / 1440}d" }
+    if minutes >= 60 { return "${minutes / 60}h" }
+    "${minutes}m"
+}
+
+fn count_noun(n: i64, one: str, many: str) -> str {
+    if n == 1 { "1 $one" } else { "$n $many" }
+}
+
+/// A count from the relay, 0 when absent or null. Anything else is a relay
+/// this program does not understand.
+fn int_at(v: std.json.Value, key: str) -> i64 fails { NeedsGo } {
+    let .Some(x) = v.get_view(key) else { return 0 }
+    if x.is_null() { return 0 }
+    let .Some(n) = x.as_i64() else { fail NeedsGo {} }
+    n
+}
+
+/// The line a host hook prints for one peek at the relay, or "" when nothing
+/// waits. Pings are left out: they are answered without the model.
+fn hook_line(w: std.json.Value, now_ns: i64) -> str fails { NeedsGo } {
+    let queued = int_at(w, "queued")?
+    let requests = queued - int_at(w, "pings")?
+    if requests < 0 { requests = 0 }
+    let oldest: Option<i64> = .None
+    if w.get_view("pending") is .Some(pending) {
+        for i in 0..pending.len() {
+            let .Some(p) = pending.at_view(i) else { continue }
+            if field(p, "kind") == "ping" { continue }
+            // Go leaves the year 1 as its "no time", which is not a moment.
+            let .Some(at) = moment(field(p, "created_at")) else { continue }
+            let older = if oldest is .Some(o) { at < o } else { true }
+            if older { oldest = .Some(at) }
+        }
+    }
+    let replies = int_at(w, "waiting")? - queued
+    if w.get_view("replies") is .Some(r) {
+        let listed = r.len().to_i64()
+        if listed > replies { replies = listed }
+    }
+    if requests == 0 && replies <= 0 { return "" }
+    let what = ""
+    if requests > 0 { what.push(count_noun(requests, "teammate request", "teammate requests")) }
+    if replies > 0 {
+        if requests > 0 { what.push(" and ") }
+        what.push(count_noun(replies, "reply to your requests", "replies to your requests"))
+    }
+    let age = ""
+    if requests > 0 {
+        if oldest is .Some(o) { age = " (oldest ${queue_age(now_ns - o)})" }
+    }
+    "Agent Tincan: $what waiting$age. Call check_inbox before anything else."
+}

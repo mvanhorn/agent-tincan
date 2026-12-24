@@ -39,7 +39,7 @@ urls = tmp + "/urls"
 relay = subprocess.Popen([relaybin, "-test.run", "TestServe", "-test.timeout", "0"], stdout=-3, stderr=-3,
                          env={**os.environ, "TINCAN_TESTRELAY_OUT": urls, "TINCAN_TESTRELAY_DIST": dist})
 end = time.time() + 60
-while not (os.path.exists(urls) and open(urls).read().count("\n") == 2):
+while not (os.path.exists(urls) and open(urls).read().count("\n") == 3):
     if relay.poll() is not None or time.time() > end:
         raise SystemExit("the test relay did not start")
     time.sleep(0.02)

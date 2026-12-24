@@ -1,0 +1,37 @@
+namespace tincan
+
+fn bare(v: str) -> str {
+    if v.starts_with("v") { v[1..v.len()].clone() } else { v.clone() }
+}
+
+/// The three numbers of a plain release version, or `.None` for a
+/// prerelease, a development build or anything else.
+fn release_numbers(v: str) -> Option<(u64, u64, u64)> {
+    let out: Vec<u64> = []
+    for part in bare(v).split(".") {
+        if part.len() > 1 && part.starts_with("0") { return .None }
+        out.push(std.num.parse_u64(part) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None })
+    }
+    if out.len() != 3 { return .None }
+    .Some((out[0], out[1], out[2]))
+}
+
+/// Whether release `a` is newer than build `b`. Only plain releases count: a
+/// client on a prerelease or a development build is left to Go's own notice.
+fn newer_release(a: str, b: str) -> bool {
+    let .Some((a1, a2, a3)) = release_numbers(a) else { return false }
+    let .Some((b1, b2, b3)) = release_numbers(b) else { return false }
+    if a1 != b1 { return a1 > b1 }
+    if a2 != b2 { return a2 > b2 }
+    a3 > b3
+}
+
+/// How the app named `host` starts a fresh MCP server.
+fn reload_step(host: str) -> str {
+    let h = std.text.ascii_lower_str(host.trim())
+    let name = if (try h.find(" ")) is .Ok(at) { h[0..at].clone() } else { h.clone() }
+    if name.contains("claude-code") { return "quit Claude Code and start it again (or reconnect the tincan server from /mcp)" }
+    if name.contains("codex") { return "end this Codex session and start a new one, since Codex starts tincan mcp with each session" }
+    if name.contains("cursor") { return "turn the tincan server off and on in Cursor Settings > MCP, or restart Cursor" }
+    "reload the tincan MCP server in your app's settings, or quit and reopen the app"
+}

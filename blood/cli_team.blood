@@ -1,0 +1,290 @@
+namespace tincan
+
+// The commands for what a team shares.
+
+/// Another's text for a listing: one line of at most 80 bytes.
+fn listing(s: str) -> str {
+    let line = plain_line(s)
+    if line.len() <= 80 { return line }
+    "${line[0..line.floor_char_boundary(77)]}..."
+}
+
+/// Up to five file names, each cut to 80 characters.
+fn file_names(names: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for i in 0..std.num.min(names.len(), 5) {
+        let name = one_line(names[i])
+        let cut = first_chars(name, 79)
+        // first_chars marks a cut with three dots, one character here.
+        out.push(if char_count(name) > 80 { "${cut[0..cut.len() - 3]}…" } else { name })
+    }
+    if names.len() > 5 { out.push("and ${names.len() - 5} more") }
+    std.text.join(out, ", ")
+}
+
+fn team_command(c: Caller, name: str, g: Given) -> End needs { Work } fails { ToolError } {
+    let now = std.sys.Clock.wall().ns
+    let json = on(g, "json")
+    if name == "schedules" {
+        let list = match schedules(c)? { .Ok(x) => x.clone(), .Err(d) => return oops(d) }
+        if json { say_json(if list.is_empty() { "null" } else { list_text(list) }) } else { say(schedules_text(list, now)) }
+        return ok()
+    }
+    if name == "unschedule" {
+        return match cancel_schedule(c, id_arg(g.pos[0])?)? {
+            .Ok(s) => { say("Cancelled scheduled ask #${num(s, "id")} from ${field(s, "from")} to ${field(s, "to")}.\n"); ok() },
+            .Err(d) => oops(d),
+        }
+    }
+    if name == "search" { return search_command(c, g)? }
+    if name == "trace" { return trace_command(c, g)? }
+    if name == "room post" || name == "room read" {
+        let room = g.pos[0].clone()
+        let v = match (if name == "room post" { numbered(room_call(c, "POST", "${room_path(room)}/posts", "{\"body\":${std.json.encode(rest(g, 1))}}")?, "post") } else { room_call(c, "GET", room_page(room, whole(g, "after", 0)?, whole(g, "limit", 0)?), "")? }) { .Ok(x) => x.clone(), .Err(d) => return oops(d) }
+        say(if name == "room post" { room_posted_text(v) } else { room_thread_text(v, now) })
+        return ok()
+    }
+    if name == "room list" {
+        return match room_call(c, "GET", "/v1/rooms", "")? { .Ok(v) => { say(rooms_text(v)); ok() }, .Err(d) => oops(d) }
+    }
+    if name == "lease acquire" {
+        let .Some(ttl) = wait_of(g, "ttl", HOUR) else { fail .UseGo }
+        if ttl <= 0 { fail .UseGo }
+        return match lease_call(c, "POST", lease_body(g.pos[0], (ttl + SECOND - 1) / SECOND, value(g, "note")))? { .Ok(v) => { say("${lease_text(v, now)}\n"); ok() }, .Err(d) => oops(d) }
+    }
+    if name == "lease release" {
+        return match lease_call(c, "DELETE", "{\"resource\":${std.json.encode(g.pos[0])}}")? { .Ok(v) => { say("Released ${quote(field(v, "resource"))}, held by ${field(v, "holder")}.\n"); ok() }, .Err(d) => oops(d) }
+    }
+    if name == "lease list" {
+        return match lease_call(c, "GET", "")? { .Ok(v) => { say(leases_text(v, now)); ok() }, .Err(d) => oops(d) }
+    }
+    tasks_command(c, name, g)?
+}
+
+/// A task or schedule number.
+fn id_arg(s: str) -> i64 fails { ToolError } {
+    std.num.parse_i64(s) catch { _ => fail .UseGo }
+}
+
+fn search_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
+    let limit = whole(g, "limit", 20)?
+    if limit < 1 || limit > 50 { fail .UseGo }
+    let hits = match search(c, rest(g, 0), limit)? { .Ok(v) => v.clone(), .Err(d) => return oops(d) }
+    if on(g, "json") { say_json(std.json.encode(hits)); return ok() }
+    let out = ""
+    for i in 0..(if hits.is_array() { hits.len() } else { 0 }) {
+        let .Some(h) = hits.at_view(i) else { continue }
+        out.push("${field(h, "trace_id")}  ${field(h, "request_id")}  ${field(h, "from")} -> ${field(h, "to")}  ${field(h, "status")}  ${listing(field(h, "snippet"))}\n")
+        if field(h, "reply_snippet") != "" { out.push("  Reply: ${listing(field(h, "reply_snippet"))}\n") }
+        if field(h, "question_snippet") != "" { out.push("  Question: ${listing(field(h, "question_snippet"))}\n") }
+        if items(h, "attachment_names") > 0 { out.push("  Attachments: ${file_names(texts(h, "attachment_names"))}\n") }
+    }
+    say(if out == "" { "No matching requests or replies.\n" } else { out })
+    ok()
+}
+
+fn trace_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
+    let now = std.sys.Clock.wall().ns
+    let format = opt(g, "format") ?? "text"
+    // Go writes the long form as a document.
+    if format != "text" && format != "json" { fail .UseGo }
+    if g.pos.is_empty() {
+        if given(g, "format") { fail .UseGo }
+        let v = match first(c, "GET", "/v1/trace?limit=${whole(g, "limit", 20)?}&exclude_pings=${!on(g, "pings")}", "", API_TIMEOUT_MS)? { .Ok(a) => a.body.clone(), .Err(d) => return oops(d) }
+        let list = node(v, "traces")
+        let out = ""
+        for i in 0..items(v, "traces") {
+            let .Some(s) = list.at_view(i) else { continue }
+            let r = node(s, "request")
+            if ping_kind(r) && !on(g, "pings") { continue }
+            let p = node(s, "progress")
+            if !p.is_null() { out.push("${field(r, "trace_id")}  ${progress_text(p, now)}\n") }
+            out.push("${field(r, "trace_id")}  ${field(r, "from")} -> ${field(r, "to")}  ${pad(field(s, "status"), 9)} ${listing("${field(r, "kind")} ${field(r, "body")}")}\n")
+        }
+        say(if out == "" { "No requests yet.\n" } else { out })
+        return ok()
+    }
+    let id = g.pos[0].clone()
+    if path_id(id) != id { fail .UseGo }
+    let v = match first(c, "GET", "/v1/trace/$id", "", API_TIMEOUT_MS)? { .Ok(a) => a.body.clone(), .Err(d) => return oops(d) }
+    if !on(g, "pings") && items(v, "steps") > 0 {
+        if node(v, "steps").at_view(0) is .Some(s) {
+            if ping_kind(node(s, "request")) {
+                if format != "text" { return End { code: 1, error: "ping hidden; use --pings to export it" } }
+                say("Ping hidden; use --pings to show it.\n")
+                return ok()
+            }
+        }
+    }
+    if format == "json" {
+        // Bodies stay readable: Go leaves HTML's characters alone here.
+        let text = pretty("{\"trace_id\":${std.json.encode(field(v, "trace_id"))},\"steps\":${or_json(v, "steps", "null")},\"events\":${or_json(v, "events", "null")}}")
+        say("${unescape_html(text)}\n")
+        return ok()
+    }
+    say(chain_text(v, now))
+    ok()
+}
+
+/// JSON text with the escapes `go_escape` made for HTML undone. An escaped
+/// backslash before the same letters is the text's own.
+fn unescape_html(text: str) -> str {
+    let parts: Vec<str> = []
+    for p in text.split("\\\\") { parts.push(p.replace("\\u0026", "&").replace("\\u003c", "<").replace("\\u003e", ">").clone()) }
+    std.text.join(parts, "\\\\")
+}
+
+fn indent(n: i64) -> str {
+    let out = ""
+    for _ in 1..std.num.max(n, 1) { out.push("  ") }
+    out
+}
+
+/// One request chain, short enough to read.
+fn chain_text(v: std.json.Value, now: i64) -> str {
+    let out = "Trace ${field(v, "trace_id")}\n"
+    let steps = node(v, "steps")
+    for i in 0..items(v, "steps") {
+        let .Some(s) = steps.at_view(i) else { continue }
+        let r = node(s, "request")
+        let moved = texts(r, "moved_from")
+        let to = if moved.is_empty() { field(r, "to") } else { "${field(r, "to")} (moved from ${std.text.join(moved, ", ")})" }
+        let far = indent(num(r, "hop"))
+        out.push("$far${field(r, "from")} -> $to  [${field(s, "status")}]  ${listing("${field(r, "kind")} ${field(r, "body")}")}\n")
+        let p = node(s, "progress")
+        if !p.is_null() { out.push("  ${progress_text(p, now)}\n") }
+        let rep = node(s, "reply")
+        if !rep.is_null() { out.push("$far  reply from ${field(rep, "from")}: ${listing(field(rep, "body"))} (status ${field(rep, "status")})\n") }
+    }
+    if items(v, "events") > 0 { out.push("Events:\n") }
+    let events = node(v, "events")
+    for i in 0..items(v, "events") {
+        let .Some(e) = events.at_view(i) else { continue }
+        let detail = json_value(field(e, "detail"))
+        let kind = field(e, "event")
+        let more = ""
+        if kind == "replied" && field(detail, "status") != "" { more = " (reply status ${field(detail, "status")})" }
+        if kind == "rejected" && field(detail, "reason") != "" { more = " (${listing(field(detail, "reason"))})" }
+        out.push("  #${num(e, "seq")} ${pad(kind, 9)} ${pad(field(e, "actor"), 10)} ${field(e, "request_id")}$more\n")
+    }
+    out
+}
+
+fn tasks_command(c: Caller, name: str, g: Given) -> End needs { Work } fails { ToolError } {
+    let now = std.sys.Clock.wall().ns
+    let json = on(g, "json")
+    if name == "tasks told" {
+        let ids: Vec<str> = []
+        for id in g.pos { ids.push(std.json.encode(id)) }
+        return match tell_notices(c, "[${std.text.join(ids, ",")}]")? { .Ok(_) => ok(), .Err(d) => oops(d) }
+    }
+    if name == "tasks add" { return add_command(c, g)? }
+    let id: i64 = 0
+    if name != "tasks" { let s = g.pos[0].clone(); id = id_arg(if s.starts_with("#") { s[1..s.len()].clone() } else { s })? }
+    if name == "tasks decide" { return decide_command(c, g, id)? }
+    let t = match task_relay(c)? { .Ok(x) => x.clone(), .Err(d) => return oops(d) }
+    if name == "tasks" {
+        let host = on(g, "host")
+        let l = match list_tasks(c, t, on(g, "closed"), on(g, "all"), host)? { .Ok(x) => x.clone(), .Err(d) => return oops(d) }
+        if json { say_json(if l.tasks.is_empty() { "null" } else { list_text(l.tasks) }) } else { say(if host { host_tasks_text(l, t, now) } else { tasks_text(l, t, now) }) }
+        return ok()
+    }
+    if name == "tasks show" {
+        let s = match read_task(c, t, id, on(g, "host"))? { .Ok(x) => x.clone(), .Err(d) => return oops(d) }
+        if json { say_json("{\"events\":${if s.events.is_empty() { "null" } else { list_text(s.events) }},\"task\":${std.json.encode(s.task)}}") } else { say(task_text(s, t, now)) }
+        return ok()
+    }
+    let action = name[6..name.len()].clone()
+    let body = "{\"body\":${std.json.encode(rest(g, 1))}}"
+    if action == "drop" { body = "{\"note\":${std.json.encode(value(g, "note"))}}" }
+    if action == "due" {
+        let m = match asked_due(rest(g, 1), t)? { .Ok(d) => due_members(d), .Err(d) => return oops(d) }
+        body = if m == "" { "{}" } else { "{${m[1..m.len()]}}" }
+    }
+    let task = match task_post(c, "/v1/tasks/$id/$action", body)? { .Ok(x) => node(x, "task"), .Err(d) => return oops(d) }
+    if action == "due" { if json { say_json(std.json.encode(task)) } else { say("${due_change_text(task, t)}\n") }; return ok() }
+    let n = num(task, "id")
+    if action == "drop" { say("Task #$n is now ${field(task, "status")}.\n"); return ok() }
+    let out = "Commented on task #$n, which is ${field(task, "status")}.\n"
+    if field(task, "current_request") != "" { out.push("An ask is open under it, and a comment wakes nobody: ${field(task, "assignee")} gets this one with the next attempt at the task.\n") }
+    say(out)
+    ok()
+}
+
+fn add_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
+    let mine = on(g, "mine")
+    if (given(g, "to") && given(g, "mine")) || (given(g, "detail") && given(g, "detail-stdin")) { fail .UseGo }
+    let a = NewTask { mine: false, title: rest(g, 0), detail: value(g, "detail"), to: if mine { TASK_OWNER } else { value(g, "to") }, key: value(g, "key"), source: value(g, "source"), due: value(g, "due"), every: value(g, "every") }
+    if a.every != "" && (a.to == "" || mine) { fail .UseGo }
+    let t = match task_relay(c)? { .Ok(x) => x.clone(), .Err(d) => return oops(d) }
+    // Go could not read the detail again, so what it must word is found first.
+    if a.due != "" && field(t.caps, "task_zone") != "" { let _ = parse_due(a.due, t)? }
+    if a.every != "" { let .Some(d) = go_duration(a.every) else { fail .UseGo }; if d < SECOND { fail .UseGo } }
+    if on(g, "detail-stdin") {
+        let b = std.bytes.Bytes.new()
+        while b.len() <= 65_536 { if (std.sys.Stdio.read_in(mut b) catch { std.sys.IoError { kind, .. } => return oops(failed("read the detail from stdin: $kind; nothing was added")) }) == 0 { break } }
+        let n = std.num.min(b.len(), 65_537)
+        let text = std.bytes.to_str(b.view_of()[0..n]) catch { std.Malformed { .. } => return oops(failed("the detail from stdin is not text")) }
+        a.detail = trim_space(text)
+    }
+    let sent = try add_task(c, t, a)
+    if sent is .Err(.UseGo) && on(g, "detail-stdin") { return oops(failed(call_error_text(.Unsent))) }
+    let v = match sent { .Ok(.Ok(x)) => x.clone(), .Ok(.Err(d)) => return oops(d), .Err(e) => fail e }
+    if on(g, "json") { say_json(object(pick(v, ["task", "event", "existing", "assign_error"]))); return ok() }
+    let task = node(v, "task")
+    let id = num(task, "id")
+    let status = field(task, "status")
+    if flag(v, "existing") { say("Task #$id already has that key and is $status; nothing was added.\n"); return ok() }
+    let out = "Added task #$id, now $status"
+    if field(v, "assign_error") != "" { out.push(". It was not assigned: ${field(v, "assign_error")}\n") }
+    else if status == "proposed" { out.push(". It waits for the owner's approval; nothing was sent.\n") }
+    else if field(task, "assignee") != "" && !mine { out.push(", assigned to ${field(task, "assignee")}.${held_ask_text(task)}\n") }
+    else { out.push(".\n") }
+    let due = due_text(due_of(task), t)
+    if due != "" { out.push("Due $due.\n") }
+    let again = repeat_text(task)
+    if again != "" { out.push("${again[1..again.len()]}\n") }
+    say(out)
+    ok()
+}
+
+/// `s` without white space at its ends, Unicode's included.
+fn trim_space(s: str) -> str {
+    let from: u64 = s.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let n: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if !is_space(c) { if from == s.len() { from = at }; to = at + n }
+        at += n
+    }
+    if to == 0 { "" } else { s[from..to].clone() }
+}
+
+fn decide_command(c: Caller, g: Given, id: i64) -> End needs { Work } fails { ToolError } {
+    let d = g.pos[1].clone()
+    let words = value(g, "words")
+    let reason = value(g, "reason")
+    let result = value(g, "result")
+    let to = value(g, "to")
+    if (d == "due" && g.pos.len() < 3) || (d != "due" && g.pos.len() != 2) { fail .UseGo }
+    let answered = d == "done" && one_line(reason) != "" && words == ""
+    let retry = d == "retry"
+    let complete = d == "complete"
+    if retry && (one_line(to) == "" || one_line(reason) == "" || words != "") { fail .UseGo }
+    if complete && (one_line(result) == "" || words != "") { fail .UseGo }
+    if (reason != "" && !answered && !retry) || (result != "" && !complete) || (!answered && !retry && !complete && one_line(words) == "") || (d == "assign" && to == "") { fail .UseGo }
+    let b = std.text.Builder.from_str("{")
+    json_field(mut b, "decision", std.json.encode(d))
+    for (name, v) in [("owner_words", words.clone()), ("reason", reason.clone()), ("result", result.clone()), ("to", to.clone()), ("when", if d == "due" { rest(g, 2) } else { "" })] {
+        if v != "" { json_field(mut b, name, std.json.encode(v)) }
+    }
+    b.push_str("}")
+    let t = match task_relay(c)? { .Ok(x) => x.clone(), .Err(e) => return oops(e) }
+    let r = decide_tool(c, t, id, json_value(b.finish()))?
+    if r.is_error { return oops(r) }
+    // A retry's news of a held ask comes on a line of its own, left open.
+    let at = r.text.find(" The ask is held") catch { std.NotFound => r.text.len() }
+    say(if retry { "${r.text[0..at]}\n${r.text[at..r.text.len()]}" } else { "${r.text}\n" })
+    ok()
+}

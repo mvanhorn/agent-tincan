@@ -456,7 +456,7 @@ func (p *claudeSocketPusher) idle() bool {
 	if err != nil {
 		return false
 	}
-	return s.Status == "idle" && s.PID == p.ppid && s.ProcStart == p.procStart && processAlive(s.PID)
+	return s.Status == "idle" && s.MessagingSocketPath == p.socket && s.PID == p.ppid && s.ProcStart == p.procStart && processAlive(s.PID)
 }
 
 // socketWakeDir is where the shared delivery records live: beside the

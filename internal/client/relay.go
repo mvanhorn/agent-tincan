@@ -1292,7 +1292,21 @@ func (r *Relay) Raw(ctx context.Context, method, path string, in, out any) error
 // enough for a sandbox's tailnet tunnel to come back after the sandbox
 // wakes, or for a tailnet path to settle after the relay's public endpoint
 // changes. Tests shorten it.
-var socksRetry = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
+var socksRetry = connectSchedule()
+
+// ConnectTriedEnv is set by the Blood client on a command it hands over after
+// it went through this schedule itself without reaching the relay, so that the
+// wait is not made twice and the search for a moved relay starts at once.
+const ConnectTriedEnv = "TINCAN_CONNECT_TRIED"
+
+func connectSchedule() []time.Duration {
+	if os.Getenv(ConnectTriedEnv) != "" {
+		// It speaks of this command only, not of ones it starts.
+		os.Unsetenv(ConnectTriedEnv)
+		return nil
+	}
+	return []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
+}
 
 // call makes one relay call. A call that could not connect, because the
 // SOCKS proxy could not or because a direct dial timed out or found no

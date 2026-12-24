@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -30,6 +31,9 @@ func connect() (*client.Relay, client.Config, error) {
 	if err != nil {
 		return nil, cfg, err
 	}
+	if err := boundTo(bound, cfg); err != nil {
+		return nil, cfg, err
+	}
 	if cfg.Relay == "" {
 		return nil, cfg, errors.New("no relay configured: run `tincan join <code> --relay http://tincan-relay` or set TINCAN_RELAY")
 	}
@@ -40,11 +44,65 @@ func connect() (*client.Relay, client.Config, error) {
 	if err == nil && client.NeedsRelayInfo(cfg) {
 		// Learn the relay key and addresses (and refresh them daily), so
 		// this agent can find the relay again if its address changes.
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		left, end := WithTimeLeft(context.Background())
+		ctx, cancel := context.WithTimeout(left, 5*time.Second)
 		client.LearnRelayKey(ctx, r)
 		cancel()
+		end()
 	}
 	return r, cfg, err
+}
+
+// BoundEnv is set by the Blood client on the helpers it starts and the
+// commands it hands over: the agent and the relay addresses they work with,
+// separated by spaces. Go reads the config again, which may have been given to
+// another agent or relay since, and must not send their messages there.
+const BoundEnv = "TINCAN_BOUND"
+
+// TimeLeftEnv is set by the Blood client on a command with a time limit that it
+// hands over: how many milliseconds of it are left.
+const TimeLeftEnv = "TINCAN_TIME_LEFT_MS"
+
+// EventsAfterEnv is set by the Blood client on a helper that takes over from
+// one whose MCP events are lost: the number its own start after.
+const EventsAfterEnv = "TINCAN_EVENTS_AFTER"
+
+var (
+	bound, timeLeft = takeEnv(BoundEnv), takeEnv(TimeLeftEnv)
+	eventsAfter     = max(0, whole(takeEnv(EventsAfterEnv)))
+	started         = time.Now()
+)
+
+func whole(s string) int64 {
+	n, _ := strconv.ParseInt(s, 10, 64)
+	return n
+}
+
+// takeEnv reads a variable that speaks of this command only, not of ones it
+// starts.
+func takeEnv(name string) string {
+	v := os.Getenv(name)
+	os.Unsetenv(name)
+	return v
+}
+
+// WithTimeLeft is ctx, ending when the time a command was handed over with is up.
+func WithTimeLeft(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ms, err := strconv.Atoi(timeLeft); err == nil && ms > 0 {
+		return context.WithDeadline(ctx, started.Add(time.Duration(ms)*time.Millisecond))
+	}
+	return context.WithCancel(ctx)
+}
+
+func boundTo(bound string, cfg client.Config) error {
+	if bound == "" {
+		return nil
+	}
+	agent, relays, _ := strings.Cut(bound, " ")
+	if cfg.Agent != agent || !slices.ContainsFunc(strings.Fields(relays), func(r string) bool { return strings.TrimRight(r, "/") == strings.TrimRight(cfg.Relay, "/") }) {
+		return errors.New("nothing was sent: the config was given to another agent or relay meanwhile")
+	}
+	return nil
 }
 
 // learnRelayInfo asks the relay for its key and addresses and saves them to
@@ -430,6 +488,9 @@ func relayFor(override string) (*client.Relay, client.Config, error) {
 	}
 	cfg, _ := client.LoadConfig()
 	cfg.Relay = override
+	if err := boundTo(bound, cfg); err != nil {
+		return nil, cfg, err
+	}
 	r, err := client.NewRelayFor(cfg)
 	return r, cfg, err
 }

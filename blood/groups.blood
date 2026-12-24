@@ -1,0 +1,248 @@
+namespace tincan
+
+// One question to several teammates. The relay keeps the requests; this keeps
+// what it cannot know, such as a teammate the relay would not send to.
+
+/// One teammate's part of a group. `res` is the request's state as the relay
+/// tells it, or what stands for it when the send failed.
+struct Member {
+    to: str,
+    id: str,
+    res: std.json.Value,
+    target: std.json.Value,
+    /// Why the last look at it failed.
+    problem: str,
+}
+
+struct Group { id: str, outcome: str, members: Vec<Member>, at: u64 }
+
+const MAX_GROUPS: u64 = 64
+/// A group's requests are gone from the relay by then.
+const GROUP_KEEP_NS: u64 = 86_400_000_000_000
+
+/// The teammates in `names`, trimmed and each once, or an empty list when Go
+/// must say what is wrong with them.
+fn group_targets(names: Vec<str>, own: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names {
+        let name = n.trim().clone()
+        if !safe_name(name, "_.-") || !label_start(name) || (own != "" && name == own) { return [] }
+        if !out.contains(name) { out.push(name) }
+    }
+    if out.len() > 8 { return [] }
+    out
+}
+
+fn label_start(s: str) -> bool {
+    let c = s.byte(0)
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+fn member_status(m: Member) -> str { field(m.res, "status") }
+
+/// How a group stands: 0 all answered, 1 one failed, 2 one still open.
+fn group_code(g: Group) -> i64 {
+    let code: i64 = 0
+    for m in g.members {
+        let status = member_status(m)
+        if !is_final(status) { return 2 }
+        if status != "answered" { code = 1 }
+    }
+    code
+}
+
+fn summarize(mut g: Group) {
+    let code = group_code(g)
+    let some = false
+    for m in g.members { if is_final(member_status(m)) { some = true } }
+    g.outcome = if code == 0 { "answered" } else if code == 1 { "failed" } else if some { "partial" } else { "pending" }
+}
+
+fn group_id() -> str needs { std.sys.Random } fails { ToolError } {
+    let raw = std.sys.Random.bytes(26) catch { e => fail .UseGo }
+    let letters = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+    let b = std.text.Builder.from_str("group-")
+    for r in raw { b.push_byte(letters[r.to_u64() % 32]) }
+    b.finish()
+}
+
+/// A request's state as a send alone tells it.
+fn sent_state(req: std.json.Value) -> std.json.Value {
+    let status = field(req, "status")
+    json_value("{\"request\":${std.json.encode(req)},\"status\":${std.json.encode(if status == "" { "queued" } else { status })}}")
+}
+
+/// Text this program built, as JSON.
+fn json_value(text: str) -> std.json.Value {
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+/// Sends `a` to each teammate, with its own upload of every file. A refused
+/// one stays in the group as failed.
+fn send_group(c: Caller, a: Ask, targets: Vec<str>, paths: Vec<str>) -> Group needs { Work } fails { ToolError } {
+    let g = Group { id: group_id()?, outcome: "", members: [], at: std.sys.Clock.now() }
+    let sent = false
+    for to in targets {
+        let why = ""
+        let files: Vec<str> = []
+        match try upload_files(c, paths) {
+            .Ok(.Ok(ids)) => { files = ids.clone() },
+            .Ok(.Err(d)) => { why = d.text.clone() },
+            // Go words what is wrong with a file, which no send got past.
+            .Err(.UseGo) => { if !sent { fail .UseGo }; why = "a file could not be attached" },
+        }
+        if !files.is_empty() { sent = true }
+        let target: std.json.Value = .Null
+        if why == "" {
+            let one = a.clone()
+            one.to = to.clone()
+            one.group = g.id.clone()
+            one.files = files.clone()
+            match named(try relay_call(c, "POST", "/v1/send", ask_body(one, ""), API_TIMEOUT_MS)) {
+                .Ok(r) => {
+                    sent = true
+                    let id = field(r.body, "id")
+                    note_sent_ask(c, id)
+                    g.members.push(Member { to: field(r.body, "to"), id, res: sent_state(r.body), target: node(r.body, "target"), problem: "" })
+                    continue
+                },
+                .Err(e) => {
+                    if !sent && (e is .Unsent || (not_joined(e) && c.hint == "")) { fail .UseGo }
+                    why = call_error_text(e)
+                    if !(e is .Refused { .. }) { sent = true }
+                },
+            }
+        }
+        let b = std.text.Builder.from_str("{")
+        json_field(mut b, "group", std.json.encode(g.id))
+        if a.urgent { json_field(mut b, "urgent", "true") }
+        json_field(mut b, "to", std.json.encode(to))
+        if a.parent != "" { json_field(mut b, "parent_id", std.json.encode(a.parent)) }
+        json_field(mut b, "kind", std.json.encode(a.kind))
+        json_field(mut b, "body", std.json.encode(a.body))
+        if !files.is_empty() { json_field(mut b, "attachments", file_refs(files)) }
+        if a.project != "" { json_field(mut b, "project", std.json.encode(a.project)) }
+        b.push_str("}")
+        let res = json_value("{\"request\":${b.finish()},\"status\":\"failed\",\"reply\":{\"generation\":0,\"from\":${std.json.encode(to)},\"status\":\"failed\",\"body\":${std.json.encode(why)}}}")
+        g.members.push(Member { to: to.clone(), id: "", res, target, problem: "" })
+    }
+    keep_group(c, g)
+}
+
+/// Keeps `g` and returns it with what this session already knew of it. A
+/// finished result is final: a slow look that still saw it open must not undo
+/// it. Both happen under one lock, as two looks can end together.
+fn keep_group(c: Caller, g: Group) -> Group needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    c.groups.with { mut list =>
+        let kept: Vec<Group> = []
+        let own = g.clone()
+        let at = g.at
+        for old in list {
+            if old.id == g.id { at = old.at; recall(mut own, old); continue }
+            if now - old.at < GROUP_KEEP_NS { kept.push(old.clone()) }
+        }
+        own.at = at
+        summarize(mut own)
+        kept.push(own.clone())
+        while kept.len() > MAX_GROUPS { let _ = kept.remove(0) catch { std.NotFound => break } }
+        list = kept
+        own
+    }
+}
+
+/// Puts back into `g` the results `old` has that a look since did not better.
+fn recall(mut g: Group, old: Group) {
+    for i in 0..g.members.len() {
+        for m in old.members {
+            if m.id == "" || m.id != g.members[i].id { continue }
+            if g.members[i].problem != "" || (is_final(member_status(m)) && !is_final(member_status(g.members[i]))) { g.members[i].res = m.res.clone() }
+        }
+    }
+}
+
+/// Looks at every request of `g` at once, each for up to `wait` seconds.
+fn wait_group(c: Caller, g: Group, wait: i64) -> Group needs { Work } {
+    let out = g.clone()
+    let got = std.tasks.par_map(g.members, { m =>
+        if m.id == "" || field(m.target, "signed_out_site") != "" { Option.None } else { Option.Some(try relay_call(c, "GET", "/v1/requests/${path_id(m.id)}?wait=$wait", "", API_TIMEOUT_MS + 25_000)) }
+    })
+    for i in 0..got.len() {
+        if got[i] is .Some(r) {
+            match r {
+                .Ok(a) => { if readable(a.body) { out.members[i].res = a.body.clone(); out.members[i].problem = "" } else { out.members[i].problem = UNREADABLE } },
+                .Err(e) => { out.members[i].problem = call_error_text(e) },
+            }
+        }
+    }
+    keep_group(c, out)
+}
+
+/// The group `id`, from the relay and what this session knows of it.
+fn get_group(c: Caller, id: str, wait: i64) -> Result<Group, Done> needs { Work } fails { ToolError } {
+    let known = c.groups.with { mut list =>
+        let found: Option<Group> = .None
+        for old in list { if old.id == id { found = .Some(old.clone()) } }
+        found
+    }
+    let local = known is .Some(_)
+    let g = known ?? Group { id: id.clone(), outcome: "", members: [], at: std.sys.Clock.now() }
+    let caps = match capabilities(c)? { .Ok(v) => v.clone(), .Err(d) => return .Err(d.clone()) }
+    if flag(caps, "groups") {
+        let listed = match first(c, "GET", "/v1/groups/${path_id(id)}", "", API_TIMEOUT_MS)? {
+            .Ok(a) => a.body.clone(),
+            .Err(d) => { if !local || !d.text.ends_with("(HTTP 404)") { return .Err(d.clone()) }; std.json.Value.Null },
+        }
+        for i in 0..(if listed.is_array() { listed.len() } else { 0 }) {
+            let .Some(x) = listed.at_view(i) else { continue }
+            let rid = field(x, "id")
+            let to = field(x, "to")
+            let have = false
+            let spot: Option<u64> = .None
+            for k in 0..g.members.len() {
+                if g.members[k].id == rid { have = true; break }
+                if g.members[k].to == to && g.members[k].id == "" { spot = .Some(k) }
+            }
+            if have { continue }
+            let m = Member { to: to.clone(), id: rid.clone(), res: json_value("{\"request\":{\"id\":${std.json.encode(rid)},\"from\":\"\",\"to\":${std.json.encode(to)},\"kind\":\"\",\"body\":\"\"},\"status\":\"\"}"), target: .Null, problem: "" }
+            if spot is .Some(k) { g.members[k] = m } else { g.members.push(m) }
+        }
+    } else if !local {
+        return .Err(failed("group unavailable: this older relay requires the original client process; use individual request ids"))
+    }
+    .Ok(wait_group(c, g, wait))
+}
+
+/// An ask's state and the task filed for it.
+fn ask_text(res: std.json.Value, target: std.json.Value, now: i64) -> str needs { std.sys.Clock } {
+    let text = result_text(res, target, false, now)
+    let task = task_of(res)
+    if task != 0 { text.push("Filed as task #$task.\n") }
+    text
+}
+
+fn task_of(res: std.json.Value) -> i64 {
+    if res.get_view("request") is .Some(r) { num(r, "task_id") } else { 0 }
+}
+
+fn group_text(g: Group, now: i64) -> str needs { std.sys.Clock } {
+    let out = "Group ${g.id} (${g.outcome}). Check with get_reply or tincan get ${g.id}.\n"
+    for m in g.members {
+        out.push("${m.to} (${member_status(m)}), request ${m.id}:\n${ask_text(m.res, m.target, now)}")
+        if m.problem != "" { out.push("Poll error: ${m.problem}\n") }
+    }
+    out
+}
+
+/// What the ask and get_reply tools say about a group.
+fn group_result(c: Caller, g: Group) -> Done needs { Work } {
+    let d = done(group_text(g, std.sys.Clock.wall().ns))
+    let filed: Vec<str> = []
+    for m in g.members {
+        if m.res.get_view("reply") is .Some(rep) { show_attachments_later(rep, mut d) }
+        if task_of(m.res) != 0 { filed.push("{\"request_id\":${std.json.encode(m.id)},\"task_id\":${task_of(m.res)}}") }
+    }
+    if !filed.is_empty() { d.data = "{\"results\":[${std.text.join(filed, ",")}]}" }
+    fetch_shown(c, mut d)
+    d
+}

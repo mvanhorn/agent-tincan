@@ -5,18 +5,28 @@
 #                               with itself, then Go with an altered copy that
 #                               every suite must reject. OLD=<path> starts the
 #                               upgrades from that program, not a build of v0.36.0
-#   contract/run.sh PROGRAM     Go with PROGRAM
+#   contract/run.sh PROGRAM     Go with PROGRAM, both as version VERSION
 set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-CGO_ENABLED=0 go build -o "$tmp/tincan-go" ./cmd/tincan
+CGO_ENABLED=0 go build -ldflags "-X main.Version=${VERSION:-0.0.1-dev}" -o "$tmp/tincan-go" ./cmd/tincan
 CGO_ENABLED=0 go test -c -o "$tmp/testrelay" ./internal/testrelay
 
-suites() { # PROGRAM, then a command to run for each suite
-	python3 contract/hook_contract.py "$tmp/tincan-go" "$1" >"$tmp/hook.log" 2>&1 || "$2" hook
-	python3 contract/cli_contract.py "$tmp/tincan-go" "$1" "$tmp/testrelay" >"$tmp/cli.log" 2>&1 || "$2" cli
-	python3 contract/mcp_contract.py "$tmp/tincan-go" "$1" "$tmp/testrelay" >"$tmp/mcp.log" 2>&1 || "$2" mcp
+suites() { # PROGRAM, then a command to run for each suite that fails
+	# Each has relays, homes and logs of its own, so they run side by side.
+	for s in hook cli render mcp claude; do
+		(
+			code=0
+			python3 "contract/${s}_contract.py" "$tmp/tincan-go" "$1" "$tmp/testrelay" >"$tmp/$s.log" 2>&1 || code=$?
+			echo "$code" >"$tmp/$s.code"
+		) &
+	done
+	wait
+	for s in hook cli render mcp claude; do
+		[ "$(cat "$tmp/$s.code")" = 0 ] || "$2" "$s"
+		rm "$tmp/$s.code"
+	done
 }
 failed=
 differs() { failed="$failed $1"; }
@@ -65,5 +75,7 @@ sys.exit(p.wait())
 ALTERED
 chmod +x "$tmp/altered"
 suites "$tmp/altered" differs
-[ "$failed" = " hook cli mcp" ] || { echo "contract: an altered program was only caught by:$failed" >&2; exit 1; }
+# A suite that could not run has rejected nothing.
+for s in $failed; do grep -q FAIL "$tmp/$s.log" || { echo "contract: the $s suite did not finish" >&2; exit 1; }; done
+[ "$failed" = " hook cli render mcp claude" ] || { echo "contract: an altered program was only caught by:$failed" >&2; exit 1; }
 echo "contract: every suite rejects an altered program"

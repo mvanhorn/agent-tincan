@@ -1,0 +1,65 @@
+namespace tincan
+
+// Tells the relay whether the Claude Code session is busy, so the roster shows
+// the agent busy while its owner is chatting with it. This is Claude Code's own
+// session state, never the screen or the conversation.
+
+const STATUS_CHECK_NS: u64 = 5_000_000_000
+
+/// Reports the state when it changes, and again after KEEPALIVE_NS so that a
+/// long turn or a relay restart does not make it lapse. Ends at `stop` with a
+/// not-busy report, so a closed window does not stay busy on the roster. `said`
+/// is set while the relay may think it busy: whoever unsets it at the end makes
+/// that report.
+fn host_status(c: Caller, registry: str, ppid: i64, said: std.sync.Atomic<bool>, stop: std.sync.WaitFlag, done: std.sync.WaitFlag) needs { Net, std.sys.FsSys, std.sys.Process } {
+    let told: Option<bool> = .None
+    let told_at: u64 = 0
+    let fails: u64 = 0
+    let retry_at: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= retry_at {
+            if read_claude(registry) is .Ok(s) {
+                let busy = s.status == "busy"
+                let known = if told is .Some(b) { b == busy && now - told_at < KEEPALIVE_NS } else { false }
+                if s.pid == ppid && !known {
+                    if busy { said.store(true, .Release) }
+                    let r = try report_status(c, busy, API_TIMEOUT_MS)
+                    // An older relay is not the agent's problem.
+                    if unsupported(r) { break }
+                    match r {
+                        .Ok(_) => { if !busy { said.store(false, .Release) }; told = .Some(busy); told_at = now; fails = 0 },
+                        .Err(e) => {
+                            if fails == 0 { complain("tincan mcp: host status: ${call_error_text(e)}") }
+                            if e is .Unsent { find_relay(c) }
+                            fails += 1
+                            let wait = STATUS_CHECK_NS
+                            for _ in 0..std.num.min(fails, 5) { wait = std.num.min(wait * 2, KEEPALIVE_NS) }
+                            retry_at = now + wait
+                        },
+                    }
+                }
+            }
+        }
+        if stop.wait_timeout(STATUS_CHECK_NS) {
+            if said.swap(false, .AcqRel) { let _ = try report_status(c, false, STATUS_STOP_MS) }
+            break
+        }
+    }
+    done.notify_all()
+}
+
+/// Whether the relay is too old to know the call.
+fn unsupported(r: Result<Answer, CallError>) -> bool {
+    r is .Err(.Refused { code: 404, .. }) || r is .Err(.Refused { code: 405, .. })
+}
+
+/// How long what a session is telling the relay may take to end before its last
+/// word goes out beside it.
+const LAST_CALL_MS: u64 = 500
+/// How long the last report may hold up the exit.
+const STATUS_STOP_MS: u64 = 2000
+
+fn report_status(c: Caller, busy: bool, timeout_ms: u64) -> Answer needs { Net } fails { CallError } {
+    tell_relay(c, "PUT", "/v1/agents/self/status", "{\"busy\":$busy}", timeout_ms)?
+}

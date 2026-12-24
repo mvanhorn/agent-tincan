@@ -1,0 +1,102 @@
+name: blood
+# `make blood-linux` finds the run it asked for by this name.
+run-name: ${{ inputs.request && format('blood {0} {1}', inputs.version, inputs.request) || '' }}
+
+# Builds the client written in Blood and holds it to the Go program's behavior.
+# `make blood-linux` also starts this workflow by hand with a version, and puts
+# the Linux programs it builds in a release.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: version to build, without a leading v
+        required: true
+      request:
+        description: names this run for the one who asked for it
+
+env:
+  BLOOD_VERSION: 0.0.21
+  BLOOD_PKG_CACHE: ${{ github.workspace }}/.blood-pkgs
+
+jobs:
+  build:
+    name: blood (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux_amd64
+            archive: linux-x86_64
+            sha256: d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c
+          - os: ubuntu-24.04-arm
+            platform: linux_arm64
+            archive: linux-arm64
+            sha256: 6b64e1616218c160e4d42788cf559bff881f454b457e60e7df96f60ffa298870
+          - os: macos-15
+            platform: darwin_arm64
+            archive: macos-arm64
+            sha256: 6e9ab48ee402bbec2d22ac5fcf414ab01d2fe5faec5a52c6204df1d299245f5a
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: install the pinned compiler
+        run: |
+          curl -fsSL -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-${{ matrix.archive }}.tar.gz"
+          echo "${{ matrix.sha256 }}  blood.tar.gz" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/blood" && tar -xzf blood.tar.gz -C "$RUNNER_TEMP/blood" && rm blood.tar.gz
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: fetch the locked packages
+        run: cd blood && blood pkg fetch
+      - name: version
+        id: version
+        env:
+          VERSION: ${{ inputs.version || '0.0.1-dev' }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      # A Linux program needs at least the glibc it was linked with, so it is
+      # linked on Ubuntu 20.04. Its git is too old to fetch packages, which is
+      # why they are fetched above.
+      - name: build for older Linux
+        if: runner.os == 'Linux'
+        run: |
+          docker build -q -t blood-focal - < blood/focal.Dockerfile
+          docker run --rm -v "$PWD:$PWD" -v "$RUNNER_TEMP/blood:/opt/blood:ro" -w "$PWD" -e BLOOD_PKG_CACHE \
+            blood-focal make blood BLOOD=/opt/blood/blood VERSION=${{ steps.version.outputs.version }} BLOOD_PLATFORM=${{ matrix.platform }}
+          sudo chown -R "$(id -u)" dist blood
+          git diff --exit-code
+      - name: build
+        if: runner.os == 'macOS'
+        run: make blood VERSION=${{ steps.version.outputs.version }}
+      - name: runs on the oldest systems it supports
+        if: runner.os == 'Linux'
+        run: |
+          for image in ubuntu:18.04 debian:11 ubuntu:24.04; do
+            got=$(docker run --rm -v "$PWD/dist:/dist:ro" "$image" "/dist/tincan-blood_${{ matrix.platform }}" version)
+            echo "$image: $got"
+            [ "$got" = "${{ steps.version.outputs.version }}" ]
+          done
+      # The suites compare version strings too, so both programs get one.
+      - name: compare with Go
+        run: |
+          mkdir pair && cp "dist/tincan-blood_${{ matrix.platform }}" pair/tincan
+          CGO_ENABLED=0 go build -ldflags "-X main.Version=${{ steps.version.outputs.version }}" -o pair/tincan-go ./cmd/tincan
+          CGO_ENABLED=0 go test -c -o pair/testrelay ./internal/testrelay
+          VERSION=${{ steps.version.outputs.version }} contract/run.sh "$PWD/pair/tincan"
+          python3 blood/native_check.py pair/tincan pair/tincan-go pair/testrelay
+          python3 blood/trouble_check.py pair/tincan pair/tincan-go pair/testrelay
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tincan-blood_${{ matrix.platform }}-${{ steps.version.outputs.version }}
+          path: dist/tincan-blood_${{ matrix.platform }}
+          if-no-files-found: error

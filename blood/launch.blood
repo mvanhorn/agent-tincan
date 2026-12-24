@@ -1,0 +1,93 @@
+namespace tincan
+
+const KEEP_LAUNCHES: u64 = 20
+
+/// What this MCP server saw of the app that started it, in the file format
+/// `tincan doctor` reads.
+struct Launch {
+    file: str,
+    started: str,
+    pid: u32,
+    cwd: str,
+    framing: str,
+    client: str,
+    initialized: str,
+    tools_listed: str,
+    tool_calls: u64,
+    ended: str,
+}
+
+fn now_text() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+/// Starts this process's record next to the config. Recording never stops the
+/// server: with no directory to write to, `file` is "" and nothing is kept.
+fn launch_start(config: str, cwd: str) -> Launch needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let l = Launch { file: "", started: now_text(), pid: std.sys.Process.pid(), cwd: cwd.clone(), framing: "", client: "", initialized: "", tools_listed: "", tool_calls: 0, ended: "" }
+    if env_or("TINCAN_DOCTOR_PROBE") != "" { return l }
+    let dir = "${parent_dir(config)}/mcp-launches"
+    if !private_dir(dir) { return l }
+    let stamp = l.started.replace("-", "").replace(":", "")
+    l.file = "$dir/$stamp-${l.pid}.json"
+    launch_save(l)
+    launch_prune(dir)
+    l
+}
+
+fn private_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let up = parent_dir(dir)
+    std.sys.Fs.make_dir_all(up) catch { std.sys.IoError { .. } => return false }
+    if std.sys.Fs.exists(dir) ?? false { return true }
+    std.sys.Fs.create_dir_mode(dir, 448) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+fn put(mut b: std.bytes.Bytes, key: str, value: str) {
+    if value == "" { return }
+    b.push_str(",\n  ${std.json.encode(key)}: ${std.json.encode(value)}")
+}
+
+fn launch_save(l: Launch) needs { std.sys.Fs } {
+    if l.file == "" { return }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n  \"started\": ${std.json.encode(l.started)},\n  \"pid\": ${l.pid}")
+    put(mut b, "cwd", l.cwd)
+    b.push_str(",\n  \"version\": ${std.json.encode(VERSION)}")
+    put(mut b, "framing", l.framing)
+    put(mut b, "client", l.client)
+    put(mut b, "initialized", l.initialized)
+    put(mut b, "tools_listed", l.tools_listed)
+    if l.tool_calls > 0 { b.push_str(",\n  \"tool_calls\": ${l.tool_calls}") }
+    put(mut b, "ended", l.ended)
+    b.push_str("\n}")
+    std.sys.Fs.write_atomic(l.file, b) catch { std.sys.IoError { .. } => return }
+}
+
+/// Removes the oldest records past `KEEP_LAUNCHES`, but not those of servers
+/// that still run.
+fn launch_prune(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    let names: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in entries { if e.name.ends_with(".json") { names.push(e.name.clone()) } }
+    if names.len() <= KEEP_LAUNCHES { return }
+    names.sort()
+    let excess = names.len() - KEEP_LAUNCHES
+    for name in names {
+        if excess == 0 { return }
+        if launch_running("$dir/$name") { continue }
+        std.sys.Fs.remove("$dir/$name") catch { std.sys.IoError { .. } => {} }
+        excess -= 1
+    }
+}
+
+fn launch_running(file: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let raw = std.sys.Fs.read_text(file) catch { std.sys.IoError { .. } => return false, std.Malformed { .. } => return false }
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return false }
+    if field(v, "ended") != "" { return false }
+    let .Some(p) = v.get_view("pid") else { return false }
+    let pid = p.as_u64() ?? 0
+    if pid < 2 || pid > 2147483647 { return false }
+    std.sys.Process.kill(pid, 0) catch { e => return false }
+    true
+}

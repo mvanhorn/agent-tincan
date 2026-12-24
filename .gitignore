@@ -6,3 +6,4 @@
 .env
 coverage.out
 /internal/macapp/embedded/
+blood/.blood/

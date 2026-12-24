@@ -1,0 +1,549 @@
+namespace tincan
+
+// The MCP tools. onboard goes to the Go helper, and so does a call with
+// arguments these do not handle, before any relay call is made.
+
+/// A finished tool call.
+struct Done {
+    text: str,
+    is_error: bool,
+    held: str,
+    /// The structured result as JSON, "" for none.
+    data: str,
+    /// More content items, as encoded JSON.
+    more: Vec<str>,
+    /// A newer release the relay named.
+    upgrade: str,
+    /// Pings whose reply failed and should be tried again.
+    pongs: Vec<str>,
+    /// Attachments still to fetch: id, name and type.
+    files: Vec<(str, str, str)>,
+    /// What marks the replies in this result read, once the app has it.
+    acks: str,
+    /// Those replies, as `Caller.shown` names them.
+    shown: Vec<str>,
+}
+
+@derive(Copy)
+enum ToolError {
+    /// Nothing was sent. The Go helper can make this call instead.
+    UseGo,
+}
+
+fn done(text: str) -> Done {
+    Done { text: text.clone(), is_error: false, held: "", data: "", more: [], upgrade: "", pongs: [], files: [], acks: "", shown: [] }
+}
+
+fn failed(text: str) -> Done {
+    let d = done(text)
+    d.is_error = true
+    d
+}
+
+@derive(Copy)
+enum ArgKind { Text, Number, Truth, Texts, Object }
+
+/// Whether `args` has only the named keys, each of its kind, and all of the
+/// first `required`. Go words the errors for anything else.
+fn args_ok(args: std.json.Value, names: [str], kinds: [ArgKind], required: u64) -> bool {
+    if !args.is_object() { return false }
+    let seen: u64 = 0
+    for i in 0..names.len() {
+        let .Some(v) = args.get_view(names[i]) else {
+            if i < required { return false }
+            continue
+        }
+        seen += 1
+        let ok = match kinds[i] {
+            .Text => v.is_str(),
+            .Number => v.as_i64() is .Some(_),
+            .Truth => v.is_bool(),
+            // Go's schemas let these be null, which is the same as leaving them out.
+            .Texts => v.is_null() || all_text(v),
+            .Object => v.is_null() || v.is_object(),
+        }
+        if !ok { return false }
+    }
+    seen == args.len()
+}
+
+/// `args` with each name once, and each number that is whole written as one:
+/// 1.0 and 1e0 are 1 to Go too, and a call must not go to another program for how it is written.
+fn whole_numbers(args: std.json.Value) -> std.json.Value {
+    let m: Vec<(str, str)> = []
+    let all = members(args)
+    // Of a name given twice Go takes the last.
+    for (k, v) in all { put_member(mut m, k, v) }
+    let changed = m.len() != all.len()
+    for i in 0..m.len() {
+        let x = json_value(m[i].1)
+        if x.as_i64() is .Some(_) { continue }
+        let .Some(f) = x.as_f64() else { continue }
+        if f != f.floor() { continue }
+        // However long the wait, it is as long as one may be.
+        if m[i].0 == "wait_seconds" && f > 100.0 && f < 9000000000000000000.0 { f = 100.0 }
+        if f > 9007199254740992.0 || f < -9007199254740992.0 { continue }
+        m[i] = (m[i].0.clone(), "${f.to_i64()}")
+        changed = true
+    }
+    if changed { json_value(object(m)) } else { args.clone() }
+}
+
+fn all_text(v: std.json.Value) -> bool {
+    if !v.is_array() { return false }
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { if !x.is_str() { return false } } }
+    true
+}
+
+/// The strings listed under `key`.
+fn texts(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = v.get_view(key) else { return out }
+    for i in 0..items(v, key) { if list.at_view(i) is .Some(x) { out.push(x.as_str() ?? "") } }
+    out
+}
+
+fn label_ok(s: str, dots: bool, max: u64) -> bool {
+    if s.len() > max { return false }
+    for c in std.bytes.of_str(s) {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || (dots && (c == '.' || c == '_')) { continue }
+        return false
+    }
+    true
+}
+
+/// Whether this program handles the call itself.
+fn is_native(name: str, args: std.json.Value) -> bool {
+    if name == "list_agents" { return args_ok(args, [], [], 0) }
+    if name == "check_inbox" { return args_ok(args, ["wait_seconds"], [.Number], 0) }
+    if name == "claim" || name == "cancel" { return args_ok(args, ["request_id"], [.Text], 1) }
+    if name == "progress" { return args_ok(args, ["request_id", "note"], [.Text, .Text], 2) }
+    if name == "answer" {
+        return args_ok(args, ["request_id", "message"], [.Text, .Text], 2) && input_ok(field(args, "message"))
+    }
+    if name == "watch" { return args_ok(args, ["agent"], [.Text], 1) }
+    if name == "get_reply" {
+        return args_ok(args, ["request_id", "wait_seconds"], [.Text, .Number], 1)
+    }
+    if name == "reply" {
+        if !args_ok(args, ["request_id", "message", "status", "final", "attach"], [.Text, .Text, .Text, .Truth, .Texts], 2) { return false }
+        return field(args, "status") != "needs_input" || (input_ok(field(args, "message")) && items(args, "attach") == 0)
+    }
+    if name == "ask" {
+        if !args_ok(args, ["to", "message", "wait_seconds", "parent_id", "urgent", "quiet", "project", "about", "source", "notify", "also", "attach", "at", "every", "then"], [.Text, .Text, .Number, .Text, .Truth, .Truth, .Text, .Text, .Text, .Truth, .Texts, .Texts, .Text, .Text, .Object], 2) { return false }
+        let notify = flag(args, "notify")
+        let about = field(args, "about")
+        let source = field(args, "source")
+        if !label_ok(field(args, "project"), true, MAX_PROJECT) || !source_ok(source) || (notify && (source != "" || about != "")) { return false }
+        let also = items(args, "also") > 0
+        let attach = items(args, "attach") > 0
+        let then = !node(args, "then").is_null()
+        if then && !args_ok(node(args, "then"), ["to", "message"], [.Text, .Text], 2) { return false }
+        // The relay refuses a follow-on to nobody, and Go passes that on.
+        if then && field(node(args, "then"), "to") == "" { return false }
+        if args.get_view("at") is .Some(_) || args.get_view("every") is .Some(_) {
+            return about == "" && source == "" && !also && !notify && field(args, "parent_id") == "" && !attach && field(args, "project") == "" && !then
+        }
+        return !then || (!also && !notify && !attach)
+    }
+    if name == "get_attachment" { return args_ok(args, ["id"], [.Text], 1) && safe_id(field(args, "id")) }
+    team_native(name, args)
+}
+
+fn source_ok(s: str) -> bool { label_ok(s, false, 32) && !s.starts_with("-") }
+
+/// Whether a clarification body is one the relay takes.
+fn input_ok(s: str) -> bool {
+    one_line(s) != "" && s.len() <= 16384
+}
+
+/// A wait in whole seconds, within what one tool call may hold.
+fn clamp_wait(n: i64) -> i64 {
+    if n < 0 { 0 } else if n > 20 { 20 } else { n }
+}
+
+/// A call before which nothing was sent: Go takes over when the relay cannot
+/// be reached, since it can look for a moved one, or does not know this
+/// machine, since Go explains how to rejoin.
+fn first(c: Caller, method: str, path: str, body: str, timeout_ms: u64) -> Result<Answer, Done> needs { Net } fails { ToolError } {
+    let r = try relay_call(c, method, path, body, timeout_ms)
+    if r is .Ok(a) { if path.starts_with(TAKE) && !takeable(a.body) { return .Err(failed(UNREADABLE)) } }
+    first_of(c, method, r)?
+}
+
+fn first_of(c: Caller, method: str, r: Result<Answer, CallError>) -> Result<Answer, Done> fails { ToolError } {
+    match r {
+        .Ok(a) => if method != "GET" || readable(a.body) { .Ok(a.clone()) } else { .Err(failed(UNREADABLE)) },
+        .Err(.Unsent) => fail .UseGo,
+        .Err(.Refused { code, message, held }) => {
+            if message.contains("not a joined agent") && c.hint == "" { fail .UseGo }
+            let d = failed(refusal_text(c, code, message))
+            d.held = held.clone()
+            .Err(d)
+        },
+        .Err(.Lost) if method != "GET" => .Err(failed(UNSURE)),
+        .Err(e) => .Err(failed(call_error_text(e))),
+    }
+}
+
+const UNSURE: str = "the relay did not answer, so it is not known whether it did this; look before you try again"
+const UNREADABLE: str = "the relay's answer could not be read, so nothing in it was claimed or marked read"
+
+/// Whether the messages in a relay's answer have the text they should. One that
+/// does not would show as blank and then be gone.
+fn readable(v: std.json.Value) -> bool {
+    for key in ["requests", "replies"] {
+        let list = node(v, key)
+        if !list.is_null() && !list.is_array() { return false }
+        for i in 0..items(v, key) {
+            if list.at_view(i) is .Some(x) { if !x.is_object() || !readable(x) || (key == "requests" && !request_ok(x)) { return false } }
+        }
+    }
+    request_ok(node(v, "request")) && reply_ok(node(v, "reply"))
+}
+
+/// How a look at the inbox starts that takes what it finds.
+const TAKE: str = "/v1/poll?hold="
+
+/// Whether all that a look at the inbox found can be shown and marked: each
+/// request with its id and text, each reply with the request it is for.
+fn takeable(v: std.json.Value) -> bool {
+    if !readable(v) { return false }
+    for key in ["requests", "replies"] {
+        let list = node(v, key)
+        for i in 0..items(v, key) {
+            let .Some(x) = list.at_view(i) else { return false }
+            let req = if key == "requests" { x.to_owned() } else { node(x, "request") }
+            if field(req, "id") == "" { return false }
+            if key == "requests" { if req.get_view("body") is .None { return false } }
+        }
+    }
+    true
+}
+
+/// Whether `v` is absent or a request with an id, whose body is text.
+fn request_ok(v: std.json.Value) -> bool {
+    if v.is_null() { return true }
+    if field(v, "id") == "" { return false }
+    if v.get_view("body") is .Some(b) { b.as_str() is .Some(_) } else { true }
+}
+
+/// Whether `v` is absent or a reply with a text and, if any, a proper generation.
+/// Without one the reply is marked read by its id, whichever is newest then.
+fn reply_ok(v: std.json.Value) -> bool {
+    if v.is_null() { return true }
+    let text = if v.get_view("body") is .Some(b) { b.as_str() is .Some(_) } else { false }
+    let counted = if v.get_view("generation") is .Some(g) { (g.as_i64() ?? -1) >= 0 } else { true }
+    text && counted
+}
+
+/// `r`, unless what the relay made has no number, at `key` in its answer.
+fn numbered(r: Result<std.json.Value, Done>, key: str) -> Result<std.json.Value, Done> {
+    if r is .Ok(v) { if num(if key == "" { v.clone() } else { node(v, key) }, "id") <= 0 { return .Err(failed(UNSURE)) } }
+    r.clone()
+}
+
+/// `r`, unless it says the relay took something without naming it. Whatever
+/// answered that may not have been the relay.
+fn named(r: Result<Answer, CallError>) -> Result<Answer, CallError> {
+    if r is .Ok(a) { if field(a.body, "id") == "" { return .Err(.Lost) } }
+    r.clone()
+}
+
+fn json_field(mut b: std.text.Builder, key: str, value: str) {
+    b.push_str(if b.len() == 1 { "" } else { "," })
+    b.push_str(std.json.encode(key))
+    b.push_str(":")
+    b.push_str(value)
+}
+
+/// What the relay says it can do. One too old to say can do none of it.
+fn capabilities(c: Caller) -> Result<std.json.Value, Done> needs { Net } fails { ToolError } {
+    match first(c, "GET", "/v1/capabilities", "", API_TIMEOUT_MS)? {
+        .Ok(a) => .Ok(a.body.clone()),
+        .Err(d) => if d.text.ends_with("(HTTP 404)") { .Ok(.Null) } else { .Err(d.clone()) },
+    }
+}
+
+/// `capabilities` for a call whose errors say what was being asked.
+fn checked_capabilities(c: Caller) -> Result<std.json.Value, Done> needs { Net } fails { ToolError } {
+    let r = capabilities(c)?
+    if r is .Err(d) { let e = d.clone(); e.text = "check relay capabilities: ${d.text}"; return .Err(e) }
+    r
+}
+
+fn capable(c: Caller, name: str) -> Result<bool, Done> needs { Net } fails { ToolError } {
+    match capabilities(c)? { .Ok(v) => .Ok(flag(v, name)), .Err(d) => .Err(d.clone()) }
+}
+
+/// Runs the tool `name`. `keyed` is whether the relay takes a key on a send,
+/// under which a second post returns the request the first one made.
+fn run_tool(c: Caller, name: str, args: std.json.Value, keyed: bool) -> Done needs { Work } fails { ToolError } {
+    let id = field(args, "request_id")
+    let at = "/v1/requests/${path_id(id)}"
+    if name == "list_agents" {
+        return match first(c, "GET", "/v1/agents", "", API_TIMEOUT_MS)? {
+            .Ok(a) => { let d = done(roster_text(a.body, std.sys.Clock.wall().ns)); d.held = a.held.clone(); d },
+            .Err(d) => d.clone(),
+        }
+    }
+    if name == "claim" {
+        return match first(c, "POST", "$at/claim", "", API_TIMEOUT_MS)? {
+            .Ok(a) => { let d = done("Claimed.\n${request_text(a.body, std.sys.Clock.wall().ns)}"); d.held = a.held.clone(); d },
+            .Err(d) => d.clone(),
+        }
+    }
+    if name == "cancel" { return simple(c, "$at/cancel", "", "Cancelled $id.")? }
+    if name == "progress" {
+        match capable(c, "progress")? {
+            .Err(d) => { let e = d.clone(); e.text = "check relay capabilities: ${d.text}"; return e },
+            .Ok(ok) => { if !ok { return failed("this relay does not support progress notes (upgrade the relay)") } },
+        }
+        return simple(c, "$at/progress", "{\"note\":${std.json.encode(field(args, "note"))}}", "Progress recorded.")?
+    }
+    if name == "answer" {
+        if needs_input_refused(c)? is .Some(d) { return d }
+        return simple(c, "$at/answer", "{\"body\":${std.json.encode(field(args, "message"))}}", "Answered clarification; resumed $id.")?
+    }
+    if name == "watch" {
+        match capable(c, "watches")? {
+            .Err(d) => { let e = d.clone(); e.text = "check relay capabilities: ${d.text}"; return e },
+            .Ok(ok) => { if !ok { return failed("relay does not support idle watches; upgrade the relay") } },
+        }
+        return match first(c, "POST", "/v1/watches", "{\"agent\":${std.json.encode(field(args, "agent"))}}", API_TIMEOUT_MS)? {
+            .Err(d) => d.clone(),
+            .Ok(a) => {
+                let now = std.sys.Clock.wall().ns
+                let until = if when(a.body, "expires_at") is .Some(t) { local_clock(t, now) } else { "00:00" }
+                let d = done("You will get one relay notice when ${field(a.body, "agent")} is next idle (or offline with nothing in progress). The watch lapses at $until if that has not happened.")
+                d.held = a.held.clone()
+                d
+            },
+        }
+    }
+    if name == "reply" { return reply_tool(c, args)? }
+    if name == "get_reply" { return get_reply_tool(c, args)? }
+    if name == "check_inbox" { return inbox_tool(c, args)? }
+    let d = if name == "ask" { ask_tool(c, args, keyed)? } else if name == "get_attachment" { attachment_tool(c, id_of(args))? } else { team_tool(c, name, args)? }
+    d.held = c.held.with { mut h => h.clone() }
+    d
+}
+
+fn id_of(args: std.json.Value) -> str { field(args, "id") }
+
+fn simple(c: Caller, path: str, body: str, text: str) -> Done needs { Net } fails { ToolError } {
+    match first_of(c, "POST", try tell_relay(c, "POST", path, body, API_TIMEOUT_MS))? {
+        .Ok(a) => { let d = done(text); d.held = a.held.clone(); d },
+        .Err(d) => d.clone(),
+    }
+}
+
+fn needs_input_refused(c: Caller) -> Option<Done> needs { Net } fails { ToolError } {
+    match capable(c, "needs_input")? {
+        .Err(d) => .Some(d.clone()),
+        .Ok(ok) => if ok { .None } else { .Some(failed("this relay does not support needs_input (upgrade the relay)")) },
+    }
+}
+
+fn reply_tool(c: Caller, args: std.json.Value) -> Done needs { Work } fails { ToolError } {
+    let id = field(args, "request_id")
+    let status = field(args, "status")
+    let paths = texts(args, "attach")
+    if status == "needs_input" {
+        if needs_input_refused(c)? is .Some(d) { return d }
+    }
+    // Go's tool sends files without the mark.
+    match send_reply(c, id, field(args, "message"), status, paths, flag(args, "final") && paths.is_empty())? {
+        .Err(d) => d.clone(),
+        .Ok(v) => {
+            let d = done(if flag(v, "kept_open") { "$KEPT_OPEN_A$id$KEPT_OPEN_B" } else { "Replied to $id (${field(v, "status")})." })
+            d.held = c.held.with { mut h => h.clone() }
+            d
+        },
+    }
+}
+
+/// Uploads a reply's files, sends it and returns what the relay kept.
+fn send_reply(c: Caller, id: str, message: str, status: str, paths: Vec<str>, final_word: bool) -> Result<std.json.Value, Done> needs { Work } fails { ToolError } {
+    let ids = match upload_files(c, paths)? { .Ok(x) => x.clone(), .Err(d) => return .Err(d.clone()) }
+    let b = std.text.Builder.from_str("{")
+    json_field(mut b, "body", std.json.encode(message))
+    json_field(mut b, "status", std.json.encode(status))
+    if final_word { json_field(mut b, "final", "true") }
+    if !ids.is_empty() { json_field(mut b, "attachments", file_refs(ids)) }
+    b.push_str("}")
+    let sent = try first(c, "POST", "/v1/requests/${path_id(id)}/reply", b.finish(), API_TIMEOUT_MS)
+    if sent is .Err(.UseGo) && !ids.is_empty() { return .Err(failed(call_error_text(.Unsent))) }
+    match sent { .Ok(.Ok(x)) => if field(x.body, "status") == "" { .Err(failed("the relay did not answer, so it is not known whether it took this reply; check with get_reply before you reply again")) } else { .Ok(x.body.clone()) }, .Ok(.Err(d)) => .Err(d.clone()), .Err(e) => fail e }
+}
+
+fn get_reply_tool(c: Caller, args: std.json.Value) -> Done needs { Work } fails { ToolError } {
+    let wait = clamp_wait(num(args, "wait_seconds"))
+    if field(args, "request_id").starts_with("group-") {
+        let d = match get_group(c, field(args, "request_id"), wait)? { .Ok(g) => group_result(c, g), .Err(d) => d.clone() }
+        d.held = c.held.with { mut h => h.clone() }
+        return d
+    }
+    match first(c, "GET", "/v1/requests/${path_id(field(args, "request_id"))}?wait=$wait", "", API_TIMEOUT_MS + 25_000)? {
+        .Err(d) => d.clone(),
+        .Ok(a) => {
+            let target = node(a.body, "target")
+            let d = done(result_text(a.body, target, true, std.sys.Clock.wall().ns))
+            d.held = a.held.clone()
+            if a.body.get_view("reply") is .Some(rep) { show_attachments(c, rep, mut d) }
+            d
+        },
+    }
+}
+
+/// One ask to send. `files` are ids of uploads.
+struct Ask {
+    to: str, body: str, kind: str, parent: str, urgent: bool, quiet: bool,
+    project: str, source: str, about: str, group: str,
+    then_to: str, then_body: str, files: Vec<str>,
+}
+
+fn file_refs(ids: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for id in ids { out.push("{\"id\":${std.json.encode(id)}}") }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn ask_body(a: Ask, key: str) -> str {
+    let b = std.text.Builder.from_str("{")
+    json_field(mut b, "to", std.json.encode(a.to))
+    json_field(mut b, "body", std.json.encode(a.body))
+    json_field(mut b, "kind", std.json.encode(a.kind))
+    json_field(mut b, "parent_id", std.json.encode(a.parent))
+    json_field(mut b, "urgent", "${a.urgent}")
+    for (name, value) in [("project", a.project.clone()), ("source", a.source.clone()), ("about", a.about.clone()), ("group", a.group.clone()), ("idempotency_key", key.clone())] {
+        if value != "" { json_field(mut b, name, std.json.encode(value)) }
+    }
+    if a.quiet && a.kind == "ask" { json_field(mut b, "quiet", "true") }
+    if !a.files.is_empty() { json_field(mut b, "attachments", file_refs(a.files)) }
+    if a.then_to != "" { json_field(mut b, "then", "{\"to\":${std.json.encode(a.then_to)},\"body\":${std.json.encode(a.then_body)}}") }
+    b.push_str("}")
+    b.finish()
+}
+
+const MAX_SENT: u64 = 4096
+
+fn note_sent_ask(c: Caller, id: str) {
+    c.sent.with { mut sent =>
+        // Past this it starts over, as Go's does. A reply to a forgotten ask is
+        // treated like one the relay shows every session.
+        if sent.len() >= MAX_SENT { sent.clear() }
+        let _ = sent.insert(id.clone())
+    }
+}
+
+const ASK_UNSURE: str = "it is not known whether it took this ask; check with check_inbox or list_tasks before you ask again"
+
+/// Sends one ask and returns the relay's answer to it.
+fn send_ask(c: Caller, a: Ask, keyed: bool) -> Result<Answer, Done> needs { Net } fails { ToolError } {
+    let key = ""
+    if keyed { key = std.enc.hex_str(std.sys.Random.bytes(16) catch { e => fail .UseGo }) }
+    let body = ask_body(a, key)
+    let sent = named(try relay_call(c, "POST", "/v1/send", body, API_TIMEOUT_MS))
+    let unsure = keyed && sent is .Err(.Lost)
+    if unsure {
+        // The relay may have taken it. The same key returns that request, if
+        // the relay that answers now still knows about keys.
+        let still = try capable(c, "idempotency_key")
+        if !(still is .Ok(.Ok(true))) { return .Err(failed("the relay did not answer, so $ASK_UNSURE")) }
+        sent = named(try relay_call(c, "POST", "/v1/send", body, API_TIMEOUT_MS))
+        if sent is .Err(.Unsent) { return .Err(failed("the relay stopped answering, so $ASK_UNSURE")) }
+    }
+    match move sent {
+        .Ok(x) => { note_sent_ask(c, field(x.body, "id")); .Ok(x) },
+        .Err(.Unsent) => { if a.files.is_empty() { fail .UseGo }; .Err(failed(call_error_text(.Unsent))) },
+        .Err(.Refused { code, message, .. }) => {
+            // This refuses the second try. The first may have been taken, so
+            // Go must not send it again under a key of its own.
+            if unsure { return .Err(failed("relay: $message (HTTP $code) when asked again, so $ASK_UNSURE")) }
+            if message.contains("not a joined agent") && a.files.is_empty() && c.hint == "" { fail .UseGo }
+            .Err(failed(refusal_text(c, code, message)))
+        },
+        .Err(_) => .Err(failed("the relay did not answer, so $ASK_UNSURE")),
+    }
+}
+
+/// The state of an ask just sent, after waiting for its reply up to `wait`
+/// seconds. With `look` off the send alone says it, as it does for one to a
+/// signed-out site, which is not waited for.
+fn await_ask(c: Caller, sent: std.json.Value, wait: i64, look: bool) -> Result<std.json.Value, Done> needs { Net } {
+    if !look || field(node(sent, "target"), "signed_out_site") != "" { return .Ok(sent_state(sent)) }
+    let id = field(sent, "id")
+    match try relay_call(c, "GET", "/v1/requests/${path_id(id)}?wait=$wait", "", API_TIMEOUT_MS + 25_000) {
+        .Ok(g) => if readable(g.body) { .Ok(g.body.clone()) } else { .Err(failed("$UNREADABLE. The relay took the ask as request $id; check it with get_reply, and do not send it again.")) },
+        .Err(e) => .Err(failed("${call_error_text(e)}. The relay took the ask as request $id; check it with get_reply, and do not send it again.")),
+    }
+}
+
+/// What an asker is told about a follow-on, by how its ask stands.
+fn then_note(to: str, status: str) -> str {
+    if status == "answered" { return "This is answered, so the relay is sending your follow-on to $to. If that is refused, you get a notice." }
+    if is_final(status) { return "This ended without an answer, so your follow-on to $to was dropped." }
+    "Once this is answered, the relay sends your follow-on to $to. If that is refused, you get a notice. If this ends without an answer, the follow-on is dropped."
+}
+
+/// What a notify's sender is told.
+fn notify_text(named: str, sent: std.json.Value) -> str {
+    let target = node(sent, "target")
+    let out = signed_out_hint(named, target)
+    if field(target, "project_match") == "none" { out.push("No session of that project is live on $named; any of its sessions can take this after about 10 minutes.\n") }
+    let id = field(sent, "id")
+    out.push(if field(sent, "status") == "held" { "Request $id: held, waiting for the owner's approval." } else { "Sent to ${field(sent, "to")} (request $id)." })
+    out
+}
+
+fn ask_tool(c: Caller, args: std.json.Value, keyed: bool) -> Done needs { Work } fails { ToolError } {
+    let notify = flag(args, "notify")
+    let then = node(args, "then")
+    let a = Ask {
+        to: field(args, "to"), body: field(args, "message"), kind: if notify { "notify" } else { "ask" }, parent: field(args, "parent_id"),
+        urgent: flag(args, "urgent"), quiet: flag(args, "quiet"), project: field(args, "project"), source: field(args, "source"), about: field(args, "about"),
+        group: "", then_to: field(then, "to"), then_body: field(then, "message"), files: [],
+    }
+    if args.get_view("at") is .Some(_) || args.get_view("every") is .Some(_) {
+        return match schedule_ask(c, a, field(args, "at"), field(args, "every"))? {
+            .Ok(s) => done(schedule_text(s, std.sys.Clock.wall().ns)),
+            .Err(d) => d.clone(),
+        }
+    }
+    let wait: i64 = if num(args, "wait_seconds") == 0 { 20 } else { clamp_wait(num(args, "wait_seconds")) }
+    let paths = texts(args, "attach")
+    if items(args, "also") > 0 {
+        let names: Vec<str> = [a.to.clone()]
+        for n in texts(args, "also") { names.push(n.clone()) }
+        let targets = group_targets(names, c.config.agent)
+        if targets.is_empty() { fail .UseGo }
+        let g = send_group(c, a, targets, paths)?
+        if notify { g.outcome = if has_failed(g) { "failed" } else { "sent" } } else { g = wait_group(c, g, wait) }
+        let d = group_result(c, g)
+        if g.outcome == "failed" && notify { d.is_error = true }
+        return d
+    }
+    if a.then_to != "" || !then.is_null() {
+        match checked_capabilities(c)? {
+            .Err(d) => return d.clone(),
+            .Ok(caps) => { if !flag(caps, "then") { return failed("this relay does not support follow-on asks (upgrade the relay)") } },
+        }
+    }
+    a.files = match upload_files(c, paths)? { .Ok(x) => x.clone(), .Err(d) => return d.clone() }
+    let sent = match send_ask(c, a, keyed)? { .Ok(x) => x.body.clone(), .Err(d) => return d.clone() }
+    if notify { return done(notify_text(a.to, sent)) }
+    let now = std.sys.Clock.wall().ns
+    let state = match await_ask(c, sent, wait, wait > 0) { .Ok(s) => s.clone(), .Err(d) => return d.clone() }
+    let text = ask_text(state, node(sent, "target"), now)
+    if !then.is_null() { text.push("\n${then_note(a.then_to, field(state, "status"))}") }
+    let d = done(text)
+    if task_of(state) != 0 { d.data = "{\"task_id\":${task_of(state)}}" }
+    if state.get_view("reply") is .Some(rep) { show_attachments(c, rep, mut d) }
+    d
+}
+
+fn has_failed(g: Group) -> bool {
+    for m in g.members { if member_status(m) == "failed" { return true } }
+    false
+}

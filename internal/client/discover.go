@@ -223,7 +223,7 @@ func (r *Relay) follow(ctx context.Context, old string) bool {
 	r.baseMu.Unlock()
 	msg := fmt.Sprintf("tincan: the relay moved from %s to %s (listed %d peers via %s)", old, found, listed, source)
 	if r.configFile != "" {
-		if err := updateSavedRelay(r.configFile, old, found); err != nil {
+		if err := r.updateSavedRelay(old, found); err != nil {
 			msg += fmt.Sprintf("; could not update %s yet: %v", r.configFile, err)
 			go r.retrySave(old, found)
 		} else {
@@ -952,7 +952,7 @@ func (r *Relay) retrySave(old, found string) {
 		if r.Base() != found {
 			return
 		}
-		if err := updateSavedRelay(r.configFile, old, found); err != nil {
+		if err := r.updateSavedRelay(old, found); err != nil {
 			continue
 		}
 		// updateSavedRelay leaves a file another writer changed meanwhile.
@@ -971,10 +971,10 @@ func (r *Relay) retrySave(old, found string) {
 }
 
 // updateSavedRelay rewrites the relay URL in the config file at path, but
-// only while it still says old, so a config someone changed meanwhile is
-// kept.
-func updateSavedRelay(path, old, found string) error {
-	unlock, err := lockConfig(path)
+// only while it still says old and names agent and key, so a config someone
+// changed meanwhile is kept.
+func updateSavedRelay(path, old, found, agent, key string) error {
+	unlock, err := lockConfig(context.Background(), path)
 	if err != nil {
 		return err
 	}
@@ -983,11 +983,18 @@ func updateSavedRelay(path, old, found string) error {
 	if err != nil {
 		return err
 	}
-	if strings.TrimRight(c.Relay, "/") != old {
+	if strings.TrimRight(c.Relay, "/") != old || c.Agent != agent || c.RelayKey != key {
 		return nil
 	}
 	c.Relay = found
 	return SaveConfigTo(path, c)
+}
+
+func (r *Relay) updateSavedRelay(old, found string) error {
+	r.findMu.Lock()
+	key := r.key
+	r.findMu.Unlock()
+	return updateSavedRelay(r.configFile, old, found, r.agent, key)
 }
 
 // loadSavedConfig reads the config file at path without environment
@@ -1020,7 +1027,11 @@ func LearnRelayKey(ctx context.Context, r *Relay) {
 		RelayKey  string   `json:"relay_key"`
 		RelayURLs []string `json:"relay_urls"`
 	}
-	if r.callOnce(ctx, r.api, "GET", "/v1/whoami", nil, &out) != nil || out.RelayKey == "" {
+	asked := r.Base()
+	r.findMu.Lock()
+	before := r.key
+	r.findMu.Unlock()
+	if r.callOnce(ctx, r.api, "GET", "/v1/whoami", nil, &out) != nil || out.RelayKey == "" || r.Base() != asked {
 		return
 	}
 	r.findMu.Lock()
@@ -1029,13 +1040,13 @@ func LearnRelayKey(ctx context.Context, r *Relay) {
 	if r.configFile == "" {
 		return
 	}
-	unlock, err := lockConfig(r.configFile)
+	unlock, err := lockConfig(ctx, r.configFile)
 	if err != nil {
 		return
 	}
 	defer unlock()
 	c, err := loadSavedConfig(r.configFile)
-	if err != nil || strings.TrimRight(c.Relay, "/") != r.Base() {
+	if err != nil || strings.TrimRight(c.Relay, "/") != asked || c.Agent != r.agent || (c.RelayKey != before && c.RelayKey != out.RelayKey) {
 		return
 	}
 	c.RelayKey, c.RelayURLs, c.RelayInfoAt = out.RelayKey, out.RelayURLs, time.Now().UTC()

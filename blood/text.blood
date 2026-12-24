@@ -1,0 +1,156 @@
+namespace tincan
+
+// Text helpers that match what the Go program prints.
+
+fn flag(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false }
+}
+
+/// A number in relay JSON, 0 when absent.
+fn num(v: std.json.Value, key: str) -> i64 {
+    if v.get_view(key) is .Some(x) { x.as_i64() ?? 0 } else { 0 }
+}
+
+/// A time in relay JSON as Unix nanoseconds, or `.None` when absent or zero.
+fn when(v: std.json.Value, key: str) -> Option<i64> {
+    let s = field(v, key)
+    if s == "" || s.starts_with("0001-") { return .None }
+    moment(s)
+}
+
+/// An RFC 3339 time as Unix nanoseconds, or `.None` when it is not one or is so
+/// far off (before 1748 or after 2258) that sums with it would not fit.
+fn moment(s: str) -> Option<i64> {
+    let t = std.time.parse_rfc3339(s) catch { std.Malformed { .. } => return .None }
+    if t.ns < -7_000_000_000 * SECOND || t.ns > 9_100_000_000 * SECOND { .None } else { .Some(t.ns) }
+}
+
+fn items(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) { if x.is_array() { x.len() } else { 0 } } else { 0 }
+}
+
+fn plural(n: i64, one: str, many: str) -> str {
+    if n == 1 { one.clone() } else { many.clone() }
+}
+
+fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// `s` with every run of white space made one space and none at the ends.
+fn one_line(s: str) -> str {
+    let b = std.text.Builder.new()
+    let gap = false
+    let any = false
+    for c in s.chars() {
+        if is_space(c) { gap = true; continue }
+        if gap && any { b.push_byte(32) }
+        gap = false
+        any = true
+        b.push_char(c)
+    }
+    b.finish()
+}
+
+/// `s` with control and text-direction characters made spaces, so relay text
+/// cannot rewrite the listing it is shown in.
+fn terminal_safe(s: str) -> str {
+    let b = std.text.Builder.new()
+    for c in s.chars() {
+        if c < 32 || (c >= 0x7f && c <= 0x9f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) {
+            b.push_byte(32)
+        } else {
+            b.push_char(c)
+        }
+    }
+    b.finish()
+}
+
+/// `s` on one line, cut to at most `n` bytes between characters.
+fn truncate(s: str, n: u64) -> str {
+    let line = one_line(s)
+    if line.len() <= n { return line }
+    let at = line.floor_char_boundary(n)
+    "${line[0..at]}..."
+}
+
+fn hidden_char(c: u32) -> bool {
+    (c >= 0x7f && c <= 0xa0) || c == 0xad || c == 0x1680 || (c >= 0x2000 && c <= 0x200f) || (c >= 0x2028 && c <= 0x202f) || (c >= 0x205f && c <= 0x206f) || c == 0x3000 || c == 0xfeff || (c >= 0xe000 && c <= 0xf8ff) || (c >= 0xfff0 && c <= 0xfffb) || c == 0xfffe || c == 0xffff || (c >= 0xe0000 && c <= 0x10ffff)
+}
+
+/// `s` as Go's %q writes it.
+fn quote(s: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_byte(34)
+    for c in s.chars() {
+        if c == 34 || c == 92 { b.push_byte(92); b.push_char(c) }
+        else if c == 7 { b.push_str("\\a") }
+        else if c == 8 { b.push_str("\\b") }
+        else if c == 9 { b.push_str("\\t") }
+        else if c == 10 { b.push_str("\\n") }
+        else if c == 11 { b.push_str("\\v") }
+        else if c == 12 { b.push_str("\\f") }
+        else if c == 13 { b.push_str("\\r") }
+        else if c < 32 || c == 127 { b.push_str("\\x"); b.push_hex(c.to_u64(), 2, .Lower) }
+        else if hidden_char(c) {
+            if c > 0xffff { b.push_str("\\U"); b.push_hex(c.to_u64(), 8, .Lower) } else { b.push_str("\\u"); b.push_hex(c.to_u64(), 4, .Lower) }
+        } else { b.push_char(c) }
+    }
+    b.push_byte(34)
+    b.finish()
+}
+
+const SECOND: i64 = 1_000_000_000
+const MINUTE: i64 = 60_000_000_000
+const HOUR: i64 = 3_600_000_000_000
+
+/// "just now", "12m ago", "3h ago", "2d ago".
+fn age_ago(ns: i64) -> str {
+    if ns < MINUTE { return "just now" }
+    if ns < HOUR { return "${ns / MINUTE}m ago" }
+    if ns < 48 * HOUR { return "${ns / HOUR}h ago" }
+    "${ns / (24 * HOUR)}d ago"
+}
+
+/// Whole seconds as Go prints a duration: "0s", "45s", "1m5s", "2h0m3s".
+fn go_seconds(n: i64) -> str {
+    let s = if n > 0 { n } else { 0 }
+    if s < 60 { return "${s}s" }
+    if s < 3600 { return "${s / 60}m${s % 60}s" }
+    "${s / 3600}h${s / 60 % 60}m${s % 60}s"
+}
+
+/// `go_seconds` without zero units at the end: "5m", "1m30s", "1h30m".
+fn compact_seconds(n: i64) -> str {
+    let s = go_seconds(n)
+    if s.ends_with("m0s") { s = s[0..s.len() - 2].clone() }
+    if s.ends_with("h0m") { s = s[0..s.len() - 2].clone() }
+    s
+}
+
+fn two(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+const MONTHS: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+/// `ns` as "16:40", with the date in front when it is not `now`'s day, in the
+/// zone `offset` seconds east of UTC.
+fn clock_in(ns: i64, now: i64, offset: i64) -> str {
+    let t = std.time.utc(std.time.Timestamp { ns: ns + offset * SECOND })
+    let n = std.time.utc(std.time.Timestamp { ns: now + offset * SECOND })
+    let clock = "${two(t.time.hour.to_i64())}:${two(t.time.minute.to_i64())}"
+    if t.date == n.date { return clock }
+    let m = (t.date.month.to_u64() - 1) * 3
+    "${MONTHS[m..m + 3]} ${t.date.day.to_i64()} $clock"
+}
+
+fn local_clock(ns: i64, now: i64) -> str needs { std.sys.Clock } {
+    let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns }) catch { std.sys.IoError { .. } => 0 }
+    clock_in(ns, now, offset)
+}
+
+/// A copy of the value under `key`, null when absent.
+fn node(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) catch { std.NotFound => std.json.Value.Null }
+}
