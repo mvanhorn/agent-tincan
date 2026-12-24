@@ -19,9 +19,12 @@ import (
 )
 
 // distBinary matches the release binaries the relay may serve for
-// tincan upgrade. Nothing else in the dist directory is ever served, apart
+// tincan upgrade. tincan_<os>_<arch> is always the Go program: clients from
+// before the Blood client existed fetch it by that name and check only its
+// checksum. The Blood client has its own name, on the platforms Blood
+// builds for. Nothing else in the dist directory is ever served, apart
 // from checksums.txt.
-var distBinary = regexp.MustCompile(`^tincan_((linux|darwin)_(amd64|arm64)|windows_(amd64|arm64)\.exe)$`)
+var distBinary = regexp.MustCompile(`^tincan_((linux|darwin)_(amd64|arm64)|windows_(amd64|arm64)\.exe)$|^tincan-blood_(linux_(amd64|arm64)|darwin_arm64)$`)
 
 // distChecksums is the release checksums file, served as-is.
 const distChecksums = "checksums.txt"
@@ -45,8 +48,8 @@ type distSum struct {
 }
 
 // SetDist serves the release files in dir at /v1/dist for tincan upgrade:
-// tincan_<os>_<arch> binaries (.exe on Windows) and checksums.txt, to joined agents and
-// admins only. The optional VERSION file in dir names the release. An empty
+// tincan_<os>_<arch> binaries (.exe on Windows), tincan-blood_<os>_<arch>
+// and checksums.txt, to joined agents and admins only. The optional VERSION file in dir names the release. An empty
 // dir turns it off.
 func (s *Server) SetDist(dir string) {
 	if dir == "" {

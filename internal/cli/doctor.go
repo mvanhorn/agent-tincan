@@ -22,6 +22,7 @@ import (
 	"github.com/mvanhorn/agent-tincan/internal/client"
 	"github.com/mvanhorn/agent-tincan/internal/history"
 	"github.com/mvanhorn/agent-tincan/internal/mcpserver"
+	"github.com/mvanhorn/agent-tincan/internal/selfexe"
 )
 
 // check is one line of the doctor's report.
@@ -102,6 +103,12 @@ var errDoctorFailed = errors.New("tincan doctor found problems (see above)")
 
 func runDoctor(ctx context.Context, exe string, extraConfigs []string) doctorReport {
 	rep := doctorReport{Version: Version, Binary: exe}
+	// Apps and services run tincan, which is not this process when the Go
+	// program was handed the command.
+	public := exe
+	if exe != "" {
+		public = selfexe.PublicOf(exe)
+	}
 	add := func(c check) { rep.Checks = append(rep.Checks, c) }
 
 	// 1. Join and relay.
@@ -190,6 +197,9 @@ func runDoctor(ctx context.Context, exe string, extraConfigs []string) doctorRep
 	if joined && exe != "" {
 		add(versionCheck(ctx, r, exe))
 	}
+	if c, ok := engineCheck(ctx, exe); ok {
+		add(c)
+	}
 
 	// 2b. Relay-woken agents that did not check in after a wake.
 	if joined {
@@ -228,13 +238,13 @@ func runDoctor(ctx context.Context, exe string, extraConfigs []string) doctorRep
 	// 3. Self-test of tincan mcp in both framings.
 	if exe != "" {
 		for _, framed := range []bool{false, true} {
-			add(probeCheck(ctx, exe, framed, joined))
+			add(probeCheck(ctx, public, framed, joined))
 		}
 	}
 
 	// 4. MCP config entries that point at tincan.
 	rep.Configs = findMCPConfigs(extraConfigs)
-	add(configCheck(rep.Configs, exe))
+	add(configCheck(rep.Configs, public))
 
 	// 5. Whether an app has been starting tincan mcp at all.
 	launches := mcpserver.ReadLaunches(mcpserver.LaunchDir(client.ConfigPath()))
@@ -258,7 +268,7 @@ func runDoctor(ctx context.Context, exe string, extraConfigs []string) doctorRep
 	// 7. The Tincan extension's native hosts, one per Chrome profile.
 	add(nativeHostsCheck(history.ReadNativeHosts(history.NativeHostsDir())))
 	if runtime.GOOS == "darwin" && exe != "" {
-		if env, err := defaultLoginItemsEnv(exe); err == nil {
+		if env, err := defaultLoginItemsEnv(public); err == nil {
 			add(loginItemsCheck(env))
 		}
 	}
@@ -270,7 +280,7 @@ func runDoctor(ctx context.Context, exe string, extraConfigs []string) doctorRep
 		}
 	}
 	if hostFixNeeded(rep.Checks, rep.Launches) {
-		rep.Fix = hostFix(exe)
+		rep.Fix = hostFix(public)
 	}
 	return rep
 }

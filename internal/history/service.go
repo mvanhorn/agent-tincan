@@ -14,6 +14,7 @@ import (
 
 	"github.com/mvanhorn/agent-tincan/internal/identity"
 	"github.com/mvanhorn/agent-tincan/internal/macapp"
+	"github.com/mvanhorn/agent-tincan/internal/selfexe"
 )
 
 // ServiceLabel is the launchd label of the history service.
@@ -182,7 +183,7 @@ func (o *ServiceOptions) fill() error {
 		o.Home = h
 	}
 	if o.Binary == "" {
-		b, err := os.Executable()
+		b, err := selfexe.Path()
 		if err != nil {
 			return err
 		}

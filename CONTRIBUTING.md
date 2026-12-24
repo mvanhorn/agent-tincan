@@ -37,6 +37,8 @@ go test ./internal/wake/ -run TestOnlineSkip -v
 go test -cover ./internal/relay/
 ```
 
+`make contract` runs the suites in `contract/`, which hold another tincan program to the behavior of the Go one. A new command, flag, MCP tool, relay route or background task also needs an entry in `contract/inventory.json`: run `UPDATE_INVENTORY=1 go test ./contract`, then fill in the empty owner.
+
 ## Security
 
 - Never commit real auth keys, relay keys, invite codes, wake.json secrets, OAuth tokens, cookies or chat content. Use dummy values in tests and fixtures.

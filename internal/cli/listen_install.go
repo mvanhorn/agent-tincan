@@ -24,6 +24,7 @@ import (
 	"github.com/mvanhorn/agent-tincan/internal/client"
 	"github.com/mvanhorn/agent-tincan/internal/history"
 	"github.com/mvanhorn/agent-tincan/internal/identity"
+	"github.com/mvanhorn/agent-tincan/internal/selfexe"
 )
 
 // listenServicePrefix is the launchd label prefix of listener services; the
@@ -698,7 +699,7 @@ kept, here and by tincan upgrade, which updates the scripts you did not edit.`,
 				return err
 			}
 			if binary == "" {
-				if binary, err = os.Executable(); err != nil {
+				if binary, err = selfexe.Path(); err != nil {
 					return err
 				}
 			}

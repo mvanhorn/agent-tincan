@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mvanhorn/agent-tincan/internal/client"
+	"github.com/mvanhorn/agent-tincan/internal/selfexe"
 	"github.com/mvanhorn/agent-tincan/internal/t3bridge"
 )
 
@@ -277,7 +278,7 @@ Join the t3 teammate and authorize with T3 Code first:
 				return err
 			}
 			if binary == "" {
-				if binary, err = os.Executable(); err != nil {
+				if binary, err = selfexe.Path(); err != nil {
 					return err
 				}
 				if p, err := filepath.EvalSymlinks(binary); err == nil {
