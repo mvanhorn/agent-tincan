@@ -5,12 +5,12 @@
 #                               with itself, then Go with an altered copy that
 #                               every suite must reject. OLD=<path> starts the
 #                               upgrades from that program, not a build of v0.36.0
-#   contract/run.sh PROGRAM     Go with PROGRAM
+#   contract/run.sh PROGRAM     Go with PROGRAM, both as version VERSION
 set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-CGO_ENABLED=0 go build -o "$tmp/tincan-go" ./cmd/tincan
+CGO_ENABLED=0 go build -ldflags "-X main.Version=${VERSION:-0.0.1-dev}" -o "$tmp/tincan-go" ./cmd/tincan
 CGO_ENABLED=0 go test -c -o "$tmp/testrelay" ./internal/testrelay
 
 suites() { # PROGRAM, then a command to run for each suite

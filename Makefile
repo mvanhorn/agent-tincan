@@ -27,7 +27,7 @@
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null | sed 's/^v//')
 LDFLAGS := -X main.Version=$(VERSION)
 
-.PHONY: build test vet lint contract blood spike extension extension-test store dist checksums sign-mac notarize-mac release-mac release mac-app macapp-zip-check
+.PHONY: build test vet lint contract blood blood-linux spike extension extension-test store dist checksums sign-mac notarize-mac release-mac release mac-app macapp-zip-check
 
 build:
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o tincan ./cmd/tincan
@@ -84,7 +84,7 @@ RELEASE_TARGETS := darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd
 dist: extension
 	@if [ "$(MACAPP)" = 1 ]; then $(MAKE) -s macapp-zip-check; fi
 	mkdir -p dist
-	rm -f dist/tincan_* dist/checksums.txt
+	rm -f dist/tincan_* dist/tincan-blood_* dist/checksums.txt
 	for t in $(RELEASE_TARGETS); do \
 		tags=; if [ "$(MACAPP)" = 1 ] && [ "$${t%/*}" = darwin ]; then tags="-tags macapp"; fi; \
 		ext=; if [ "$${t%/*}" = windows ]; then ext=.exe; fi; \
@@ -96,13 +96,36 @@ dist: extension
 # dist/tincan-blood_<os>_<arch>. BLOOD names the compiler; package.blood's
 # lock file pins its packages.
 BLOOD ?= blood
-BLOOD_PLATFORM := $(shell go env GOOS)_$(shell go env GOARCH)
+BLOOD_PLATFORM = $(shell go env GOOS)_$(shell go env GOARCH)
 
 blood:
 	mkdir -p dist
 	@set -e; cp blood/build.blood dist/.build.blood; trap 'mv dist/.build.blood blood/build.blood' EXIT; \
 	printf 'namespace tincan\n\nconst VERSION: str = "%s"\nconst PLATFORM: str = "%s"\n' "$(VERSION)" "$(BLOOD_PLATFORM)" > blood/build.blood; \
 	(cd blood && BLOOD_CPU=generic $(BLOOD) build -o ../dist/tincan-blood_$(BLOOD_PLATFORM))
+
+# blood-linux puts the Linux Blood clients of VERSION in dist/. They are built
+# and tested by the blood workflow on GitHub, from RELEASE_BRANCH, which must
+# be at HEAD.
+blood-linux:
+	@set -e; \
+	head=$$(git rev-parse HEAD); \
+	since=$$(date -u +%Y-%m-%dT%H:%M:%SZ); \
+	gh workflow run blood.yml --repo "$(RELEASE_REPO)" --ref "$(RELEASE_BRANCH)" -f version="$(VERSION)"; \
+	run=; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do \
+		sleep 5; \
+		run=$$(gh run list --repo "$(RELEASE_REPO)" --workflow blood.yml --event workflow_dispatch --commit "$$head" --created ">=$$since" --limit 1 --json databaseId --jq '.[0].databaseId // empty'); \
+		[ -z "$$run" ] || break; \
+	done; \
+	[ -n "$$run" ] || { echo "make blood-linux: no workflow run for $$head; is $(RELEASE_BRANCH) at HEAD?" >&2; exit 1; }; \
+	echo "waiting for https://github.com/$(RELEASE_REPO)/actions/runs/$$run"; \
+	gh run watch "$$run" --repo "$(RELEASE_REPO)" --exit-status --interval 30 >/dev/null; \
+	mkdir -p dist; \
+	for p in linux_amd64 linux_arm64; do \
+		rm -f "dist/tincan-blood_$$p"; \
+		gh run download "$$run" --repo "$(RELEASE_REPO)" --name "tincan-blood_$$p" --dir dist; \
+		chmod +x "dist/tincan-blood_$$p"; \
+	done
 
 # contract compares tincan programs through the suites in contract/: Go with
 # itself, or with PROGRAM=<path>.
@@ -113,7 +136,7 @@ macapp-zip-check:
 	@[ -f "$(MACAPP_ZIP)" ] || { echo "make dist: MACAPP=1 needs $(MACAPP_ZIP); run make mac-app first" >&2; exit 1; }
 
 checksums:
-	cd dist && shasum -a 256 tincan_* tincan-history-extension.zip > checksums.txt
+	cd dist && shasum -a 256 $$(ls | grep -E '^tincan(-blood)?_') tincan-history-extension.zip > checksums.txt
 
 # macOS signing and notarization (optional; make dist works without a
 # certificate). Signing changes the binaries' bytes, so sign-mac rewrites
@@ -127,9 +150,10 @@ TINCAN_NOTARY_PROFILE ?= AgentNotesNotary
 sign-mac:
 	@set -e; ls dist/tincan_darwin_* >/dev/null 2>&1 || { echo "make sign-mac: no dist/tincan_darwin_* binaries; run make dist first" >&2; exit 1; }; \
 	security find-identity -v -p codesigning | grep -qF "$(TINCAN_SIGN_IDENTITY)" || { echo "make sign-mac: codesign identity not found: $(TINCAN_SIGN_IDENTITY) (set TINCAN_SIGN_IDENTITY)" >&2; exit 1; }; \
-	for f in dist/tincan_darwin_*; do \
+	for f in $$(ls dist/tincan_darwin_* dist/tincan-blood_darwin_* 2>/dev/null); do \
 		echo "signing $$f"; \
-		codesign --force --options runtime --timestamp --sign "$(TINCAN_SIGN_IDENTITY)" "$$f"; \
+		id=; case "$$f" in *-blood_*) id="--identifier com.agenttincan.tincan";; esac; \
+		codesign --force --options runtime --timestamp $$id --sign "$(TINCAN_SIGN_IDENTITY)" "$$f"; \
 		codesign --verify --strict --verbose=2 "$$f"; \
 	done
 	$(MAKE) checksums
@@ -137,7 +161,7 @@ sign-mac:
 notarize-mac:
 	@set -e; ls dist/tincan_darwin_* >/dev/null 2>&1 || { echo "make notarize-mac: no dist/tincan_darwin_* binaries; run make dist sign-mac first" >&2; exit 1; }; \
 	tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-	for f in dist/tincan_darwin_*; do \
+	for f in $$(ls dist/tincan_darwin_* dist/tincan-blood_darwin_* 2>/dev/null); do \
 		codesign -dv "$$f" 2>&1 | grep -q 'flags=.*runtime' || { echo "make notarize-mac: $$f is not signed with the hardened runtime; run make sign-mac" >&2; exit 1; }; \
 		zip="$$tmp/$$(basename "$$f").zip"; \
 		ditto -c -k --keepParent "$$f" "$$zip"; \
@@ -218,14 +242,17 @@ release-mac:
 #   RELEASE_REPO    the GitHub repo for gh release create
 #   SIGN=0          skip sign-mac and notarize-mac (no Mac certificate)
 #   CWS=0           skip the Chrome Web Store upload
+#   WITH_BLOOD=0    release the Go programs only
 #   RELEASE_TINCAN  how to run the release tools (default go run ./cmd/tincan)
 RELEASE_REMOTE ?= origin
 RELEASE_BRANCH ?= main
 RELEASE_REPO ?= mvanhorn/agent-tincan
 RELEASE_TINCAN ?= go run ./cmd/tincan
 RELEASE_ASSETS := dist/checksums.txt dist/tincan-history-extension.zip dist/tincan_darwin_amd64 dist/tincan_darwin_arm64 dist/tincan_linux_amd64 dist/tincan_linux_arm64 dist/tincan_windows_amd64.exe dist/tincan_windows_arm64.exe
+BLOOD_ASSETS := dist/tincan-blood_darwin_arm64 dist/tincan-blood_linux_amd64 dist/tincan-blood_linux_arm64
 SIGN ?= 1
 CWS ?= 1
+WITH_BLOOD ?= 1
 DRY_RUN ?=
 
 release:
@@ -255,6 +282,8 @@ release:
 	trap cleanup EXIT; \
 	run git tag -a "$$tag" -m "$$tag"; \
 	if [ "$(SIGN)" != 0 ]; then run $(MAKE) mac-app VERSION=$$v; run $(MAKE) dist VERSION=$$v MACAPP=1; else run $(MAKE) dist VERSION=$$v; fi; \
+	assets='$(RELEASE_ASSETS)'; \
+	if [ "$(WITH_BLOOD)" != 0 ]; then run $(MAKE) blood blood-linux VERSION=$$v; assets="$$assets $(BLOOD_ASSETS)"; fi; \
 	if [ "$(SIGN)" != 0 ]; then run $(MAKE) sign-mac notarize-mac VERSION=$$v; fi; \
 	run $(MAKE) checksums; \
 	run sh -c 'cd dist && shasum -a 256 -c checksums.txt'; \
@@ -262,7 +291,7 @@ release:
 	if [ "$(CWS)" != 0 ]; then run $(RELEASE_TINCAN) release-tools cws-upload --dry-run $(STORE_ZIP); fi; \
 	run git push "$(RELEASE_REMOTE)" "refs/tags/$$tag"; \
 	pushed=1; \
-	run gh release create "$$tag" --repo "$(RELEASE_REPO)" --verify-tag --title "$$tag" --notes-file "$(NOTES)" $$pre $(RELEASE_ASSETS); \
+	run gh release create "$$tag" --repo "$(RELEASE_REPO)" --verify-tag --title "$$tag" --notes-file "$(NOTES)" $$pre $$assets; \
 	if [ "$(CWS)" != 0 ]; then run $(RELEASE_TINCAN) release-tools cws-upload --publish $(STORE_ZIP); fi; \
 	if [ -z "$$dry" ]; then echo "make release: released $$tag"; \
 	elif [ -n "$$blocked" ]; then echo "make release: dry run; nothing was run, and a check above would stop the release" >&2; exit 1; \

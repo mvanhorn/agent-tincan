@@ -8,10 +8,16 @@
 # one), checks it against the release's checksums.txt, and installs it to
 # ${TINCAN_INSTALL_DIR:-$HOME/.local/bin}/tincan. It never uses sudo.
 #
+# On Apple silicon Macs with macOS 15 or newer and on Linux with glibc 2.27 or
+# newer, tincan is the client written in Blood, and the Go program goes beside
+# it as tincan-go for the commands tincan does not handle itself. Elsewhere,
+# and with TINCAN_ENGINE=go, tincan is the Go program.
+#
 # Environment:
 #   TINCAN_VERSION      release tag to install (for example v0.5.0, or a
 #                       prerelease like v0.6.0-rc1); default newest stable
 #   TINCAN_INSTALL_DIR  where to put tincan; default $HOME/.local/bin
+#   TINCAN_ENGINE       go installs the Go program alone
 #
 # TINCAN_RELEASES_API and TINCAN_DOWNLOAD_BASE override the GitHub URLs; they
 # exist for the installer's tests.
@@ -106,9 +112,55 @@ prerelease, set TINCAN_VERSION to its tag."
 		sed 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/'
 }
 
+# verified NAME downloads NAME of release $tag into $tmp and checks it against
+# the release's checksums.txt.
+verified() {
+	fetch "$DOWNLOAD_BASE/$tag/$1" "$tmp/$1" ||
+		unreachable "$DOWNLOAD_BASE/$tag/$1" "Check that release $tag exists."
+	want=$(checksum_of "$1")
+	[ -n "$want" ] || die "checksums.txt for $tag has no entry for $1"
+	got=$(sha256 "$tmp/$1")
+	if [ "$got" != "$want" ]; then
+		rm -rf "$tmp"
+		die "checksum mismatch for $1: expected $want, got $got. Aborting; nothing was installed."
+	fi
+	chmod +x "$tmp/$1"
+	if [ "$os" = darwin ] && have xattr; then
+		xattr -d com.apple.quarantine "$tmp/$1" >/dev/null 2>&1 || true
+	fi
+}
+
+checksum_of() {
+	awk -v f="$1" '$2 == f || $2 == "*" f {print $1; exit}' "$tmp/checksums.txt"
+}
+
+# blood_usable sets why, empty when the Blood client in $tmp works on this
+# machine: running it is the one check that covers every libc and version.
+blood_usable() {
+	why=
+	if [ "$os" = darwin ]; then
+		mac=$(sw_vers -productVersion 2>/dev/null || echo 0)
+		[ "${mac%%.*}" -ge 15 ] 2>/dev/null || { why="it needs macOS 15 or newer, and this is $mac"; return; }
+	fi
+	runs=$(TINCAN_ENGINE= "$tmp/$blood" version 2>/dev/null) || { why="it does not start here"; return; }
+	[ "$runs" = "${tag#v}" ] || why="it says it is $runs"
+}
+
+# put FILE NAME moves a checked file into the install directory as NAME.
+put() {
+	staged="$dir/.$2.install.$$"
+	cp "$tmp/$1" "$staged" || die "cannot write to $dir; set TINCAN_INSTALL_DIR to a directory you can write"
+	chmod +x "$staged"
+	if ! mv -f "$staged" "$dir/$2"; then
+		rm -f "$staged"
+		die "cannot replace $dir/$2"
+	fi
+}
+
 main() {
 	detect_platform
 	asset="tincan_${os}_${arch}"
+	blood="tincan-blood_${os}_${arch}"
 
 	tmp=$(mktemp -d 2>/dev/null || mktemp -d -t tincan)
 	trap 'rm -rf "$tmp"' EXIT
@@ -126,34 +178,35 @@ from $REPO_URL/releases"
 	esac
 
 	say "Installing tincan $tag ($asset)"
-	fetch "$DOWNLOAD_BASE/$tag/$asset" "$tmp/$asset" ||
-		unreachable "$DOWNLOAD_BASE/$tag/$asset" "Check that release $tag exists."
 	fetch "$DOWNLOAD_BASE/$tag/checksums.txt" "$tmp/checksums.txt" ||
 		unreachable "$DOWNLOAD_BASE/$tag/checksums.txt" "Check that release $tag exists."
-
-	want=$(awk -v f="$asset" '$2 == f || $2 == "*" f {print $1; exit}' "$tmp/checksums.txt")
-	[ -n "$want" ] || die "checksums.txt for $tag has no entry for $asset"
-	got=$(sha256 "$tmp/$asset")
-	if [ "$got" != "$want" ]; then
-		rm -rf "$tmp"
-		die "checksum mismatch for $asset: expected $want, got $got. Aborting; nothing was installed."
+	verified "$asset"
+	pair=
+	if [ "${TINCAN_ENGINE:-}" != go ] && [ -n "$(checksum_of "$blood")" ]; then
+		verified "$blood"
+		blood_usable
+		if [ -z "$why" ]; then
+			pair=1
+		else
+			say "The Blood client cannot be used on this machine ($why); installing the Go client."
+		fi
 	fi
 
 	dir="${TINCAN_INSTALL_DIR:-$HOME/.local/bin}"
 	mkdir -p "$dir" || die "cannot create $dir; set TINCAN_INSTALL_DIR to a directory you can write"
 	dest="$dir/tincan"
-	staged="$dir/.tincan.install.$$"
-	cp "$tmp/$asset" "$staged" || die "cannot write to $dir; set TINCAN_INSTALL_DIR to a directory you can write"
-	chmod +x "$staged"
-	if [ "$os" = darwin ] && have xattr; then
-		xattr -d com.apple.quarantine "$staged" >/dev/null 2>&1 || true
-	fi
-	if ! mv -f "$staged" "$dest"; then
-		rm -f "$staged"
-		die "cannot replace $dest"
+	# The order keeps tincan working if this stops halfway: a new Go program
+	# works beside any tincan, and tincan itself works alone when it is Go.
+	if [ -n "$pair" ]; then
+		put "$asset" tincan-go
+		put "$blood" tincan
+	else
+		put "$asset" tincan
+		[ ! -f "$dir/tincan-go" ] || put "$asset" tincan-go
 	fi
 
 	say "Installed $dest"
+	[ -z "$pair" ] || say "It is the Blood client, with the Go program beside it as tincan-go."
 	"$dest" version || die "$dest did not run"
 
 	case ":$PATH:" in

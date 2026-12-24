@@ -24,6 +24,7 @@ type fakeRelease struct {
 	checksums string
 	apiStatus int
 	apiHits   atomic.Int32
+	extra     map[string][]byte // further assets, by name
 }
 
 func (f *fakeRelease) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -43,6 +44,10 @@ func (f *fakeRelease) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/download/" + f.tag + "/checksums.txt":
 		_, _ = w.Write([]byte(f.checksums))
 	default:
+		if body, ok := f.extra[strings.TrimPrefix(r.URL.Path, "/download/"+f.tag+"/")]; ok {
+			_, _ = w.Write(body)
+			return
+		}
 		http.NotFound(w, r)
 	}
 }
@@ -261,5 +266,81 @@ func TestInstallScriptMissingVersionHint(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "tincan")); !os.IsNotExist(err) {
 		t.Errorf("tincan was installed for a missing tag (stat err %v)", err)
+	}
+}
+
+// addBlood adds a Blood client that runs script to the release.
+func (f *fakeRelease) addBlood(t *testing.T, script string) string {
+	t.Helper()
+	name := bloodAsset(runtime.GOOS, runtime.GOARCH)
+	if name == "" {
+		t.Skip("Blood has no build for this platform")
+	}
+	body := []byte("#!/bin/sh\n" + script + "\n")
+	f.extra = map[string][]byte{name: body}
+	f.checksums += sha(body) + "  " + name + "\n"
+	return string(body)
+}
+
+// A release with a Blood client installs both programs where the client
+// runs, and the Go program alone everywhere else.
+func TestInstallScriptInstallsThePair(t *testing.T) {
+	for _, tc := range []struct {
+		name, script string
+		env          []string
+		before       map[string]string
+		pair         bool
+		says         string
+	}{
+		{name: "runs", script: "echo 9.9.9", pair: true, says: "with the Go program beside it"},
+		{name: "over a Go install", script: "echo 9.9.9", before: map[string]string{"tincan": "old"}, pair: true},
+		{name: "does not start", script: "exit 127", says: "it does not start here"},
+		{name: "another version", script: "echo 9.9.8", says: "it says it is 9.9.8"},
+		{name: "does not start over a pair", script: "exit 127", before: map[string]string{"tincan": "old", "tincan-go": "old"}, says: "installing the Go client"},
+		{name: "Go asked for", script: "echo 9.9.9", env: []string{"TINCAN_ENGINE=go"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeRelease(t, "v9.9.9", "9.9.9")
+			blood := f.addBlood(t, tc.script)
+			srv := httptest.NewServer(f)
+			defer srv.Close()
+			dir := t.TempDir()
+			for name, body := range tc.before {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, out, err := runInstallScript(t, srv, append(tc.env, "TINCAN_INSTALL_DIR="+dir)...)
+			if err != nil {
+				t.Fatalf("install.sh failed: %v\n%s", err, out)
+			}
+			want := map[string]string{"tincan": string(f.binary)}
+			if tc.pair {
+				want = map[string]string{"tincan": blood, "tincan-go": string(f.binary)}
+			} else if _, ok := tc.before["tincan-go"]; ok {
+				want["tincan-go"] = string(f.binary)
+			}
+			assertPrograms(t, dir, want)
+			if !strings.Contains(out, tc.says) {
+				t.Errorf("output lacks %q:\n%s", tc.says, out)
+			}
+		})
+	}
+}
+
+func TestInstallScriptBadBloodChecksumAborts(t *testing.T) {
+	f := newFakeRelease(t, "v9.9.9", "9.9.9")
+	f.addBlood(t, "echo 9.9.9")
+	for name := range f.extra {
+		f.extra[name] = append(f.extra[name], "# tampered"...)
+	}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	dir, out, err := runInstallScript(t, srv)
+	if err == nil || !strings.Contains(out, "checksum mismatch for tincan-blood_") {
+		t.Fatalf("err = %v, want a checksum mismatch:\n%s", err, out)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("install dir not empty after abort: %v", entries)
 	}
 }
