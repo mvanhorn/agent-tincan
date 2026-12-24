@@ -42,6 +42,12 @@ reloads it.
 A client newer than the relay's release is left in place, since installing
 the relay's build would downgrade it; pass --force to install it anyway.
 
+A release can also carry the client written in Blood. Where that runs, it is
+installed as tincan, with the Go program beside it as tincan-go for the
+commands Blood does not handle yet; set TINCAN_ENGINE=go to have Go handle
+everything. Both are checked before either is replaced, and the programs they
+replace are kept as tincan.previous and tincan-go.previous.
+
 With --check, only report the current and available versions.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -93,66 +99,97 @@ func upgrade(ctx context.Context, r *client.Relay, exe string, check, force bool
 	if want == "" {
 		return fmt.Errorf("the relay has no %s build (release %s); ask the relay operator to add %s to its dist directory", name, available, name)
 	}
+	if !check {
+		// Held from the first look at what is installed until it is
+		// replaced, so another upgrade cannot change it in between.
+		unlock, err := lockInstallDir(filepath.Dir(exe))
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	have, err := fileSHA256(exe)
 	if err != nil {
 		return fmt.Errorf("read the running tincan binary: %w", err)
 	}
-	current := strings.TrimPrefix(Version, "v")
+	blood := m.SHA256Of(bloodAsset(runtime.GOOS, runtime.GOARCH))
+	if p, ok := installAt(exe); ok && (p.pair || blood != "") {
+		rel := release{version: m.Version, goAsset: name, goWant: want, blood: bloodAsset(runtime.GOOS, runtime.GOARCH), bloodWant: blood}
+		return upgradePrograms(ctx, r, p, rel, check, force, out)
+	}
+	current := newestVersion(ctx, Version, exe)
 	if have == want {
 		fmt.Fprintf(out, "tincan %s is up to date (matches the relay's %s build of %s).\n", current, name, available)
 		return nil
 	}
-	if !force && client.Ahead(Version, m.Version) {
+	if !force && client.Ahead(current, m.Version) {
 		fmt.Fprintf(out, "tincan %s at %s is newer than the relay's release %s; not replacing it with the older build.\n%s\nTo install the relay's %s anyway, run tincan upgrade --force.\n",
-			current, exe, strings.TrimPrefix(m.Version, "v"), relayBehindAdvice(Version), strings.TrimPrefix(m.Version, "v"))
+			current, exe, strings.TrimPrefix(m.Version, "v"), relayBehindAdvice(current), strings.TrimPrefix(m.Version, "v"))
 		return nil
 	}
 	if check {
-		if client.Ahead(Version, m.Version) {
-			fmt.Fprintf(out, "tincan %s at %s is newer than the relay's release %s; installing it would downgrade.\n%s\n", current, exe, strings.TrimPrefix(m.Version, "v"), relayBehindAdvice(Version))
+		if client.Ahead(current, m.Version) {
+			fmt.Fprintf(out, "tincan %s at %s is newer than the relay's release %s; installing it would downgrade.\n%s\n", current, exe, strings.TrimPrefix(m.Version, "v"), relayBehindAdvice(current))
 			return nil
 		}
-		if client.Newer(m.Version, Version) {
+		if client.Newer(m.Version, current) {
 			fmt.Fprintf(out, "A newer tincan release is available: %s.\n", m.Version)
 		}
 		fmt.Fprintf(out, "Current: tincan %s at %s\nAvailable from the relay: %s (%s)\nRun tincan upgrade to install it.\n", current, exe, available, name)
 		return nil
 	}
 
+	tmp, err := stageDist(ctx, r, name, want, exe)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp) // gone once it is renamed into place
+	if err := replaceBinary(runtime.GOOS, tmp, exe); err != nil {
+		return fmt.Errorf("replace %s: %w", exe, err)
+	}
+	fmt.Fprintf(out, "Upgraded %s from tincan %s to %s.\n", exe, current, available)
+	afterUpgrade(exe, available, out)
+	return nil
+}
+
+// stageDist downloads the release file name next to exe, checks it against
+// want and flushes it to disk, so a crash cannot leave a program pointing at
+// a partly written file. It returns the staged file's path.
+func stageDist(ctx context.Context, r *client.Relay, name, want, exe string) (string, error) {
 	tmp, err := os.CreateTemp(filepath.Dir(exe), ".tincan-upgrade-*")
 	if err != nil {
-		return fmt.Errorf("write next to %s: %w", exe, err)
+		return "", fmt.Errorf("write next to %s: %w", exe, err)
 	}
-	done := false
+	staged := false
 	defer func() {
-		if !done {
+		if !staged {
 			tmp.Close()
 			os.Remove(tmp.Name())
 		}
 	}()
 	h := sha256.New()
 	if err := r.DownloadDist(ctx, name, io.MultiWriter(tmp, h)); err != nil {
-		return fmt.Errorf("download %s: %w", name, err)
+		return "", fmt.Errorf("download %s: %w", name, err)
 	}
 	if got := hex.EncodeToString(h.Sum(nil)); got != want {
-		return fmt.Errorf("checksum mismatch for %s: got sha256 %s, the relay's manifest says %s; %s was not changed", name, got, want, exe)
+		return "", fmt.Errorf("checksum mismatch for %s: got sha256 %s, the relay's manifest says %s; %s was not changed", name, got, want, exe)
 	}
 	if err := tmp.Chmod(0o755); err != nil {
-		return err
+		return "", err
 	}
-	// Flush to disk before the rename, so a crash cannot leave exe
-	// pointing at a partly written binary.
 	if err := tmp.Sync(); err != nil {
-		return fmt.Errorf("write %s: %w", tmp.Name(), err)
+		return "", fmt.Errorf("write %s: %w", tmp.Name(), err)
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return "", err
 	}
-	if err := replaceBinary(runtime.GOOS, tmp.Name(), exe); err != nil {
-		return fmt.Errorf("replace %s: %w", exe, err)
-	}
-	done = true
-	fmt.Fprintf(out, "Upgraded %s from tincan %s to %s.\n", exe, current, available)
+	staged = true
+	return tmp.Name(), nil
+}
+
+// afterUpgrade moves services and wake scripts to the new build at exe and
+// says what else must restart.
+func afterUpgrade(exe, available string, out io.Writer) {
 	msg, err := postUpgradeRefresh(exe)
 	fmt.Fprint(out, msg)
 	if err != nil {
@@ -164,7 +201,6 @@ func upgrade(ctx context.Context, r *client.Relay, exe string, check, force bool
 		fmt.Fprintf(out, "updating the installed wake scripts did not finish (%v); run tincan listen install --wake <wake> again for each listener.\n", werr)
 	}
 	fmt.Fprint(out, reloadAdvice(mcpserver.ReadLaunches(mcpserver.LaunchDir(client.ConfigPath())), available, mcpserver.LaunchRunning))
-	return nil
 }
 
 // releaseAsset names the release binary for a platform.

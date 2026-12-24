@@ -88,7 +88,7 @@ func selfUpgradeWarning(exe, dist string) string {
 }
 
 // writableReleaseFiles lists the staged release files in dist (VERSION,
-// checksums.txt and the tincan_* binaries) that a group or other user can
+// checksums.txt and the tincan binaries) that a group or other user can
 // write. Safe folders do not protect a file that is itself writable: its
 // owner's group can change a binary and its checksum in place, and the next
 // plain upgrade accepts them. A symlinked file is checked at its target.
@@ -100,7 +100,7 @@ func writableReleaseFiles(dist string) []string {
 	var open []string
 	for _, e := range entries {
 		name := e.Name()
-		if name != "VERSION" && name != "checksums.txt" && !strings.HasPrefix(name, "tincan_") {
+		if name != "VERSION" && name != "checksums.txt" && !strings.HasPrefix(name, "tincan_") && !strings.HasPrefix(name, "tincan-blood_") {
 			continue
 		}
 		p := filepath.Join(dist, name)

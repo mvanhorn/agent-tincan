@@ -256,9 +256,25 @@ func (u *relayUpgrader) Upgrade(ctx context.Context, dist string, in client.Rela
 	if u.installed != "" {
 		return res, fmt.Errorf("%w (tincan %s)", relay.ErrUpgradePending, u.installed)
 	}
-	if err := writable(u.exe); err != nil {
-		return res, err
+	// Held from the first look at what is installed until it is replaced,
+	// so a tincan upgrade on this machine cannot change it in between.
+	unlock, err := lockInstallDir(filepath.Dir(u.exe))
+	if err != nil {
+		return res, fmt.Errorf("%w: %v", relay.ErrUpgradeNotWritable, err)
 	}
+	defer unlock()
+	p, _ := installAt(u.exe)
+	paths := []string{u.exe}
+	if p.pair {
+		paths = p.paths()
+	}
+	for _, path := range paths {
+		if err := writable(path); err != nil {
+			return res, err
+		}
+	}
+	// The program on disk can be newer than this process.
+	installed := newestVersion(ctx, u.current, paths...)
 	if in.FromGitHub != "" {
 		if u.releaseURL == "" {
 			return res, fmt.Errorf("%w: this relay does not download releases; its operator must start it with --release-url %s (or upgrade from what is already in --dist)", relay.ErrUpgradeUnavailable, GitHubReleaseURL)
@@ -266,7 +282,7 @@ func (u *relayUpgrader) Upgrade(ctx context.Context, dist string, in client.Rela
 		if !releaseTag.MatchString(in.FromGitHub) {
 			return res, fmt.Errorf("%w: %q is not a release tag", relay.ErrUpgradeUnavailable, in.FromGitHub)
 		}
-		if err := u.newer(in.FromGitHub, in.Force); err != nil {
+		if err := u.newer(in.FromGitHub, installed, in.Force); err != nil {
 			return res, err
 		}
 		if err := u.fetchRelease(ctx, dist, in.FromGitHub); err != nil {
@@ -278,7 +294,7 @@ func (u *relayUpgrader) Upgrade(ctx context.Context, dist string, in client.Rela
 	if err != nil || !releaseTag.MatchString(version) {
 		return res, fmt.Errorf("%w: the dist VERSION file is missing or does not name a release", relay.ErrUpgradeUnavailable)
 	}
-	if err := u.newer(version, in.Force); err != nil {
+	if err := u.newer(version, installed, in.Force); err != nil {
 		return res, err
 	}
 	sums, err := readChecksums(filepath.Join(dist, "checksums.txt"))
@@ -289,7 +305,12 @@ func (u *relayUpgrader) Upgrade(ctx context.Context, dist string, in client.Rela
 	if want == "" {
 		return res, fmt.Errorf("%w: the dist checksums.txt has no %s", relay.ErrUpgradeUnavailable, u.platform)
 	}
-	if err := u.install(filepath.Join(dist, u.platform), want, version); err != nil {
+	if p.pair {
+		err = u.installPair(ctx, p, dist, sums, version)
+	} else {
+		err = u.install(filepath.Join(dist, u.platform), want, version)
+	}
+	if err != nil {
 		return res, err
 	}
 	u.installed = strings.TrimPrefix(version, "v")
@@ -300,13 +321,67 @@ func (u *relayUpgrader) Upgrade(ctx context.Context, dist string, in client.Rela
 	return client.RelayUpgradeResult{From: strings.TrimPrefix(u.current, "v"), To: u.installed, Restart: restart}, nil
 }
 
-// newer refuses a version that is not newer than the running build, unless
+// installPair is install for a relay in a two-program install: both programs
+// are replaced or neither is, so the pair stays one release whichever of
+// them starts the relay next.
+func (u *relayUpgrader) installPair(ctx context.Context, p programs, dist string, sums map[string]string, version string) error {
+	blood := bloodAsset(runtime.GOOS, runtime.GOARCH)
+	rel := release{version: version, goAsset: u.platform, goWant: sums[u.platform], blood: blood, bloodWant: sums[blood]}
+	o, err := p.install(ctx, rel, true, func(name, want string) (string, error) {
+		return u.stageFile(filepath.Join(dist, name), name, want, p.public)
+	})
+	if err != nil {
+		return err
+	}
+	if o.skipped != nil {
+		log.Printf("the Blood client cannot be used on this machine (%v); using the Go client", o.skipped)
+	}
+	log.Printf("installed tincan %s at %s; the old programs end in %s", strings.TrimPrefix(version, "v"), p.public, previousSuffix)
+	return nil
+}
+
+// stageFile copies the release file at src next to exe and checks it.
+func (u *relayUpgrader) stageFile(src, name, want, exe string) (string, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return "", fmt.Errorf("%w: the dist has no %s", relay.ErrUpgradeUnavailable, name)
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(exe), ".tincan-relay-upgrade-*")
+	if err != nil {
+		return "", fmt.Errorf("%w: write next to %s: %v", relay.ErrUpgradeNotWritable, exe, err)
+	}
+	h := sha256.New()
+	_, err = io.Copy(io.MultiWriter(tmp, h), in)
+	if got := hex.EncodeToString(h.Sum(nil)); err == nil && got != want {
+		err = fmt.Errorf("%w for %s: sha256 %s, checksums.txt says %s; %s was not changed", relay.ErrUpgradeChecksum, name, got, want, exe)
+	}
+	if err == nil {
+		err = tmp.Chmod(0o755)
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+		return "", err
+	}
+	return tmp.Name(), nil
+}
+
+// newer refuses a version that is not newer than the installed one, unless
 // forced.
-func (u *relayUpgrader) newer(version string, force bool) error {
-	if force || client.Ahead(version, u.current) {
+func (u *relayUpgrader) newer(version, installed string, force bool) error {
+	if force || client.Ahead(version, installed) {
 		return nil
 	}
-	return fmt.Errorf("%w: the release is %s and the relay runs %s", relay.ErrUpgradeNotNewer, strings.TrimPrefix(version, "v"), strings.TrimPrefix(u.current, "v"))
+	if current := strings.TrimPrefix(u.current, "v"); current != installed {
+		return fmt.Errorf("%w: the release is %s, and tincan %s is installed (the relay still runs %s; restart it)", relay.ErrUpgradeNotNewer, strings.TrimPrefix(version, "v"), installed, current)
+	}
+	return fmt.Errorf("%w: the release is %s and the relay runs %s", relay.ErrUpgradeNotNewer, strings.TrimPrefix(version, "v"), installed)
 }
 
 // install copies src next to the running binary, checks it against want,
@@ -478,7 +553,17 @@ func (u *relayUpgrader) fetchRelease(ctx context.Context, dist, tag string) erro
 	if err := os.WriteFile(filepath.Join(tmpDir, "VERSION"), []byte(strings.TrimPrefix(tag, "v")+"\n"), 0o644); err != nil {
 		return err
 	}
-	intact, err := publishDist(dist, tmpDir, append(names, "checksums.txt", "VERSION"))
+	// A Blood client left from an earlier release would be offered as this
+	// one's, and refused by every client that downloads it.
+	var drop []string
+	for _, goos := range []string{"darwin", "linux"} {
+		for _, goarch := range []string{"arm64", "amd64"} {
+			if name := bloodAsset(goos, goarch); name != "" && sums[name] == "" {
+				drop = append(drop, name)
+			}
+		}
+	}
+	intact, err := publishDist(dist, tmpDir, append(names, "checksums.txt", "VERSION"), drop)
 	if err != nil {
 		keep = !intact
 		return err
@@ -490,10 +575,11 @@ func (u *relayUpgrader) fetchRelease(ctx context.Context, dist, tag string) erro
 // publishDist moves the staged files in tmpDir into dist in order (VERSION
 // last). Each rename replaces its file atomically, so a download sees the
 // whole old or the whole new file and never a missing one. The old files
-// are kept (hard-linked, or copied) in tmpDir first; if a move fails they
+// are kept (hard-linked, or copied) in tmpDir first, and so are the files
+// named in drop, which leave the dist; if a step fails they
 // are renamed back. intact is false only when that restore also failed:
 // the old files are then still in tmpDir, and the caller must keep it.
-func publishDist(dist, tmpDir string, names []string) (intact bool, err error) {
+func publishDist(dist, tmpDir string, names, drop []string) (intact bool, err error) {
 	old := filepath.Join(tmpDir, ".old")
 	if err := os.Mkdir(old, 0o700); err != nil {
 		return true, err
@@ -521,6 +607,15 @@ func publishDist(dist, tmpDir string, names []string) (intact bool, err error) {
 			return false, fmt.Errorf("%w: %v; restoring %s in the dist directory also failed, the old files are in %s", relay.ErrUpgradeNotWritable, cause, strings.Join(failed, ", "), old)
 		}
 		return true, fmt.Errorf("%w: %v; the dist was not changed", relay.ErrUpgradeNotWritable, cause)
+	}
+	for _, name := range drop {
+		dst := filepath.Join(dist, name)
+		if err := os.Rename(dst, filepath.Join(old, name)); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return restore(fmt.Errorf("take the old %s out of the dist directory: %w", name, err))
+		}
+		done = append(done, moved{name, true})
 	}
 	for _, name := range names {
 		dst := filepath.Join(dist, name)

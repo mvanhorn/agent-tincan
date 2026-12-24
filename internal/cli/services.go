@@ -19,6 +19,7 @@ import (
 
 	"github.com/mvanhorn/agent-tincan/internal/macapp"
 	"github.com/mvanhorn/agent-tincan/internal/notes"
+	"github.com/mvanhorn/agent-tincan/internal/selfexe"
 )
 
 const plutilBin = "/usr/bin/plutil"
@@ -60,7 +61,7 @@ Login Items approvals of every app, not just tincan.`,
 			if err != nil {
 				return err
 			}
-			exe, err := os.Executable()
+			exe, err := selfexe.Path()
 			if err != nil {
 				return err
 			}

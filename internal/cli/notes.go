@@ -19,6 +19,7 @@ import (
 
 	"github.com/mvanhorn/agent-tincan/internal/client"
 	"github.com/mvanhorn/agent-tincan/internal/notes"
+	"github.com/mvanhorn/agent-tincan/internal/selfexe"
 )
 
 func notesCmd() *cobra.Command {
@@ -263,7 +264,7 @@ func notesDoctorCmd() *cobra.Command {
 			if configPath == "" {
 				configPath = serviceConfigPath(notes.DefaultAgentName)
 			}
-			exe, err := os.Executable()
+			exe, err := selfexe.Path()
 			if err == nil {
 				exe, _ = filepath.EvalSymlinks(exe)
 			}

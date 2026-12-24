@@ -26,6 +26,23 @@ jobs:
       - name: go test
         run: go test -race -timeout 40m ./...
 
+  # The suites that hold another tincan program to the Go one's behavior. Here
+  # they check themselves: Go must match Go, and an altered copy must fail.
+  contract:
+    name: contract suites (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: contract/run.sh
+
   # The Windows client has no real-machine test, so this job is its acceptance
   # check. It covers the client packages, without -race, and the smoke test
   # drives the built exe. Tests that cannot hold on Windows skip one by one,

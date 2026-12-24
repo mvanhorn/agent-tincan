@@ -22,6 +22,7 @@ import (
 
 	"github.com/mvanhorn/agent-tincan/internal/client"
 	"github.com/mvanhorn/agent-tincan/internal/envelope"
+	"github.com/mvanhorn/agent-tincan/internal/selfexe"
 )
 
 // tincan window's timing. Tests shorten them.
@@ -432,7 +433,7 @@ func windowRequestFromEnv(stdin io.Reader) (windowRequest, error) {
 	if req.config, err = filepath.Abs(client.ConfigPath()); err != nil {
 		return req, err
 	}
-	if req.tincan, err = os.Executable(); err != nil {
+	if req.tincan, err = selfexe.Path(); err != nil {
 		return req, err
 	}
 	if p, err := filepath.EvalSymlinks(req.tincan); err == nil {
@@ -652,7 +653,7 @@ Windows always open in --dir; a teammate cannot choose the directory.`,
 			if err := w.resolve(); err != nil {
 				return err
 			}
-			exe, err := os.Executable()
+			exe, err := selfexe.Path()
 			if err != nil {
 				return err
 			}

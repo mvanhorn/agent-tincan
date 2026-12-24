@@ -13,6 +13,7 @@ import (
 
 	"github.com/mvanhorn/agent-tincan/internal/history"
 	"github.com/mvanhorn/agent-tincan/internal/macapp"
+	"github.com/mvanhorn/agent-tincan/internal/selfexe"
 )
 
 // relayServiceLabel is the launchd label of the relay service.
@@ -167,7 +168,7 @@ starting the service.`,
 			}
 			exe := binary
 			if exe == "" {
-				exe, _ = os.Executable()
+				exe, _ = selfexe.Path()
 			}
 			if relayNeedsJoin(f) {
 				fmt.Fprintf(out, "This relay has not joined your tailnet yet, and the service never stores TS_AUTHKEY. Run it once in a terminal first, stop it with Ctrl-C once it is up, then start the service:\n  TS_AUTHKEY=tskey-auth-... %s\n", shellCommand(append([]string{exe, "relay"}, args...)))
@@ -256,7 +257,7 @@ func warnOtherRelayAgents(out io.Writer, binary string) {
 	}
 	exe := binary
 	if exe == "" {
-		if exe, err = os.Executable(); err != nil {
+		if exe, err = selfexe.Path(); err != nil {
 			return
 		}
 	}

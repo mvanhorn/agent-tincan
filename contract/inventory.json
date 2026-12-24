@@ -1,0 +1,1411 @@
+{
+  "commands": {
+    "agents": {
+      "owner": "client",
+      "flags": [
+        "json",
+        "relay",
+        "socket"
+      ]
+    },
+    "answer": {
+      "owner": "client"
+    },
+    "approval": {
+      "owner": "setup"
+    },
+    "approval check": {
+      "owner": "setup",
+      "flags": [
+        "current",
+        "json",
+        "offline",
+        "relay",
+        "socket"
+      ]
+    },
+    "approve": {
+      "owner": "setup",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "approve-join": {
+      "owner": "setup",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "ask": {
+      "owner": "client",
+      "flags": [
+        "about",
+        "at",
+        "attach",
+        "every",
+        "json",
+        "notify",
+        "parent",
+        "project",
+        "quiet",
+        "source",
+        "then",
+        "urgent",
+        "wait"
+      ]
+    },
+    "attachment": {
+      "owner": "client"
+    },
+    "attachment get": {
+      "owner": "client",
+      "flags": [
+        "output"
+      ]
+    },
+    "audit-verify": {
+      "owner": "setup",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "cancel": {
+      "owner": "client"
+    },
+    "connect": {
+      "owner": "setup",
+      "flags": [
+        "ask",
+        "for",
+        "guest",
+        "relay",
+        "replace",
+        "socket"
+      ]
+    },
+    "council": {
+      "owner": "local-agents",
+      "flags": [
+        "attach",
+        "chairman",
+        "json",
+        "members",
+        "to"
+      ]
+    },
+    "council doctor": {
+      "owner": "local-agents",
+      "flags": [
+        "config",
+        "dir",
+        "json"
+      ]
+    },
+    "council install": {
+      "owner": "local-agents",
+      "flags": [
+        "binary"
+      ]
+    },
+    "council leaderboard": {
+      "owner": "local-agents",
+      "flags": [
+        "card",
+        "category",
+        "to"
+      ]
+    },
+    "council serve": {
+      "owner": "local-agents",
+      "flags": [
+        "config",
+        "dir"
+      ]
+    },
+    "deny": {
+      "owner": "setup",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "deny-join": {
+      "owner": "setup",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "doctor": {
+      "owner": "setup",
+      "flags": [
+        "config",
+        "json"
+      ]
+    },
+    "fallback": {
+      "owner": "setup"
+    },
+    "fallback clear": {
+      "owner": "setup",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "fallback set": {
+      "owner": "setup",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "get": {
+      "owner": "client",
+      "flags": [
+        "json",
+        "wait"
+      ]
+    },
+    "good-at": {
+      "owner": "setup",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "held": {
+      "owner": "setup",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "history": {
+      "owner": "local-agents",
+      "flags": [
+        "all",
+        "days",
+        "id",
+        "images-dir",
+        "json",
+        "latest",
+        "list",
+        "max",
+        "search"
+      ]
+    },
+    "history install": {
+      "owner": "local-agents",
+      "flags": [
+        "binary",
+        "extension-dir",
+        "extension-id",
+        "no-service"
+      ]
+    },
+    "history native-host": {
+      "owner": "local-agents"
+    },
+    "history serve": {
+      "owner": "local-agents",
+      "flags": [
+        "allowlist",
+        "codex",
+        "config",
+        "window-file"
+      ]
+    },
+    "hook": {
+      "owner": "client"
+    },
+    "hook claude-code": {
+      "owner": "client",
+      "flags": [
+        "tasks"
+      ]
+    },
+    "inbox": {
+      "owner": "client",
+      "flags": [
+        "held",
+        "json",
+        "peek",
+        "wait"
+      ]
+    },
+    "invite": {
+      "owner": "setup",
+      "flags": [
+        "ask",
+        "for",
+        "guest",
+        "kind",
+        "no-hold",
+        "relay",
+        "socket"
+      ]
+    },
+    "join": {
+      "owner": "setup",
+      "flags": [
+        "proxy",
+        "proxy-credentials-from-env",
+        "relay",
+        "replace",
+        "request"
+      ]
+    },
+    "join-requests": {
+      "owner": "setup",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "kind": {
+      "owner": "setup",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "lease": {
+      "owner": "team"
+    },
+    "lease acquire": {
+      "owner": "team",
+      "flags": [
+        "note",
+        "ttl"
+      ]
+    },
+    "lease list": {
+      "owner": "team",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "lease release": {
+      "owner": "team",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "listen": {
+      "owner": "setup",
+      "flags": [
+        "exec",
+        "max-workers",
+        "once",
+        "per-request",
+        "timeout",
+        "worktree"
+      ]
+    },
+    "listen install": {
+      "owner": "setup",
+      "flags": [
+        "binary",
+        "wake"
+      ]
+    },
+    "listen refresh": {
+      "owner": "setup"
+    },
+    "mcp": {
+      "owner": "client",
+      "flags": [
+        "channel",
+        "events",
+        "no-project",
+        "project",
+        "share-title",
+        "wake-socket"
+      ]
+    },
+    "notes": {
+      "owner": "local-agents"
+    },
+    "notes doctor": {
+      "owner": "local-agents",
+      "flags": [
+        "app-support",
+        "backend",
+        "config",
+        "helper",
+        "json",
+        "spool-dir"
+      ]
+    },
+    "notes install": {
+      "owner": "local-agents",
+      "flags": [
+        "backend",
+        "binary",
+        "helper",
+        "library-root"
+      ]
+    },
+    "notes serve": {
+      "owner": "local-agents",
+      "flags": [
+        "add-allowlist",
+        "app-support",
+        "backend",
+        "codex-scratch",
+        "config",
+        "helper",
+        "library-root",
+        "read-allowlist",
+        "spool-dir"
+      ]
+    },
+    "onboard": {
+      "owner": "team",
+      "flags": [
+        "json",
+        "kind",
+        "offline",
+        "operator",
+        "owner",
+        "relay",
+        "section",
+        "socket"
+      ]
+    },
+    "pass": {
+      "owner": "local-agents",
+      "flags": [
+        "id",
+        "to",
+        "wait"
+      ]
+    },
+    "pass install": {
+      "owner": "local-agents",
+      "flags": [
+        "binary"
+      ]
+    },
+    "pass serve": {
+      "owner": "local-agents",
+      "flags": [
+        "allowlist",
+        "config",
+        "history-allowlist",
+        "window-file"
+      ]
+    },
+    "ping": {
+      "owner": "client",
+      "flags": [
+        "json",
+        "wait"
+      ]
+    },
+    "progress": {
+      "owner": "client"
+    },
+    "rejoin": {
+      "owner": "setup",
+      "flags": [
+        "name",
+        "proxy",
+        "proxy-credentials-from-env",
+        "relay"
+      ]
+    },
+    "relay": {
+      "owner": "relay",
+      "flags": [
+        "admin",
+        "admin-login",
+        "admin-tag",
+        "chatgpt-gateway",
+        "dist",
+        "file-all-asks",
+        "gateway-hostname",
+        "gateway-listen",
+        "gateway-url",
+        "hostname",
+        "listen",
+        "no-auto-rebind",
+        "notes-ttl",
+        "owner-notice-after",
+        "port",
+        "release-url",
+        "reply-grace",
+        "state-dir",
+        "task-briefing",
+        "task-briefing-zone",
+        "task-notice-ack-timeout",
+        "task-nudge-after",
+        "task-returned-close-after",
+        "task-stall-after",
+        "task-zone",
+        "unanswered-question-after",
+        "upgrade-exit",
+        "urgent-claim-lease",
+        "urgent-per-hour",
+        "urgent-wake-grace",
+        "wake-grace"
+      ]
+    },
+    "relay install": {
+      "owner": "setup",
+      "flags": [
+        "admin",
+        "admin-login",
+        "admin-tag",
+        "binary",
+        "chatgpt-gateway",
+        "dist",
+        "file-all-asks",
+        "gateway-hostname",
+        "gateway-listen",
+        "gateway-url",
+        "hostname",
+        "listen",
+        "no-auto-rebind",
+        "notes-ttl",
+        "owner-notice-after",
+        "port",
+        "release-url",
+        "reply-grace",
+        "self-upgrade",
+        "state-dir",
+        "task-briefing",
+        "task-briefing-zone",
+        "task-notice-ack-timeout",
+        "task-nudge-after",
+        "task-returned-close-after",
+        "task-stall-after",
+        "task-zone",
+        "unanswered-question-after",
+        "upgrade-exit",
+        "urgent-claim-lease",
+        "urgent-per-hour",
+        "urgent-wake-grace",
+        "wake-grace"
+      ]
+    },
+    "relay notify": {
+      "owner": "setup",
+      "flags": [
+        "clear",
+        "relay",
+        "socket"
+      ]
+    },
+    "relay-upgrade": {
+      "owner": "setup",
+      "flags": [
+        "force",
+        "from-github",
+        "latest",
+        "relay",
+        "socket",
+        "wait"
+      ]
+    },
+    "relay-watch": {
+      "owner": "setup",
+      "flags": [
+        "after",
+        "alert-cmd",
+        "config",
+        "every"
+      ]
+    },
+    "relay-watch install": {
+      "owner": "setup",
+      "flags": [
+        "after",
+        "alert-cmd",
+        "binary",
+        "config",
+        "every"
+      ]
+    },
+    "release-tools": {
+      "owner": "setup"
+    },
+    "release-tools cws-auth": {
+      "owner": "setup",
+      "flags": [
+        "credentials",
+        "port",
+        "timeout"
+      ]
+    },
+    "release-tools cws-upload": {
+      "owner": "setup",
+      "flags": [
+        "credentials",
+        "dry-run",
+        "publish",
+        "publish-only"
+      ]
+    },
+    "remove": {
+      "owner": "setup",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "reply": {
+      "owner": "client",
+      "flags": [
+        "attach",
+        "final",
+        "needs-input",
+        "status"
+      ]
+    },
+    "room": {
+      "owner": "team"
+    },
+    "room add": {
+      "owner": "team",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "room create": {
+      "owner": "team",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "room list": {
+      "owner": "team",
+      "flags": [
+        "all",
+        "relay",
+        "socket"
+      ]
+    },
+    "room post": {
+      "owner": "team"
+    },
+    "room read": {
+      "owner": "team",
+      "flags": [
+        "after",
+        "limit"
+      ]
+    },
+    "room remove": {
+      "owner": "team",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "schedules": {
+      "owner": "team",
+      "flags": [
+        "all",
+        "json",
+        "relay",
+        "socket"
+      ]
+    },
+    "search": {
+      "owner": "team",
+      "flags": [
+        "json",
+        "limit",
+        "relay",
+        "socket"
+      ]
+    },
+    "services": {
+      "owner": "setup"
+    },
+    "services refresh": {
+      "owner": "setup",
+      "flags": [
+        "restart",
+        "revert"
+      ]
+    },
+    "stats": {
+      "owner": "setup",
+      "flags": [
+        "json",
+        "relay",
+        "since",
+        "socket"
+      ]
+    },
+    "t3": {
+      "owner": "t3"
+    },
+    "t3 auth": {
+      "owner": "t3",
+      "flags": [
+        "config",
+        "full-access",
+        "listen-host",
+        "no-browser",
+        "no-restart",
+        "remote-approve",
+        "require-mode",
+        "t3-home",
+        "t3-url",
+        "token-file",
+        "yolo"
+      ]
+    },
+    "t3 doctor": {
+      "owner": "t3",
+      "flags": [
+        "config",
+        "json",
+        "t3-home",
+        "t3-url"
+      ]
+    },
+    "t3 install": {
+      "owner": "t3",
+      "flags": [
+        "binary",
+        "config",
+        "default-model",
+        "default-project",
+        "default-provider",
+        "notify-expiry",
+        "override-shared",
+        "runtime-mode",
+        "start",
+        "t3-home",
+        "t3-url",
+        "wire-providers",
+        "yolo"
+      ]
+    },
+    "t3 models": {
+      "owner": "t3",
+      "flags": [
+        "config",
+        "json",
+        "t3-home",
+        "t3-url"
+      ]
+    },
+    "t3 serve": {
+      "owner": "t3",
+      "flags": [
+        "config",
+        "default-model",
+        "default-project",
+        "default-provider",
+        "notify-expiry",
+        "runtime-mode",
+        "t3-home",
+        "t3-url",
+        "yolo"
+      ]
+    },
+    "t3 switch": {
+      "owner": "t3",
+      "flags": [
+        "config",
+        "effort",
+        "model",
+        "provider",
+        "t3-home",
+        "t3-url"
+      ]
+    },
+    "t3 threads": {
+      "owner": "t3",
+      "flags": [
+        "config",
+        "json",
+        "limit",
+        "project",
+        "running",
+        "t3-home",
+        "t3-url"
+      ]
+    },
+    "t3 unwatch": {
+      "owner": "t3",
+      "flags": [
+        "config",
+        "notify"
+      ]
+    },
+    "t3 watch": {
+      "owner": "t3",
+      "flags": [
+        "config",
+        "events",
+        "note",
+        "notify",
+        "once"
+      ]
+    },
+    "tasks": {
+      "owner": "team",
+      "flags": [
+        "all",
+        "closed",
+        "host",
+        "json",
+        "owner",
+        "relay",
+        "socket"
+      ]
+    },
+    "tasks add": {
+      "owner": "team",
+      "flags": [
+        "detail",
+        "detail-stdin",
+        "due",
+        "every",
+        "json",
+        "key",
+        "mine",
+        "owner",
+        "relay",
+        "socket",
+        "source",
+        "to"
+      ]
+    },
+    "tasks approve": {
+      "owner": "team",
+      "flags": [
+        "note",
+        "relay",
+        "socket"
+      ]
+    },
+    "tasks assign": {
+      "owner": "team",
+      "flags": [
+        "relay"
+      ]
+    },
+    "tasks briefing": {
+      "owner": "team",
+      "flags": [
+        "now",
+        "relay",
+        "socket"
+      ]
+    },
+    "tasks comment": {
+      "owner": "team",
+      "flags": [
+        "owner",
+        "relay",
+        "socket"
+      ]
+    },
+    "tasks decide": {
+      "owner": "team",
+      "flags": [
+        "reason",
+        "relay",
+        "result",
+        "to",
+        "words"
+      ]
+    },
+    "tasks done": {
+      "owner": "team",
+      "flags": [
+        "note",
+        "relay",
+        "socket"
+      ]
+    },
+    "tasks drop": {
+      "owner": "team",
+      "flags": [
+        "note",
+        "owner",
+        "relay",
+        "socket"
+      ]
+    },
+    "tasks due": {
+      "owner": "team",
+      "flags": [
+        "json",
+        "owner",
+        "relay",
+        "socket"
+      ]
+    },
+    "tasks host": {
+      "owner": "team"
+    },
+    "tasks host clear": {
+      "owner": "team",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "tasks host set": {
+      "owner": "team",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "tasks reopen": {
+      "owner": "team",
+      "flags": [
+        "note",
+        "relay",
+        "socket"
+      ]
+    },
+    "tasks reset": {
+      "owner": "team",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "tasks show": {
+      "owner": "team",
+      "flags": [
+        "host",
+        "json",
+        "owner",
+        "relay",
+        "socket"
+      ]
+    },
+    "tasks told": {
+      "owner": "team"
+    },
+    "tincan": {
+      "owner": "setup",
+      "flags": [
+        "agent",
+        "config"
+      ]
+    },
+    "top": {
+      "owner": "setup",
+      "flags": [
+        "interval",
+        "once",
+        "relay",
+        "socket"
+      ]
+    },
+    "trace": {
+      "owner": "team",
+      "flags": [
+        "force",
+        "format",
+        "limit",
+        "out",
+        "pings",
+        "relay",
+        "socket"
+      ]
+    },
+    "unschedule": {
+      "owner": "team",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "upgrade": {
+      "owner": "setup",
+      "flags": [
+        "check",
+        "force",
+        "relay"
+      ]
+    },
+    "version": {
+      "owner": "client"
+    },
+    "wait": {
+      "owner": "client",
+      "flags": [
+        "json",
+        "timeout"
+      ]
+    },
+    "wake": {
+      "owner": "setup",
+      "flags": [
+        "relay",
+        "socket"
+      ]
+    },
+    "wake list": {
+      "owner": "setup"
+    },
+    "wake set": {
+      "owner": "setup",
+      "flags": [
+        "bearer-token-stdin",
+        "format",
+        "replace-auth",
+        "signing-secret-stdin",
+        "webhook"
+      ]
+    },
+    "wakes": {
+      "owner": "setup",
+      "flags": [
+        "json",
+        "relay",
+        "since",
+        "socket",
+        "until"
+      ]
+    },
+    "watch": {
+      "owner": "client"
+    },
+    "web": {
+      "owner": "local-agents"
+    },
+    "web install": {
+      "owner": "local-agents",
+      "flags": [
+        "binary",
+        "config",
+        "name",
+        "profile",
+        "site",
+        "thread"
+      ]
+    },
+    "web serve": {
+      "owner": "local-agents",
+      "flags": [
+        "allowlist",
+        "config",
+        "name",
+        "profile",
+        "site",
+        "state",
+        "teach",
+        "thread"
+      ]
+    },
+    "window": {
+      "owner": "setup"
+    },
+    "window install": {
+      "owner": "setup",
+      "flags": [
+        "binary",
+        "claude",
+        "cmux",
+        "config",
+        "dir",
+        "max-windows",
+        "start",
+        "starts",
+        "terminal",
+        "timeout"
+      ]
+    },
+    "window open": {
+      "owner": "setup",
+      "flags": [
+        "claude",
+        "cmux",
+        "dir",
+        "request",
+        "starts",
+        "terminal"
+      ]
+    },
+    "window serve": {
+      "owner": "setup",
+      "flags": [
+        "claude",
+        "cmux",
+        "dir",
+        "max-windows",
+        "starts",
+        "terminal",
+        "timeout"
+      ]
+    }
+  },
+  "tools": {
+    "add_task": "team",
+    "answer": "client",
+    "ask": "client",
+    "cancel": "client",
+    "cancel_schedule": "team",
+    "check_inbox": "client",
+    "claim": "client",
+    "decide_task": "team",
+    "get_attachment": "client",
+    "get_reply": "client",
+    "get_task": "team",
+    "lease": "team",
+    "list_agents": "client",
+    "list_leases": "team",
+    "list_rooms": "team",
+    "list_schedules": "team",
+    "list_tasks": "team",
+    "onboard": "team",
+    "progress": "client",
+    "reply": "client",
+    "room_post": "team",
+    "room_read": "team",
+    "search": "team",
+    "tell_task_notices": "team",
+    "trace": "team",
+    "update_task": "team",
+    "watch": "client"
+  },
+  "routes": {
+    "gateway /mcp": "gateway",
+    "gateway GET /.well-known/agent-card.json": "gateway",
+    "gateway GET /.well-known/oauth-authorization-server": "gateway",
+    "gateway GET /.well-known/oauth-protected-resource": "gateway",
+    "gateway GET /.well-known/oauth-protected-resource/mcp": "gateway",
+    "gateway GET /a2a/{teammate}/.well-known/agent-card.json": "gateway",
+    "gateway GET /authorize": "gateway",
+    "gateway POST /a2a/{teammate}": "gateway",
+    "gateway POST /authorize": "gateway",
+    "gateway POST /register": "gateway",
+    "gateway POST /token": "gateway",
+    "relay <pattern>": "relay",
+    "relay DELETE /v1/admin/push/subscription": "relay",
+    "relay DELETE /v1/admin/rooms/{room}/members": "relay",
+    "relay DELETE /v1/agents/self/working-on": "relay",
+    "relay DELETE /v1/leases": "relay",
+    "relay DELETE /v1/schedules/{id}": "relay",
+    "relay GET /healthz": "relay",
+    "relay GET /metrics": "relay",
+    "relay GET /v1/admin/audit/verify": "relay",
+    "relay GET /v1/admin/gateway/events": "relay",
+    "relay GET /v1/admin/held": "relay",
+    "relay GET /v1/admin/join-requests": "relay",
+    "relay GET /v1/admin/kinds": "relay",
+    "relay GET /v1/admin/peers": "relay",
+    "relay GET /v1/admin/push/key": "relay",
+    "relay GET /v1/admin/rooms": "relay",
+    "relay GET /v1/admin/tasks": "relay",
+    "relay GET /v1/admin/tasks/{id}": "relay",
+    "relay GET /v1/admin/urls": "relay",
+    "relay GET /v1/admin/wake-config": "relay",
+    "relay GET /v1/admin/wakes/{agent}": "relay",
+    "relay GET /v1/agents": "relay",
+    "relay GET /v1/attachments/{id}": "relay",
+    "relay GET /v1/capabilities": "relay",
+    "relay GET /v1/dist": "relay",
+    "relay GET /v1/dist/{name}": "relay",
+    "relay GET /v1/groups/{id}": "relay",
+    "relay GET /v1/hello": "relay",
+    "relay GET /v1/join-requests/{id}": "relay",
+    "relay GET /v1/leases": "relay",
+    "relay GET /v1/poll": "relay",
+    "relay GET /v1/requests/{id}": "relay",
+    "relay GET /v1/rooms": "relay",
+    "relay GET /v1/rooms/{room}/posts": "relay",
+    "relay GET /v1/schedules": "relay",
+    "relay GET /v1/search": "relay",
+    "relay GET /v1/stats": "relay",
+    "relay GET /v1/tasks": "relay",
+    "relay GET /v1/tasks/{id}": "relay",
+    "relay GET /v1/trace": "relay",
+    "relay GET /v1/trace/{trace}": "relay",
+    "relay GET /v1/whoami": "relay",
+    "relay GET <<adminui>.Prefix>": "relay",
+    "relay GET <<phone>.Prefix>": "relay",
+    "relay POST /v1/admin/connect": "relay",
+    "relay POST /v1/admin/invite": "relay",
+    "relay POST /v1/admin/join-requests/{id}/approve": "relay",
+    "relay POST /v1/admin/join-requests/{id}/deny": "relay",
+    "relay POST /v1/admin/relay/upgrade": "relay",
+    "relay POST /v1/admin/remove": "relay",
+    "relay POST /v1/admin/requests/{id}/approve": "relay",
+    "relay POST /v1/admin/requests/{id}/deny": "relay",
+    "relay POST /v1/admin/rooms": "relay",
+    "relay POST /v1/admin/rooms/{room}/members": "relay",
+    "relay POST /v1/admin/tasks": "relay",
+    "relay POST /v1/admin/tasks/briefing": "relay",
+    "relay POST /v1/admin/tasks/{id}/approve": "relay",
+    "relay POST /v1/admin/tasks/{id}/assign": "relay",
+    "relay POST /v1/admin/tasks/{id}/comment": "relay",
+    "relay POST /v1/admin/tasks/{id}/done": "relay",
+    "relay POST /v1/admin/tasks/{id}/drop": "relay",
+    "relay POST /v1/admin/tasks/{id}/due": "relay",
+    "relay POST /v1/admin/tasks/{id}/reopen": "relay",
+    "relay POST /v1/admin/tasks/{id}/reset": "relay",
+    "relay POST /v1/join": "relay",
+    "relay POST /v1/join-requests": "relay",
+    "relay POST /v1/join-requests/{id}/claim": "relay",
+    "relay POST /v1/leases": "relay",
+    "relay POST /v1/replies/ack": "relay",
+    "relay POST /v1/requests/{id}/answer": "relay",
+    "relay POST /v1/requests/{id}/cancel": "relay",
+    "relay POST /v1/requests/{id}/claim": "relay",
+    "relay POST /v1/requests/{id}/handback": "relay",
+    "relay POST /v1/requests/{id}/progress": "relay",
+    "relay POST /v1/requests/{id}/reply": "relay",
+    "relay POST /v1/rooms/{room}/posts": "relay",
+    "relay POST /v1/schedules": "relay",
+    "relay POST /v1/send": "relay",
+    "relay POST /v1/tasks": "relay",
+    "relay POST /v1/tasks/told": "relay",
+    "relay POST /v1/tasks/{id}/assign": "relay",
+    "relay POST /v1/tasks/{id}/comment": "relay",
+    "relay POST /v1/tasks/{id}/decide": "relay",
+    "relay POST /v1/tasks/{id}/drop": "relay",
+    "relay POST /v1/tasks/{id}/due": "relay",
+    "relay POST /v1/watches": "relay",
+    "relay POST <uploadPath>": "relay",
+    "relay PUT /v1/admin/push/subscription": "relay",
+    "relay PUT /v1/admin/relay/notify": "relay",
+    "relay PUT /v1/admin/wake-config/{agent}": "relay",
+    "relay PUT /v1/agents/self/status": "relay",
+    "relay PUT /v1/agents/self/web-status": "relay",
+    "relay PUT /v1/agents/self/working-on": "relay",
+    "relay PUT /v1/agents/{name}/fallback": "relay",
+    "relay PUT /v1/agents/{name}/good-at": "relay",
+    "relay PUT /v1/agents/{name}/kind": "relay",
+    "relay PUT /v1/agents/{name}/task-host": "relay"
+  },
+  "sweep": {
+    "checkWatches": "relay",
+    "closeHeldAcks": "relay",
+    "drainTaskNotices": "relay",
+    "expireLeases": "relay",
+    "failoverSweep": "relay",
+    "fireSchedules": "relay",
+    "notifySwept": "relay",
+    "notifyWebStatus": "relay",
+    "queueTaskReminders": "relay",
+    "retryTaskNotices": "relay",
+    "store.CloseReturnedQuietTasks": "relay",
+    "store.EscalateQuietQuestions": "relay",
+    "store.ExpireWatches": "relay",
+    "store.QueueTaskStalls": "relay",
+    "store.RecoverTasks": "relay",
+    "store.Sweep": "relay",
+    "sweepFollowOns": "relay",
+    "sweepGuests": "relay",
+    "sweepJoinRequests": "relay",
+    "sweepReturnedHostTasks": "relay",
+    "sweepTaskBriefing": "relay",
+    "swept": "relay",
+    "tellUntaken": "relay",
+    "wakeFallenBack": "relay",
+    "wakeRequeued": "relay"
+  },
+  "background": {
+    "cli.answerChannelPings": {
+      "owner": "claude",
+      "count": 1
+    },
+    "cli.answerPendingPings": {
+      "owner": "claude",
+      "count": 1
+    },
+    "cli.claudeCodeHookCmd": {
+      "owner": "client",
+      "count": 1
+    },
+    "cli.cwsAuth": {
+      "owner": "setup",
+      "count": 1
+    },
+    "cli.keepWorkerClaim": {
+      "owner": "setup",
+      "count": 1
+    },
+    "cli.listenPerRequest": {
+      "owner": "setup",
+      "count": 1
+    },
+    "cli.mcpCmd": {
+      "owner": "client",
+      "count": 5
+    },
+    "cli.runRelay": {
+      "owner": "relay",
+      "count": 5
+    },
+    "cli.shutdown": {
+      "owner": "relay",
+      "count": 1
+    },
+    "cli.startTitleSharing": {
+      "owner": "claude",
+      "count": 1
+    },
+    "cli.topInput": {
+      "owner": "setup",
+      "count": 1
+    },
+    "cli.waitForInbox": {
+      "owner": "client",
+      "count": 1
+    },
+    "client.PongRetries.Go": {
+      "owner": "client",
+      "count": 1
+    },
+    "client.Relay.FindRelay": {
+      "owner": "client",
+      "count": 2
+    },
+    "client.Relay.KeepPresence": {
+      "owner": "client",
+      "count": 1
+    },
+    "client.Relay.WaitGroup": {
+      "owner": "client",
+      "count": 1
+    },
+    "client.Relay.firstProving": {
+      "owner": "client",
+      "count": 1
+    },
+    "client.Relay.follow": {
+      "owner": "client",
+      "count": 2
+    },
+    "client.Relay.startFind": {
+      "owner": "client",
+      "count": 1
+    },
+    "client.TailnetSelves": {
+      "owner": "client",
+      "count": 1
+    },
+    "client.cliStatusNetmap": {
+      "owner": "client",
+      "count": 1
+    },
+    "client.localAPINetmap": {
+      "owner": "client",
+      "count": 1
+    },
+    "council.Engine.gather": {
+      "owner": "local-agents",
+      "count": 1
+    },
+    "council.Service.Run": {
+      "owner": "local-agents",
+      "count": 2
+    },
+    "gateway.EventHub.processDue": {
+      "owner": "gateway",
+      "count": 2
+    },
+    "gateway.NewEventHub": {
+      "owner": "gateway",
+      "count": 1
+    },
+    "history.NativeHost.Run": {
+      "owner": "local-agents",
+      "count": 2
+    },
+    "history.NativeHost.serve": {
+      "owner": "local-agents",
+      "count": 1
+    },
+    "history.NativeHost.serveInput": {
+      "owner": "local-agents",
+      "count": 1
+    },
+    "history.NativeHost.serveSocket": {
+      "owner": "local-agents",
+      "count": 2
+    },
+    "history.PollAndHandle": {
+      "owner": "local-agents",
+      "count": 1
+    },
+    "history.WebAgent.Run": {
+      "owner": "local-agents",
+      "count": 2
+    },
+    "history.WebAgent.runWebStatus": {
+      "owner": "local-agents",
+      "count": 1
+    },
+    "mcpserver.NewWithOptions": {
+      "owner": "client",
+      "count": 1
+    },
+    "mcpserver.StdioRecorded": {
+      "owner": "client",
+      "count": 1
+    },
+    "mcpserver.answerStdioPings": {
+      "owner": "client",
+      "count": 1
+    },
+    "mcpserver.eventsConn.Read": {
+      "owner": "client",
+      "count": 1
+    },
+    "mcpserver.eventsConn.handleStream": {
+      "owner": "client",
+      "count": 1
+    },
+    "mcpserver.eventsConn.startPolling": {
+      "owner": "client",
+      "count": 1
+    },
+    "notes.Service.Run": {
+      "owner": "local-agents",
+      "count": 1
+    },
+    "relay.Server.Run": {
+      "owner": "relay",
+      "count": 1
+    },
+    "relay.Server.SetPusher": {
+      "owner": "relay",
+      "count": 1
+    },
+    "relay.Server.pushLoop": {
+      "owner": "relay",
+      "count": 1
+    },
+    "relay.Server.pushRound": {
+      "owner": "relay",
+      "count": 1
+    },
+    "t3bridge.Bridge.Run": {
+      "owner": "t3",
+      "count": 2
+    },
+    "t3bridge.MCPClient.StreamEvents": {
+      "owner": "t3",
+      "count": 1
+    },
+    "t3bridge.RunOAuthPKCE": {
+      "owner": "t3",
+      "count": 1
+    }
+  }
+}

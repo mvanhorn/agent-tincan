@@ -16,6 +16,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+
+	"github.com/mvanhorn/agent-tincan/internal/selfexe"
 )
 
 // HostManifest is Chrome's native messaging host manifest.
@@ -112,7 +114,7 @@ func InstallNativeHost(o InstallOptions) (InstallResult, error) {
 		return InstallResult{}, fmt.Errorf("invalid extension id %q (want 32 letters a-p)", o.ExtensionID)
 	}
 	if o.Binary == "" {
-		b, err := os.Executable()
+		b, err := selfexe.Path()
 		if err != nil {
 			return InstallResult{}, err
 		}

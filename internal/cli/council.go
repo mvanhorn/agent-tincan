@@ -24,6 +24,7 @@ import (
 	"github.com/mvanhorn/agent-tincan/internal/envelope"
 	"github.com/mvanhorn/agent-tincan/internal/history"
 	"github.com/mvanhorn/agent-tincan/internal/onboard"
+	"github.com/mvanhorn/agent-tincan/internal/selfexe"
 )
 
 // councilCmd is the Council service's command group: serve, install, and
@@ -462,7 +463,7 @@ func councilDoctorCmd() *cobra.Command {
 			if configPath == "" {
 				configPath = serviceConfigPath(council.DefaultAgentName)
 			}
-			exe, err := os.Executable()
+			exe, err := selfexe.Path()
 			if err == nil {
 				exe, _ = filepath.EvalSymlinks(exe)
 			}

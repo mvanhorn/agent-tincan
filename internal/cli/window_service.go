@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mvanhorn/agent-tincan/internal/client"
+	"github.com/mvanhorn/agent-tincan/internal/selfexe"
 )
 
 // windowServiceLabel is the launchd label of tincan window serve.
@@ -114,7 +115,7 @@ Join the window agent first, from an admin device's invite:
 				return err
 			}
 			if binary == "" {
-				if binary, err = os.Executable(); err != nil {
+				if binary, err = selfexe.Path(); err != nil {
 					return err
 				}
 				if p, err := filepath.EvalSymlinks(binary); err == nil {
