@@ -39,7 +39,7 @@ func setVersions(t *testing.T, bad map[string]error) {
 			return "", err
 		}
 		kind, version, _ := strings.Cut(string(raw), " ")
-		if fi, err := os.Stat(path); err != nil || fi.Mode()&0o111 == 0 {
+		if fi, err := os.Stat(path); err != nil || runtime.GOOS != "windows" && fi.Mode()&0o111 == 0 { // Windows has no mode bits
 			return "", errors.New("permission denied")
 		}
 		if err := bad[version]; err != nil && kind == "blood" {
