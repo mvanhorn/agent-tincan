@@ -177,7 +177,8 @@ def ending(b, r):
     out = []
     for end in ("close", signal.SIGTERM, signal.SIGINT):
         w = Window(b, r.muse); w.hello(); assert until(lambda: len(w.front.busy()) == 1, 5); w.save(status="busy"); assert until(lambda: len(w.front.busy()) == 2, 8), "busy was not reported"
-        t = time.time(); code = w.close() if end == "close" else (w.p.send_signal(end), w.p.wait(15))[1]
+        # A report counts once its answer is in.
+        time.sleep(.5); t = time.time(); code = w.close() if end == "close" else (w.p.send_signal(end), w.p.wait(15))[1]
         out += [w.front.busy(), code, time.time() - t < 3, [bool(l.get("ended")) for l in w.launches()]]
     w = Window(b, r.muse); w.hello(); time.sleep(1); return out + [w.close(), w.front.busy()]
 def pings(b, r):

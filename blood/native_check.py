@@ -8,12 +8,13 @@ import os, re, shutil, subprocess, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
 blood, gobin, relaybin = map(os.path.abspath, sys.argv[1:4])
 sys.argv = ["", gobin, blood, relaybin]
-exec(open(here + "/../contract/mcp_contract.py").read().split("bad = 0\n")[0])
+__file__ = here + "/../contract/claude_contract.py"
+exec(open(__file__).read().split("bad = 0\n")[0])
 
 
-def install(companion):
+def install(companion, does="exit 99"):
     d = tempfile.mkdtemp(); shutil.copy(blood, d + "/tincan")
-    if companion is None: open(d + "/tincan-go", "w").write(f'#!/bin/sh\necho "$@" >> {d}/ran\nexit 99\n'); os.chmod(d + "/tincan-go", 0o755)
+    if companion is None: open(d + "/tincan-go", "w").write(f'#!/bin/sh\necho "$@" >> {d}/ran\n{does}\n'); os.chmod(d + "/tincan-go", 0o755)
     else: shutil.copy(companion, d + "/tincan-go")
     return d + "/tincan"
 
@@ -43,6 +44,37 @@ with Relay() as r:
     assert m.close() == 0 and i.close() == 0
 assert not os.path.exists(os.path.dirname(exe) + "/ran"), open(os.path.dirname(exe) + "/ran").read()
 print("ok   everyday work never starts Go")
+
+# A Claude Code session as Claude Code opens one: found by server/discover,
+# woken, answered and reported, with a companion that only records that it ran.
+exe = install(None); meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": {"name": "claude-code", "version": "2.1"}, "io.modelcontextprotocol/clientCapabilities": {}}
+with Relay() as r:
+    w = Window(exe, r.muse); i = Host(gobin, r.instinct); i.hello(); w.ask("server/discover", {"_meta": meta}); w.ask("tools/list", {"_meta": meta}); w.ask("subscriptions/listen", {"notifications": {"toolsListChanged": True}, "_meta": meta}); ready(w); time.sleep(1); idle = rss(w.p.pid)
+    use = lambda name, **a: w.text(w.ask("tools/call", {"name": name, "arguments": a, "_meta": meta}))
+    for n in range(4):
+        i.tool("ask", to="muse", message=f"job {n}", wait_seconds=1); assert until(lambda: len(w.turns) == n + 1, 20), (n, w.turns, w.said())
+        w.save(status="busy"); use("reply", request_id=ident(use("check_inbox")), message="done"); use("list_agents"); time.sleep(.2); w.save(status="idle")
+    after = rss(w.p.pid); assert max(idle, after) < 15, (idle, after); cpu = lambda: subprocess.run(["ps", "-o", "time=", "-p", str(w.p.pid)], capture_output=True, text=True).stdout.strip(); a = cpu(); time.sleep(10)
+    print(f"     Claude Code session idle {idle:.1f} MB, after 4 turns {after:.1f} MB, processor time {a} then {cpu()} ten seconds later, {len(kids(w.p.pid))} child processes")
+    assert w.close() == 0 and i.close() == 0
+assert not os.path.exists(os.path.dirname(exe) + "/ran"), open(os.path.dirname(exe) + "/ran").read()
+print("ok   a Claude Code session never starts Go")
+
+# A relay that moved: only Go can search for it, and Blood follows the address
+# Go saves, for the wake as for calls.
+def config(**c):
+    f = tempfile.mkdtemp() + "/client.json"; json.dump({"agent": "muse", **c}, open(f, "w")); return f
+fresh = dt.datetime.now(dt.timezone.utc).isoformat()
+with Relay() as r:
+    f = config(relay="http://127.0.0.1:1", relay_key="k", relay_info_at=fresh); exe = install(None, f"sleep 1; sed 's#http://127.0.0.1:1\"#{r.muse}\"#' {f} > {f}.new; mv {f}.new {f}")
+    w = Window(exe, "", env={"TINCAN_RELAY": None, "TINCAN_CONFIG": f}); i = Host(gobin, r.instinct); i.hello(); w.hello()
+    i.tool("ask", to="muse", message="found you?", wait_seconds=1); assert until(lambda: w.turns, 20), w.said()
+    assert "found you" in w.text(w.tool("check_inbox")) and w.close() == 0 and open(os.path.dirname(exe) + "/ran").read() == "agents\n"
+    # What is known of the relay is a day old: Go learns it again, once.
+    for known, runs in ((dict(relay_key="k", relay_info_at=fresh), 0), (dict(relay_key="k", relay_info_at="2026-01-01T00:00:00Z"), 1), ({}, 1)):
+        exe = install(None); w = Window(exe, "", env={"TINCAN_RELAY": None, "TINCAN_CONFIG": config(relay=r.muse, **known)}); w.hello(); w.tool("list_agents"); time.sleep(1); assert w.close() == 0
+        ran = os.path.dirname(exe) + "/ran"; assert (open(ran).read() if os.path.exists(ran) else "") == "agents\n" * runs, (known, runs)
+print("ok   a moved relay is followed, and Go refreshes what finds it")
 
 # A tool only Go has: one helper, recovery when it dies, none left behind.
 exe = install(gobin)
