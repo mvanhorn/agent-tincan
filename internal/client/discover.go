@@ -974,7 +974,7 @@ func (r *Relay) retrySave(old, found string) {
 // only while it still says old and names agent and key, so a config someone
 // changed meanwhile is kept.
 func updateSavedRelay(path, old, found, agent, key string) error {
-	unlock, err := lockConfig(path)
+	unlock, err := lockConfig(context.Background(), path)
 	if err != nil {
 		return err
 	}
@@ -1040,7 +1040,7 @@ func LearnRelayKey(ctx context.Context, r *Relay) {
 	if r.configFile == "" {
 		return
 	}
-	unlock, err := lockConfig(r.configFile)
+	unlock, err := lockConfig(ctx, r.configFile)
 	if err != nil {
 		return
 	}

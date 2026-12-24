@@ -133,6 +133,7 @@ fn schedule_ask(c: Caller, a: Ask, at: str, every: str) -> Result<std.json.Value
     if at != "" {
         let when = 0i64
         if at.contains("T") {
+            if !dated(at) { fail .UseGo }
             when = (std.time.parse_rfc3339(at) catch { std.Malformed { .. } => fail .UseGo }).ns
         } else {
             let .Some(d) = go_duration(at) else { fail .UseGo }

@@ -110,9 +110,10 @@ call(h, 1, "check_inbox"); call(h, 2, "check_inbox"); x = [h.text(h.read(10)) fo
 assert sum("replied" in t for t in x) == 1 and until(lambda: len(posts(h, "/ack")) == 1, 5) and h.close() == 0, x
 
 # However one is written: Go takes the last of a name given twice.
-h = scripted_host(lambda m, p, b: (time.sleep(.3), J(200, one))[1] if "/poll" in p else J(200, {}) if "/ack" in p else None)
-call(h, 1, "check_inbox", wait_seconds=1); h.p.stdin.write(b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_inbox","arguments":{"wait_seconds":9,"wait_seconds":1}}}\n'); h.p.stdin.flush()
-x = [h.read(10) for _ in range(2)]; assert sum("replied" in h.text(t) for t in x if "result" in t) == 1 and all("result" in t for t in x) and h.close() == 0, x
+for args in ('"wait_seconds":9,"wait_seconds":1', '"wait_seconds":1e16'):
+    h = scripted_host(lambda m, p, b: (time.sleep(.3), J(200, one))[1] if "/poll" in p else J(200, {}) if "/ack" in p else None)
+    call(h, 1, "check_inbox", wait_seconds=1); h.p.stdin.write(b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_inbox","arguments":{%s}}}\n' % args.encode()); h.p.stdin.flush()
+    x = [h.read(10) for _ in range(2)]; assert sum("replied" in h.text(t) for t in x if "result" in t) == 1 and all("result" in t for t in x) and h.close() == 0, x
 
 # One that cannot be marked read shows each time, as Go shows it.
 bare = {"requests": [], "replies": [{"request": one["replies"][0]["request"], "status": "failed"}]}
@@ -372,13 +373,14 @@ for at, code in (("2026-13-01T00:00:00Z", 99), ("2023-02-29T00:00:00Z", 99), ("2
     assert p.returncode == code and bool(front.seen("/v1/send")) == (code == 0), (at, p)
 
 # A file that changes while another is sent is not the one that was checked.
-for change in (lambda: open(d + "/two", "w").write("something else"), lambda: (os.remove(d + "/two"), os.mkdir(d + "/two"))):
+for change in (lambda: open(d + "/two", "w").write("something else"), lambda: open(d + "/two", "w").write("owt"), lambda: (os.remove(d + "/two"), os.mkdir(d + "/two"))):
     for n in ("one", "two"): open(f"{d}/{n}", "w").write(n)
     front = Front("", lambda m, p, b: J(200, {"idempotency_key": True, "attachments": True}) if p == "/v1/capabilities" else (change(), J(200, {"id": "f1"}))[1] if "/attachments" in p else J(200, {"id": "a" * 20, "to": "bob", "status": "queued"}))
     p = subprocess.run([install(None), "ask", "bob", "x", "--notify", "--attach", d + "/one", "--attach", d + "/two"], env={**env, "TINCAN_CONFIG": config(relay=front.url, agent="muse", relay_key="k", relay_info_at=now)}, stdin=-3, capture_output=True, text=True, timeout=60)
     assert p.returncode == 1 and "file changed while attaching" in p.stderr and len(front.seen("/attachments")) == 1 and not front.seen("/v1/send"), (p, front.calls)
     if os.path.isdir(d + "/two"): os.rmdir(d + "/two")
 
+p = shell(lambda m, p, b: J(200, {"schedules": True}) if p == "/v1/capabilities" else None, "ask", "bob", "x", "--at", "2099-12-31T23:59:59z"); assert p.returncode == 99 and not posts(p, "/schedules"), p
 p = shell(lambda m, p, b: J(200, {}) if "/posts" in p else J(200, {"rooms": True}) if p == "/v1/capabilities" else None, "room", "post", "den", "hello"); assert p.returncode == 1 and "Posted" not in p.stdout, p
 print("ok   files and configs are the ones Go would take")
 
@@ -420,3 +422,10 @@ assert h.p.wait(20) == 1
 h = scripted_host(lambda *a: None); h.p.stdin.write(b"".join(said.splitlines(True)[:1000])); h.p.stdin.flush(); time.sleep(1); assert [h.read(10)["id"] for _ in range(1000)] == list(range(1000)) and h.close() == 0
 waits[0].join(); assert not failed_quiet
 print("ok   an app keeps its place among the events, and what it leaves unread has a limit")
+
+#: kept
+# A session stays live at the relay however often the app pings, or another window would be given its replies.
+h = scripted_host(lambda *a: None); t = time.time()
+while time.time() - t < 122: assert h.ask("ping")["result"] == {}; time.sleep(5)
+assert len(h.front.seen("/whoami")) == 1 and h.close() == 0, h.front.calls
+print("ok   a session that is pinged is kept live")

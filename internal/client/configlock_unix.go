@@ -3,6 +3,7 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -18,8 +19,9 @@ var configLockWait = 2 * time.Second
 // lockConfig takes an advisory lock on the config file at path (through
 // path.lock beside it) and returns the function that releases it. Clients
 // in several processes that read, change and save the same file hold it
-// so one does not undo another's write. It gives up after configLockWait.
-func lockConfig(path string) (func(), error) {
+// so one does not undo another's write. It gives up after configLockWait, or
+// when ctx ends if that is sooner.
+func lockConfig(ctx context.Context, path string) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
@@ -28,6 +30,9 @@ func lockConfig(path string) (func(), error) {
 		return nil, err
 	}
 	deadline := time.Now().Add(configLockWait)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
 	for {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {

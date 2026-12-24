@@ -172,11 +172,17 @@ put_both() {
 	[ ! -f "$dir/tincan-go" ] || had=1
 	put tincan-go || die "cannot replace $dir/tincan-go. Nothing was installed."
 	if ! put tincan; then
-		# Without an old one, the new Go program works beside any tincan.
-		[ -z "$had" ] || mv -f "$dir/tincan-go.previous" "$dir/tincan-go"
+		# Without an old one, the new Go program works beside any tincan. And the
+		# old one does not belong beside a tincan another install has put there.
+		[ -z "$had" ] || ! same tincan tincan.previous || mv -f "$dir/tincan-go.previous" "$dir/tincan-go"
 		die "cannot replace $dir/tincan. Nothing was installed."
 	fi
 	trap 'exit 1' HUP INT TERM
+}
+
+# same NAME NAME is whether two installed programs are the same.
+same() {
+	[ "$(sha256 "$dir/$1")" = "$(sha256 "$dir/$2")" ]
 }
 
 # is NAME FILE is whether the installed NAME is the checked FILE.

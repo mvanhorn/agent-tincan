@@ -593,6 +593,12 @@ fn keep_alive(c: Caller) needs { Net } {
     let _ = relay_call(c, "GET", "/v1/whoami", "", 5000) catch { e => { complain("tincan mcp: keep session: the relay did not answer"); return } }
 }
 
+/// Keeps the session live while the app is there, however much it says itself:
+/// the relay gives the replies of a session it takes for gone to another.
+fn keep_session(c: Caller, stop: std.sync.WaitFlag) needs { Net } {
+    loop { if stop.wait_timeout(KEEPALIVE_NS) { return }; keep_alive(c) }
+}
+
 /// Notes a request that goes to a helper, before it does, so that one lost on
 /// the way is owed an answer too.
 fn note_sent(line: [u8], mut s: Session) {
@@ -819,6 +825,7 @@ fn pump(mut s: Session, pool: Pool, mut poller: std.sys.Poller, mut child: std.s
             stuck = std.time.Timer.start()
             heard = std.time.Timer.start()
             quiet = std.time.Timer.start()
+            if to.data.len() > MAX_UNREAD { let _ = pool.broken.swap(true, .AcqRel) }
             let _ = read_host(mut s, mut poller, 5_000_000)?
             continue
         }
@@ -872,7 +879,7 @@ fn idle(pool: Pool) -> bool {
     pool.busy.load(.Acquire) == 0 && pool.back.len() == 0 && pool.unsaid.load(.Acquire) == 0
 }
 
-fn serve(mut s: Session, c: Caller, pool: Pool, woken: bool, mut poller: std.sys.Poller) needs { Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+fn serve(mut s: Session, c: Caller, pool: Pool, mut poller: std.sys.Poller) needs { Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let checked = false
     let leave: Option<u64> = .None
     loop {
@@ -893,8 +900,7 @@ fn serve(mut s: Session, c: Caller, pool: Pool, woken: bool, mut poller: std.sys
             if s.eof { return }
             // Set before the call that found it out is counted as done.
             if pool.broken.load(.Acquire) { continue }
-            // A session woken by its socket is kept live by that.
-            if !read_host(mut s, mut poller, KEEPALIVE_NS)? && !woken { keep_alive(c) }
+            let _ = read_host(mut s, mut poller, KEEPALIVE_NS)?
         } else if s.eof {
             // As in Go, calls end with the app: nothing more is sent, and what
             // is already with the relay has a moment to end.
@@ -990,7 +996,9 @@ fn mcp(flags: McpFlags) -> Option<u8> needs { Net, std.sys.Poll, std.sys.Process
         if claude { tasks.push_linear(fork { host_status(caller, registry, ppid.to_i64(), stop, status_done) }) }
         if flags.title { tasks.push_linear(fork { share_title(caller, own, registry, ppid.to_i64(), stop, title_done) }) }
         if woken { tasks.push_linear(fork { socket_wake(caller, pool, own, target, stop) }) }
-        serve(mut s, caller, pool, woken, mut poller) catch { std.sys.IoError { path, kind } => { complain("tincan mcp: $path: $kind"); code = 1 } }
+        // A session woken by its socket is kept live by that.
+        else { tasks.push_linear(fork { keep_session(caller, stop) }) }
+        serve(mut s, caller, pool, mut poller) catch { std.sys.IoError { path, kind } => { complain("tincan mcp: $path: $kind"); code = 1 } }
         if pool.unread.load(.Acquire) > MAX_UNREAD { complain("tincan mcp: the app does not read its answers; stopping") }
         // However it ended, nothing more is sent for calls nobody waits for.
         cancel_all(pool)

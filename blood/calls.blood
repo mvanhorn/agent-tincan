@@ -79,7 +79,10 @@ fn whole_numbers(args: std.json.Value) -> std.json.Value {
         let x = json_value(m[i].1)
         if x.as_i64() is .Some(_) { continue }
         let .Some(f) = x.as_f64() else { continue }
-        if f != f.floor() || f > 9007199254740992.0 || f < -9007199254740992.0 { continue }
+        if f != f.floor() { continue }
+        // However long the wait, it is as long as one may be.
+        if m[i].0 == "wait_seconds" && f > 100.0 && f < 9000000000000000000.0 { f = 100.0 }
+        if f > 9007199254740992.0 || f < -9007199254740992.0 { continue }
         m[i] = (m[i].0.clone(), "${f.to_i64()}")
         changed = true
     }

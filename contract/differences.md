@@ -37,7 +37,10 @@ The suites in this folder hold everything else equal.
 - A call the app cancels is answered in Blood's words, and says that something
   may already have been sent. Go prints its HTTP library's error.
 - More than 256 calls at once, or a message over 64 MB, is refused. A session
-  with Content-Length headers is Go's alone and has no such limit.
+  with Content-Length headers is Go's alone and has no such limit, nor one on
+  how long Go may take.
+- A file to send that was changed or replaced after the check stops the message
+  even when its size is the same.
 - Calls the relay may hold, such as looks at the inbox, run at most 60 at once,
   so that others always have room.
 - A tool that needs Go gets an error when Go says nothing for two minutes, or

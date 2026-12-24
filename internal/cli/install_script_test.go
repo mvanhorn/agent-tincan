@@ -426,3 +426,31 @@ func TestInstallScriptLeavesAMatchingPairBesideAnotherInstall(t *testing.T) {
 		t.Errorf("install dir holds %v, want the two programs", entries)
 	}
 }
+
+// An install that fails halfway does not undo another that was done meanwhile.
+func TestInstallScriptFailureKeepsAnotherInstall(t *testing.T) {
+	f := newFakeRelease(t, "v9.9.9", "9.9.9")
+	f.addBlood(t, "echo 9.9.9")
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	mv, err := exec.LookPath("mv")
+	if err != nil {
+		t.Skip(err)
+	}
+	dir, bin := t.TempDir(), t.TempDir()
+	shim := "#!/bin/sh\ncase \"$3\" in */tincan) echo theirs >\"$3\"; exit 1 ;; esac\nexec " + mv + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "mv"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"tincan", "tincan-go"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("old "+name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, out, err := runInstallScript(t, srv, "TINCAN_INSTALL_DIR="+dir, "PATH="+bin+":"+os.Getenv("PATH")); err == nil {
+		t.Fatalf("it said it was done:\n%s", out)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "tincan-go")); !bytes.Equal(got, f.binary) {
+		t.Errorf("tincan-go went back to %q beside the other install's tincan", got)
+	}
+}
