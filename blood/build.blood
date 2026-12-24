@@ -1,4 +1,5 @@
+// Written by `make blood`; this is a development build.
 namespace tincan
 
-const VERSION: str = "0.36.0-5-g1864819-dirty"
+const VERSION: str = "0.0.1-dev"
 const PLATFORM: str = "darwin_arm64"
