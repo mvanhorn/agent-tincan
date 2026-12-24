@@ -244,7 +244,7 @@ for k in range(100): h.read(5)
 call(h, "after", "list_agents"); x = h.read(3); assert x != "<timeout>" and x["id"] == "after", x; gate.set(); assert h.close() == 0
 h = scripted_host(lambda m, p, b: (time.sleep(.3), J(200, one))[1] if "/poll" in p else J(200, {}) if "/ack" in p else None)
 for k, n in enumerate((1, 1.0)): call(h, k, "check_inbox", wait_seconds=n)
-x = [h.read(5) for _ in range(2)]; assert all("result" in y for y in x) and sum("Request r" in h.text(y) for y in x) == 1 and len(posts(h, "/ack")) == 1 and h.close() == 0, x
+x = [h.read(5) for _ in range(2)]; assert all("result" in y for y in x) and sum("Request r" in h.text(y) for y in x) == 1 and until(lambda: posts(h, "/ack"), 5) and h.close() == 0 and len(posts(h, "/ack")) == 1, x
 
 # The limit holds in a session Go has, and a stalled look at the relay's key does not hold up the end.
 h = Host(install(gobin), Fake("k").url); h.hello("2099-01-01"); meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": {"name": "x", "version": "1"}, "io.modelcontextprotocol/clientCapabilities": {}}
