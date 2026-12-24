@@ -62,6 +62,12 @@ var programVersion = func(ctx context.Context, path string) (string, error) {
 	cmd.Env = append(os.Environ(), "TINCAN_ENGINE=")
 	raw, err := cmd.Output()
 	if err != nil {
+		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+			// The loader names a missing library or glibc version here.
+			if why := strings.TrimSpace(string(exit.Stderr)); why != "" {
+				return "", fmt.Errorf("it does not start: %w: %.300q", err, why)
+			}
+		}
 		return "", fmt.Errorf("it does not start: %w", err)
 	}
 	return strings.TrimPrefix(strings.TrimSpace(string(raw)), "v"), nil

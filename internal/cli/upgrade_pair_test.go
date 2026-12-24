@@ -528,7 +528,7 @@ func TestBloodUsable(t *testing.T) {
 	dir := installPrograms(t, map[string]string{
 		"good":  "#!/bin/sh\n[ -z \"$TINCAN_ENGINE\" ] && [ \"$1\" = version ] && echo 1.0.0\n",
 		"other": "#!/bin/sh\necho 0.9.0\n",
-		"fails": "#!/bin/sh\nexit 1\n",
+		"fails": "#!/bin/sh\necho 'version GLIBC_2.27 not found' >&2\nexit 1\n",
 	})
 	t.Setenv("TINCAN_ENGINE", "go")
 	public := filepath.Join(dir, "tincan")
@@ -539,6 +539,9 @@ func TestBloodUsable(t *testing.T) {
 		if bloodUsable(t.Context(), filepath.Join(dir, name), public, "1.0.0") == nil {
 			t.Errorf("%s was accepted", name)
 		}
+	}
+	if err := bloodUsable(t.Context(), filepath.Join(dir, "fails"), public, "1.0.0"); !strings.Contains(err.Error(), "GLIBC_2.27 not found") {
+		t.Errorf("the reason is lost: %v", err)
 	}
 }
 

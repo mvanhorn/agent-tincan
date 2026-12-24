@@ -256,6 +256,13 @@ func (u *relayUpgrader) Upgrade(ctx context.Context, dist string, in client.Rela
 	if u.installed != "" {
 		return res, fmt.Errorf("%w (tincan %s)", relay.ErrUpgradePending, u.installed)
 	}
+	// Held from the first look at what is installed until it is replaced,
+	// so a tincan upgrade on this machine cannot change it in between.
+	unlock, err := lockInstallDir(filepath.Dir(u.exe))
+	if err != nil {
+		return res, fmt.Errorf("%w: %v", relay.ErrUpgradeNotWritable, err)
+	}
+	defer unlock()
 	p, _ := installAt(u.exe)
 	paths := []string{u.exe}
 	if p.pair {
@@ -266,13 +273,6 @@ func (u *relayUpgrader) Upgrade(ctx context.Context, dist string, in client.Rela
 			return res, err
 		}
 	}
-	// Held until the programs are replaced, so a tincan upgrade on this
-	// machine cannot change them after the version check.
-	unlock, err := lockInstallDir(filepath.Dir(u.exe))
-	if err != nil {
-		return res, fmt.Errorf("%w: %v", relay.ErrUpgradeNotWritable, err)
-	}
-	defer unlock()
 	// The program on disk can be newer than this process.
 	installed := newestVersion(ctx, u.current, paths...)
 	if in.FromGitHub != "" {
