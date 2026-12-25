@@ -7,9 +7,9 @@ run-name: ${{ inputs.request && format('blood {0} {1}', inputs.version, inputs.r
 # the Linux programs it builds in a release.
 on:
   push:
-    branches: [main]
+    branches: [main, release/1.0]
   pull_request:
-    branches: [main]
+    branches: [main, release/1.0]
   workflow_dispatch:
     inputs:
       version:
