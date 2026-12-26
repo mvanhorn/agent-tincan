@@ -32,7 +32,7 @@ When a ChatGPT connector, OpenAI Dot, Codex, OpenCode, OpenClaw, Hermes, or othe
 - `events/list`: lists Agent Tincan's three agent-scoped event definitions.
 - `events/stream`: persistent Streamable HTTP SSE push stream emitting `notifications/events/active`, `notifications/events/event`, `notifications/events/heartbeat`, and `notifications/events/terminated`, with opaque monotonic cursor replay and `truncated: true` when a requested cursor aged out.
 - `events/poll`: stateless cursor-based pull returning `{events, cursor, nextCursor, hasMore, truncated, nextPollMs}`.
-- `events/subscribe`, `events/refresh`, `events/unsubscribe`: signed Standard Webhooks delivery.
+- `events/subscribe`, `events/refresh`, `events/unsubscribe`: signed Standard Webhooks delivery. `events/subscribe` accepts the request in OpenAI's MCP Events docs, with the address in `delivery.url`.
 
 Available agent-scoped events:
 
