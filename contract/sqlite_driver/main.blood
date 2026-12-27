@@ -47,12 +47,14 @@ fn run(db: tincan.sqlite.Db, words: Vec<str>, mut out: str) -> () needs { tincan
         "rollback" => db.rollback()?
         "fold" => db.add_fold()?
         "backup" => db.backup(rest)?
-        _ => query(db, rest, words, mut out)?
+        "first" => query(db, rest, words, mut out, true)?
+        _ => query(db, rest, words, mut out, false)?
     }
 }
 
-/// Values are i:INTEGER, r:REAL, t:HEX, b:HEX and n, both ways.
-fn query(db: tincan.sqlite.Db, sql: str, words: Vec<str>, mut out: str) -> () needs { tincan.sqlite.Sys } fails { tincan.sqlite.Failed } {
+/// Values are i:INTEGER, r:REAL, t:HEX, b:HEX and n, both ways. `one` takes only
+/// the first row and resets the statement there.
+fn query(db: tincan.sqlite.Db, sql: str, words: Vec<str>, mut out: str, one: bool) -> () needs { tincan.sqlite.Sys } fails { tincan.sqlite.Failed } {
     let stmt = db.prepare(sql)?
     defer tincan.sqlite.finish(move stmt)
     for i in 2..words.len() {
@@ -79,5 +81,6 @@ fn query(db: tincan.sqlite.Db, sql: str, words: Vec<str>, mut out: str) -> () ne
             }
         }
         out.push("\n")
+        if one { stmt.reset()?; return }
     }
 }

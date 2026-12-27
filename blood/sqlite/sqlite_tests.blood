@@ -117,7 +117,7 @@ test "a reset statement runs again with new values" {
         for n in ["one", "two"] {
             add.bind_text(2, n)?
             assert !add.step()?
-            add.reset()
+            add.reset()?
         }
         assert first(db, "SELECT group_concat(a || ' ' || b) FROM t")? == b"same one,same two"
     }

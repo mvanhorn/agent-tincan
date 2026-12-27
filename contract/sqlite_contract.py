@@ -238,6 +238,18 @@ def refused(source):
             time.sleep(0.3); app.do("exec", "COMMIT")
             check("locked, then free within its busy timeout", c.p.stdout.readline() == b"row i:1\n")
 
+    # A write that gives rows back commits only when its statement ends.
+    path = folder("unfinished"); shutil.copy(source, path)
+    with Conn("go", path) as app, Conn("blood", path) as c:
+        app.do("exec", "PRAGMA journal_mode=DELETE; CREATE TABLE early(n)")
+        app.do("exec", "BEGIN; SELECT count(*) FROM early")
+        rows, end = c.ask("first", "INSERT INTO early VALUES (1) RETURNING n")
+        check("a commit that fails after the first row", (rows, code(end)) == ([[1]], 5), (rows, end))
+        app.do("exec", "COMMIT")
+        check("and left nothing", c.rows("SELECT count(*) FROM early") == [[0]])
+        rows, end = c.ask("first", "INSERT INTO early VALUES (2) RETURNING n")
+        check("and works once the reader is done", (rows, code(end)) == ([[2]], 0), (rows, end))
+
     good = open(source, "rb").read()
     damage = {"not a database": b"hello " * 2000, "the header alone": good[:100], "a cut-off file": good[:len(good) // 2],
               "bad pages": good[:4096] + bytes(b ^ 0x5A for b in good[4096:]), "an empty file": b""}

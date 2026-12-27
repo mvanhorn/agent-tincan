@@ -158,6 +158,8 @@ pub fn Db.prepare(db: Db, sql: str) -> Stmt needs { Sys } fails { Failed } {
     Stmt { raw, db: db.raw }
 }
 
+/// Frees the statement. It cannot say that a write failed to commit: `reset`
+/// does.
 pub fn finish(move stmt: Stmt) -> () needs { Sys } {
     let Stmt { raw, .. } = move stmt
     let _ = Sys.finalize(raw)
@@ -189,8 +191,10 @@ pub fn Stmt.step(stmt: Stmt) -> bool needs { Sys } fails { Failed } {
     code == ROW
 }
 
-/// Makes the statement ready to run again. It keeps its values.
-pub fn Stmt.reset(stmt: Stmt) -> () needs { Sys } { let _ = Sys.reset(stmt.raw) }
+/// Makes the statement ready to run again. It keeps its values. A write that
+/// gives rows back commits at its last step or here, so one stopped before its
+/// last row has to be reset, and is only done when that succeeds.
+pub fn Stmt.reset(stmt: Stmt) -> () needs { Sys } fails { Failed } { checked(stmt.db, Sys.reset(stmt.raw))? }
 
 /// How many columns each row has.
 pub fn Stmt.columns(stmt: Stmt) -> i32 needs { Sys } { Sys.column_count(stmt.raw) }
