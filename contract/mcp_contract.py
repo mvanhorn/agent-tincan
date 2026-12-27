@@ -273,12 +273,16 @@ only = sys.argv[4:]
 bad = 0
 for t in [handshake, versions, discover, modern, framed, errors, conversation, everyday, files, attachments, groups, follow_on, team, tasks, parallel, burst, record, no_relay]:
     if only and t.__name__ not in only: continue
-    got = []
-    for b in (go, other):
-        with Relay(**({"TINCAN_TESTRELAY_TEAM": "1"} if t in (team, tasks) else {})) as r:
-            try: got.append([scrub(json.dumps(x, sort_keys=True)) for x in t(b, r)])
-            except Exception as e: got.append([f"broken by {b}: {type(e).__name__}: {e}"])
-    ok = got[0] == got[1] and not got[0][0].startswith("broken by"); bad += not ok
+    # Dates turn on the hour. When one passed between the programs, both go again.
+    for _ in range(2):
+        got, hour = [], time.time() // 3600
+        for b in (go, other):
+            with Relay(**({"TINCAN_TESTRELAY_TEAM": "1"} if t in (team, tasks) else {})) as r:
+                try: got.append([scrub(json.dumps(x, sort_keys=True)) for x in t(b, r)])
+                except Exception as e: got.append([f"broken by {b}: {type(e).__name__}: {e}"])
+        ok = got[0] == got[1] and not got[0][0].startswith("broken by")
+        if ok or time.time() // 3600 == hour: break
+    bad += not ok
     print(("ok   " if ok else "FAIL ") + t.__name__, flush=True)
     if not ok:
         for g in got:

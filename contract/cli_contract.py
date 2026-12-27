@@ -260,16 +260,21 @@ bad = 0
 only = sys.argv[4:]
 for case in [help_text, usage, conversation, everyday, listening, unread, files, team, configs, moved]:
     if only and case.__name__ not in only: continue
-    logs = []
-    for binary in (go, other):
-        run = Runner(binary)
-        try:
-            case(run)
-        except Exception as e:
-            run.log.append((f"{binary} broke the case: {type(e).__name__}: {e}", None, "", ""))
-            bad += 1
-            print(f"FAIL {case.__name__}: {run.log[-1][0][:1500]}")
-        logs.append(run.log)
+    # Dates turn on the hour. When one passed between the programs, both go again.
+    for _ in range(2):
+        logs, broken, hour = [], [], time.time() // 3600
+        for binary in (go, other):
+            run = Runner(binary)
+            try:
+                case(run)
+            except Exception as e:
+                run.log.append((f"{binary} broke the case: {type(e).__name__}: {e}", None, "", ""))
+                broken.append(run.log[-1][0])
+            logs.append(run.log)
+        if logs[0] == logs[1] and not broken or time.time() // 3600 == hour: break
+    for why in broken:
+        bad += 1
+        print(f"FAIL {case.__name__}: {why[:1500]}")
     same = 0
     for a, b in zip(*logs):
         if a == b:
