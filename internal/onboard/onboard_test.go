@@ -2,6 +2,7 @@ package onboard
 
 import (
 	"encoding/json"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -702,7 +703,7 @@ func TestVMWebhookRunsBringUpFirst(t *testing.T) {
 		t.Fatalf("vm-webhook instructions must run %s before the check_inbox step:\n%s", bringUp, txt)
 	}
 	line := txt[strings.LastIndex(txt[:up], "\n")+1 : inbox]
-	for _, want := range []string{"If ~/.local/bin/tincan-up.sh exists", "skip this step", "every turn", "before check_inbox", "tell Matt", "exit code", "TS_MODE=managed", "docs/adapters/grokbot.md"} {
+	for _, want := range []string{"If ~/.local/bin/tincan-up.sh exists", "skip this step", "every turn", "before check_inbox", "tell Matt", "exit code", "TS_MODE=managed", "docs/adapters/grokbot.md", "If tincan itself is gone", "no file at ~/.local/bin/tincan", "agenttincan.com/install.sh | TINCAN_INSTALL_DIR=", "MCP server entry"} {
 		if !strings.Contains(line, want) {
 			t.Errorf("bring-up line lacks %q:\n%s", want, line)
 		}
@@ -1206,5 +1207,53 @@ func TestRequestableKind(t *testing.T) {
 		if RequestableKind(k) {
 			t.Errorf("RequestableKind(%q) = true", k)
 		}
+	}
+}
+
+// The reinstall instruction is the same sentence in the template, the
+// adapter docs and the site's agents.txt, once wrapping and the owner's name
+// are set aside.
+func TestReinstallInstructionMatchesMirrors(t *testing.T) {
+	norm := func(s string) string {
+		s = strings.NewReplacer("<owner>", "OWNER", "Matt", "OWNER").Replace(s)
+		return strings.Join(strings.Fields(s), " ")
+	}
+	k := build(t, Options{RelayURL: relayURL, Owner: "Matt", Roster: []Member{{Name: "grokbot", Wake: "webhook", Kind: "vm-webhook"}}})
+	const from, to = "reinstall it into the folder it was in", "run tincan doctor"
+	var got []string
+	got = append(got, norm(block(t, k, "grokbot").Instructions))
+	for _, f := range []string{"../../docs/adapters/agent-instructions.md", "../../site/agents.txt"} {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, norm(string(b)))
+	}
+	var first string
+	for i, txt := range got {
+		a := strings.Index(txt, from)
+		if a < 0 {
+			t.Fatalf("source %d lacks the reinstall sentence", i)
+		}
+		// Search for the end marker after the start: "run tincan doctor"
+		// also appears in the relay-unreachable sentence, which comes first
+		// in the template and the adapter docs.
+		rel := strings.Index(txt[a:], to)
+		if rel < 0 {
+			t.Fatalf("source %d lacks the end of the reinstall sentence", i)
+		}
+		b := a + rel
+		if i == 0 {
+			first = txt[a:b]
+		} else if txt[a:b] != first {
+			t.Errorf("source %d differs:\n%s\nwant:\n%s", i, txt[a:b], first)
+		}
+	}
+	if !strings.Contains(first, "TINCAN_INSTALL_DIR=<folder> sh") {
+		t.Errorf("sentence lacks TINCAN_INSTALL_DIR: %s", first)
+	}
+	md, err := os.ReadFile("../../docs/adapters/grokbot.md")
+	if err != nil || !strings.Contains(string(md), "TINCAN_INSTALL_DIR=<folder>") {
+		t.Errorf("grokbot.md lacks the custom-folder note (%v)", err)
 	}
 }

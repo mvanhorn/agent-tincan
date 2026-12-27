@@ -1,6 +1,8 @@
 package wake
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"os/exec"
@@ -76,6 +78,8 @@ type tincanUpHarness struct {
 	relayState, relayPID  string
 	procs                 string
 	tsState, tincan, real string
+	osName                string
+	configPath            string
 }
 
 func newTincanUpHarness(t *testing.T) *tincanUpHarness {
@@ -636,5 +640,386 @@ func TestTincanUpRejectsUnknownMode(t *testing.T) {
 	}
 	if h.exists("tailscaled.argv") {
 		t.Fatal("started a tailscaled with an unknown mode")
+	}
+}
+
+// fakeCurl answers GET <relay>/v1/dist with $FAKE_DIR/dist/manifest and
+// <relay>/v1/dist/<name> with $FAKE_DIR/dist/<name>, 404 when the file is not
+// there. $FAKE_DIR/curl.status, when present, is the HTTP status of every
+// answer instead; 000 is a relay that does not answer. It prints the status
+// for -w, and records every argv, the config it was given on stdin and the
+// proxy in its environment.
+const fakeCurl = `#!/bin/sh
+for a in "$@"; do printf '%s\0' "$a"; done >> "$FAKE_DIR/curl.argv"
+printf '%s' "${http_proxy-<unset>}" > "$FAKE_DIR/curl.proxy"
+out= url= stdin=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift;;
+    -K) stdin=1; shift;;
+    --max-time|--max-filesize|-H|-w) shift;;
+    -*) ;;
+    *) url=$1;;
+  esac
+  shift
+done
+[ -n "$stdin" ] && cat > "$FAKE_DIR/curl.config"
+src="$FAKE_DIR/dist/${url##*/v1/dist/}"
+case "$url" in */v1/dist) src="$FAKE_DIR/dist/manifest";; esac
+code=404; [ -f "$src" ] && code=200
+[ -f "$FAKE_DIR/curl.status" ] && code=$(cat "$FAKE_DIR/curl.status")
+printf '%s' "$code"
+[ "$code" = 000 ] && exit 7
+[ "$code" = 200 ] && cat "$src" > "$out"
+exit 0
+`
+
+// lostBinary is a box whose restore brought the tincan config back without
+// the folder that held tincan, next to a relay that serves a build for this
+// platform. It returns the release file's name and its sha256.
+func (h *tincanUpHarness) lostBinary(config string) (name, sum string) {
+	h.t.Helper()
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		h.t.Skip("no release build for " + runtime.GOARCH)
+	}
+	body, err := os.ReadFile(h.tincan)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Dir(h.tincan)); err != nil {
+		h.t.Fatal(err)
+	}
+	osName := h.osName
+	if osName == "" {
+		osName = runtime.GOOS
+	}
+	name = "tincan_" + osName + "_" + runtime.GOARCH
+	h.write(filepath.Join(h.path, "curl"), fakeCurl, 0o755)
+	h.write(filepath.Join(h.fake, "dist", name), string(body), 0o644)
+	if config != "" {
+		// With no configPath, save where the script looks when neither
+		// TINCAN_CONFIG nor XDG_CONFIG_HOME is set, on the OS it sees.
+		path := h.configPath
+		switch {
+		case path == "" && osName == "darwin":
+			path = filepath.Join(h.home, "Library", "Application Support", "tincan", "client.json")
+		case path == "":
+			path = filepath.Join(h.home, ".config", "tincan", "client.json")
+		}
+		h.write(path, config, 0o600)
+	}
+	digest := sha256.Sum256(body)
+	return name, hex.EncodeToString(digest[:])
+}
+
+// fakeUname makes `uname -s` answer osName ("Linux" or "Darwin") whatever this
+// machine is; every other uname call goes to the real one, found by absolute
+// path before the fake is on PATH.
+func (h *tincanUpHarness) fakeUname(osName string) {
+	h.t.Helper()
+	real, err := exec.LookPath("uname")
+	if err != nil {
+		h.t.Skip("uname not found")
+	}
+	h.write(filepath.Join(h.path, "uname"), "#!/bin/sh\nif [ \"${1:-}\" = -s ]; then echo "+osName+"; exit 0; fi\nexec "+real+" \"$@\"\n", 0o755)
+	h.osName = strings.ToLower(osName)
+}
+
+// manifest is the relay's GET /v1/dist answer: other platforms' builds
+// around the one named, as the relay writes it, on one line.
+func (h *tincanUpHarness) manifest(name, sum string) {
+	h.t.Helper()
+	h.write(filepath.Join(h.fake, "dist", "manifest"),
+		`{"version":"1.2.3","files":[{"name":"tincan_plan9_386","sha256":"0000"},{"name":"`+name+`","sha256":"`+sum+`"},{"name":"`+name+`.exe","sha256":"1111"}]}`+"\n", 0o644)
+}
+
+// leftovers lists what a failed reinstall left in tincan's folder.
+func (h *tincanUpHarness) leftovers() []string {
+	h.t.Helper()
+	entries, _ := os.ReadDir(filepath.Dir(h.tincan))
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+const lostBinaryConfig = `{
+  "relay_key": "relay-key-value",
+  "relay": "http://tincan-relay/",
+  "agent": "grokbot"
+}`
+
+// A restore that drops ~/.local/bin leaves a joined box with no tincan. The
+// script fetches the relay's build for this platform, checks it, installs it
+// and carries on to tincan doctor. It exits 6, so the owner hears that the
+// app's MCP server needs a restart, and 0 on the next run.
+func TestTincanUpReinstallsMissingTincan(t *testing.T) {
+	h := newTincanUpHarness(t)
+	name, sum := h.lostBinary(`{"relay_key":"relay-key-value","relay":"http://tincan-relay/","proxy":"http://user:pass\u0026word@localhost:3128","agent":"grokbot"}`)
+	h.manifest(name, sum)
+	r := h.run("TS_MODE=managed", "START_RELAY=0", "no_proxy=*")
+	if r.code != 6 {
+		t.Fatalf("exit %d, want 6\n%s", r.code, r.out)
+	}
+	if !strings.Contains(r.out, "reinstalled it from the relay") {
+		t.Errorf("output does not report the reinstall:\n%s", r.out)
+	}
+	if fi, err := os.Stat(h.tincan); err != nil || fi.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("tincan was not installed executable at %s (%v)", h.tincan, err)
+	}
+	if got := h.leftovers(); !slices.Equal(got, []string{"tincan"}) {
+		t.Errorf("tincan's folder holds %q, want only tincan", got)
+	}
+	if !h.exists("doctor.argv") {
+		t.Errorf("tincan doctor did not run with the reinstalled binary\n%s", r.out)
+	}
+	argv := h.argv("curl.argv")
+	for _, want := range []string{"http://tincan-relay/v1/dist", "http://tincan-relay/v1/dist/" + name, "X-Tincan-Agent: grokbot"} {
+		if !slices.Contains(argv, want) {
+			t.Errorf("curl argv lacks %q: %q", want, argv)
+		}
+	}
+	// The proxy reaches curl on stdin, with the JSON escape undone, and wins over the box's no_proxy.
+	config, _ := os.ReadFile(filepath.Join(h.fake, "curl.config"))
+	if want := "proxy = \"http://user:pass&word@localhost:3128\"\nnoproxy = \"\"\n"; string(config) != want {
+		t.Errorf("curl config = %q, want %q", config, want)
+	}
+	if env, _ := os.ReadFile(filepath.Join(h.fake, "curl.proxy")); string(env) != "<unset>" {
+		t.Errorf("the proxy was put in curl's environment: %q", env)
+	}
+	for _, secret := range []string{"pass", "relay-key-value"} {
+		if strings.Contains(r.out, secret) || strings.Contains(strings.Join(argv, " "), secret) {
+			t.Errorf("%q was printed or passed in argv:\n%s\n%q", secret, r.out, argv)
+		}
+	}
+	if r = h.run("TS_MODE=managed", "START_RELAY=0"); r.code != 0 {
+		t.Fatalf("second run: exit %d, want 0\n%s", r.code, r.out)
+	}
+}
+
+// The route follows the tincan client: TINCAN_RELAY and TINCAN_PROXY win over
+// the saved values, a config with no agent sends no agent header, and with no
+// proxy of tincan's own the box's proxy variables are left to curl. That
+// last case covers a config that keeps the proxy password in them.
+func TestTincanUpReinstallRoute(t *testing.T) {
+	const boxProxy = "http_proxy=http://user:minted@box-proxy:3128"
+	for _, tc := range []struct {
+		name, config string
+		env          []string
+		url, proxy   string // proxy "" means none handed to curl
+	}{
+		{"saved values", `{"relay":"http://saved-relay","proxy":"http://saved-proxy:1"}`, nil, "http://saved-relay/v1/dist", "http://saved-proxy:1"},
+		{"environment overrides", `{"relay":"http://saved-relay","proxy":"http://saved-proxy:1"}`,
+			[]string{"TINCAN_RELAY=http://env-relay/", "TINCAN_PROXY=http://env-proxy:2"}, "http://env-relay/v1/dist", "http://env-proxy:2"},
+		{"no saved proxy", `{"relay":"http://saved-relay"}`, []string{boxProxy}, "http://saved-relay/v1/dist", ""},
+		{"credentials from the environment", `{"relay":"http://saved-relay","proxy":"http://box-proxy:3128","proxy_credentials_from_env":true}`,
+			[]string{boxProxy}, "http://saved-relay/v1/dist", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTincanUpHarness(t)
+			name, sum := h.lostBinary(tc.config)
+			h.manifest(name, sum)
+			if r := h.run(append([]string{"TS_MODE=managed", "START_RELAY=0"}, tc.env...)...); r.code != 6 {
+				t.Fatalf("exit %d, want 6\n%s", r.code, r.out)
+			}
+			argv := h.argv("curl.argv")
+			if !slices.Contains(argv, tc.url) || slices.Contains(argv, "-H") {
+				t.Errorf("curl argv = %q, want %s and no header", argv, tc.url)
+			}
+			config, _ := os.ReadFile(filepath.Join(h.fake, "curl.config"))
+			want := ""
+			if tc.proxy != "" {
+				want = "proxy = \"" + tc.proxy + "\"\nnoproxy = \"\"\n"
+			}
+			if string(config) != want {
+				t.Errorf("curl config = %q, want %q", config, want)
+			}
+		})
+	}
+}
+
+// Nothing is installed when the relay cannot supply a checked build, and the
+// output names the reason and the manual install into the same folder.
+func TestTincanUpReinstallFailuresInstallNothing(t *testing.T) {
+	good := func(name, sum string) string { return sum }
+	for _, tc := range []struct {
+		name, config, status, want string
+		sum                        func(name, sum string) string // nil: the relay has no manifest
+	}{
+		{"checksum mismatch", lostBinaryConfig, "", "does not match its checksum", func(string, string) string { return "0000" }},
+		{"no build for this platform", lostBinaryConfig, "", "serves no tincan_", func(string, string) string { return "" }},
+		{"relay without dist", lostBinaryConfig, "", "does not serve builds", nil},
+		{"machine not joined", lostBinaryConfig, "403", "does not know this machine as a joined agent", good},
+		{"relay unreachable", lostBinaryConfig, "000", "http://tincan-relay did not answer", good},
+		{"relay unreachable through the userspace proxy", `{"relay":"http://tincan-relay","proxy":"http://user:pass@localhost:1055"}`, "000", "join again with --proxy=", good},
+		{"relay error", lostBinaryConfig, "500", "answered HTTP 500", good},
+		{"no saved config", "", "", "no relay saved in", good},
+		{"relay is not a URL", `{"relay":"-o/tmp/x"}`, "", "is not an http or https URL", good},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTincanUpHarness(t)
+			name, sum := h.lostBinary(tc.config)
+			if tc.sum != nil {
+				if s := tc.sum(name, sum); s != "" {
+					h.manifest(name, s)
+				} else {
+					h.manifest("tincan_other_arch", sum)
+				}
+			}
+			if tc.status != "" {
+				h.write(filepath.Join(h.fake, "curl.status"), tc.status, 0o644)
+			}
+			r := h.run("TS_MODE=managed", "START_RELAY=0")
+			if r.code != 1 {
+				t.Fatalf("exit %d, want 1\n%s", r.code, r.out)
+			}
+			for _, want := range []string{tc.want, "install.sh | TINCAN_INSTALL_DIR='" + filepath.Dir(h.tincan) + "' sh"} {
+				if !strings.Contains(r.out, want) {
+					t.Errorf("output lacks %q:\n%s", want, r.out)
+				}
+			}
+			if strings.Contains(r.out, "pass") {
+				t.Errorf("output prints the saved proxy:\n%s", r.out)
+			}
+			if got := h.leftovers(); len(got) != 0 {
+				t.Errorf("tincan's folder holds %q, want nothing", got)
+			}
+			if h.exists("doctor.argv") {
+				t.Error("tincan doctor ran without a tincan")
+			}
+		})
+	}
+}
+
+// A tincan that is there is never fetched again, executable or not.
+func TestTincanUpDownloadsNothingWhenTincanExists(t *testing.T) {
+	h := newTincanUpHarness(t)
+	name, sum := h.lostBinary(lostBinaryConfig)
+	h.manifest(name, sum)
+	h.write(h.tincan, "mine", 0o644)
+	r := h.run("TS_MODE=managed", "START_RELAY=0")
+	if r.code != 1 || !strings.Contains(r.out, "tincan is not executable at "+h.tincan) {
+		t.Fatalf("exit %d, want 1 with a mode error\n%s", r.code, r.out)
+	}
+	if body, _ := os.ReadFile(h.tincan); string(body) != "mine" || h.exists("curl.argv") {
+		t.Errorf("the file was replaced or a download was tried (now %q)", body)
+	}
+}
+
+// On macOS the client saves its config under ~/Library/Application Support and
+// ignores XDG_CONFIG_HOME (os.UserConfigDir), so recovery must look there.
+func TestTincanUpReinstallFindsMacConfig(t *testing.T) {
+	h := newTincanUpHarness(t)
+	h.fakeUname("Darwin")
+	h.configPath = filepath.Join(h.home, "Library", "Application Support", "tincan", "client.json")
+	name, sum := h.lostBinary(lostBinaryConfig)
+	h.manifest(name, sum)
+	xdg := filepath.Join(h.home, "xdg")
+	h.write(filepath.Join(xdg, "tincan", "client.json"), `{"relay":"http://wrong-relay"}`, 0o600)
+	r := h.run("TS_MODE=managed", "START_RELAY=0", "XDG_CONFIG_HOME="+xdg)
+	if r.code != 6 {
+		t.Fatalf("exit %d, want 6\n%s", r.code, r.out)
+	}
+	if argv := h.argv("curl.argv"); !slices.Contains(argv, "http://tincan-relay/v1/dist/"+name) {
+		t.Errorf("curl was not asked for the saved relay's build: %q", argv)
+	}
+}
+
+// Darwin ignores XDG_CONFIG_HOME: a config only under it is not found, and the
+// message names the folder the client really uses.
+func TestTincanUpMacIgnoresXDGConfig(t *testing.T) {
+	h := newTincanUpHarness(t)
+	h.fakeUname("Darwin")
+	name, sum := h.lostBinary("")
+	h.manifest(name, sum)
+	xdg := filepath.Join(h.home, "xdg")
+	h.write(filepath.Join(xdg, "tincan", "client.json"), lostBinaryConfig, 0o600)
+	r := h.run("TS_MODE=managed", "START_RELAY=0", "XDG_CONFIG_HOME="+xdg)
+	if r.code != 1 {
+		t.Fatalf("exit %d, want 1\n%s", r.code, r.out)
+	}
+	if want := "no relay saved in " + filepath.Join(h.home, "Library", "Application Support", "tincan", "client.json"); !strings.Contains(r.out, want) {
+		t.Errorf("output lacks %q:\n%s", want, r.out)
+	}
+}
+
+// Elsewhere XDG_CONFIG_HOME still decides, and TINCAN_CONFIG wins on every OS.
+func TestTincanUpConfigLocation(t *testing.T) {
+	for _, osName := range []string{"Linux", "Darwin"} {
+		t.Run(osName+" TINCAN_CONFIG", func(t *testing.T) {
+			h := newTincanUpHarness(t)
+			h.fakeUname(osName)
+			h.configPath = filepath.Join(h.home, "elsewhere", "my client.json")
+			name, sum := h.lostBinary(lostBinaryConfig)
+			h.manifest(name, sum)
+			if r := h.run("TS_MODE=managed", "START_RELAY=0", "TINCAN_CONFIG="+h.configPath); r.code != 6 {
+				t.Fatalf("exit %d, want 6\n%s", r.code, r.out)
+			}
+		})
+		// The helper's own default must be where the script looks on the OS it
+		// sees, so these tests need no explicit path to find the saved relay.
+		t.Run(osName+" default", func(t *testing.T) {
+			h := newTincanUpHarness(t)
+			h.fakeUname(osName)
+			name, sum := h.lostBinary(lostBinaryConfig)
+			h.manifest(name, sum)
+			r := h.run("TS_MODE=managed", "START_RELAY=0")
+			if r.code != 6 {
+				t.Fatalf("exit %d, want 6\n%s", r.code, r.out)
+			}
+			if argv := h.argv("curl.argv"); !slices.Contains(argv, "http://tincan-relay/v1/dist/"+name) {
+				t.Errorf("curl was not asked for the saved relay's build: %q", argv)
+			}
+		})
+	}
+	t.Run("Linux XDG_CONFIG_HOME", func(t *testing.T) {
+		h := newTincanUpHarness(t)
+		h.fakeUname("Linux")
+		h.configPath = filepath.Join(h.home, "xdg", "tincan", "client.json")
+		name, sum := h.lostBinary(lostBinaryConfig)
+		h.manifest(name, sum)
+		if r := h.run("TS_MODE=managed", "START_RELAY=0", "XDG_CONFIG_HOME="+filepath.Join(h.home, "xdg")); r.code != 6 {
+			t.Fatalf("exit %d, want 6\n%s", r.code, r.out)
+		}
+	})
+}
+
+// The printed install command must run as printed when tincan's folder holds
+// a space or a quote: run it with a stub in place of the download.
+func TestTincanUpRepairCommandSurvivesOddFolders(t *testing.T) {
+	for _, folder := range []string{"my bin", "it's here", "plain"} {
+		t.Run(folder, func(t *testing.T) {
+			h := newTincanUpHarness(t)
+			h.lostBinary(lostBinaryConfig) // no manifest: the relay cannot supply a build
+			dir := filepath.Join(h.home, folder)
+			tincan := filepath.Join(dir, "tincan")
+			r := h.run("TS_MODE=managed", "START_RELAY=0", "TINCAN="+tincan)
+			if r.code != 1 {
+				t.Fatalf("exit %d, want 1\n%s", r.code, r.out)
+			}
+			// Exit 1 must come from the relay having no build, not a missing config.
+			if strings.Contains(r.out, "no relay saved in") {
+				t.Fatalf("config was not found, so the relay was never asked:\n%s", r.out)
+			}
+			var cmd string
+			for l := range strings.SplitSeq(r.out, "\n") {
+				if rest, ok := strings.CutPrefix(l, "install it: "); ok {
+					cmd = rest
+				}
+			}
+			if !strings.HasPrefix(cmd, "curl -fsSL https://agenttincan.com/install.sh | TINCAN_INSTALL_DIR=") {
+				t.Fatalf("no install command in output:\n%s", r.out)
+			}
+			// Swap the download for a stub that prints the folder it was given.
+			cmd = strings.Replace(cmd, "curl -fsSL https://agenttincan.com/install.sh", `printf 'printf %s "$TINCAN_INSTALL_DIR"'`, 1)
+			out, err := exec.Command("sh", "-c", cmd).Output()
+			if err != nil {
+				t.Fatalf("printed command failed: %v\n%s", err, cmd)
+			}
+			if string(out) != dir {
+				t.Errorf("command installs into %q, want %q (command: %s)", out, dir, cmd)
+			}
+		})
 	}
 }
