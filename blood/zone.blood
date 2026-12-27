@@ -174,6 +174,10 @@ fn from_wall(z: Zone, days: i64, seconds: i64) -> i64 {
 
 fn date_days(d: std.time.Date) -> i64 { std.time.days_from_civil(d) }
 
+/// The most a duration can hold, one more than an i64: only a negative one
+/// reaches it.
+const LONGEST: u64 = 9_223_372_036_854_775_808
+
 /// Reads a duration as Go's time.ParseDuration does, as nanoseconds, or
 /// `.None` when it is not one or is too long to count.
 fn go_duration(text: str) -> Option<i64> {
@@ -183,35 +187,41 @@ fn go_duration(text: str) -> Option<i64> {
     if s.len() > 0 && (s[0] == '-' || s[0] == '+') { less = s[0] == '-'; at = 1 }
     if s.len() == at + 1 && s[at] == '0' { return .Some(0) }
     if s.len() == at { return .None }
-    let total: f64 = 0.0
-    let whole: i64 = 0
+    let total: u64 = 0
     while at < s.len() {
-        let n: i64 = 0
+        let n: u64 = 0
         let digits: u64 = 0
         while at < s.len() && s[at] >= '0' && s[at] <= '9' {
-            if n > 100_000_000_000_000_000 { return .None }
-            n = n * 10 + (s[at] - '0').to_i64()
+            if n > LONGEST / 10 { return .None }
+            n = n * 10 + (s[at] - '0').to_u64()
+            if n > LONGEST { return .None }
             at += 1; digits += 1
         }
-        let part: i64 = 0
-        let scale: i64 = 1
+        let part: u64 = 0
+        let scale: f64 = 1.0
         if at < s.len() && s[at] == '.' {
             at += 1
+            // Digits past what fits are read and make no difference.
+            let full = false
             while at < s.len() && s[at] >= '0' && s[at] <= '9' {
-                if scale < 1_000_000 { part = part * 10 + (s[at] - '0').to_i64(); scale *= 10 } else if s[at] != '0' { return .None }
+                full = full || part > (LONGEST - 1) / 10 || part * 10 + (s[at] - '0').to_u64() > LONGEST
+                if !full { part = part * 10 + (s[at] - '0').to_u64(); scale *= 10.0f64 }
                 at += 1; digits += 1
             }
         }
         if digits == 0 { return .None }
         let from = at
         while at < s.len() && s[at] != '.' && !(s[at] >= '0' && s[at] <= '9') { at += 1 }
-        let unit: i64 = match std.bytes.to_str(s[from..at]) ?? "" {
+        let unit: u64 = match std.bytes.to_str(s[from..at]) ?? "" {
             "ns" => 1, "us" | "µs" | "μs" => 1000, "ms" => 1_000_000,
-            "s" => SECOND, "m" => MINUTE, "h" => HOUR, _ => return .None,
+            "s" => 1_000_000_000, "m" => 60_000_000_000, "h" => 3_600_000_000_000, _ => return .None,
         }
-        total += n.to_f64() * unit.to_f64()
-        if total > 4.0e18 { return .None }
-        whole += n * unit + part * (unit / scale) + part * (unit % scale) / scale
+        if n > LONGEST / unit { return .None }
+        let more = n * unit
+        if part > 0 { more += (part.to_f64() * (unit.to_f64() / scale)).to_u64() }
+        if more > LONGEST || more > LONGEST - total { return .None }
+        total += more
     }
-    .Some(if less { -whole } else { whole })
+    if total == LONGEST { return if less { .Some(-9_223_372_036_854_775_807 - 1) } else { .None } }
+    .Some(if less { -total.to_i64() } else { total.to_i64() })
 }

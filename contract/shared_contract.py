@@ -1,0 +1,205 @@
+"""Compares the Blood helpers several areas use with the Go program's packages.
+
+Usage: shared_contract.py GO_TEST BLOOD_DRIVER    make shared-contract builds both
+
+GO_TEST is TestShared in shared_test.go and BLOOD_DRIVER is shared_driver/ here.
+Both answer the same JSON jobs, one a line. No job reaches a service manager, a
+relay or the network outside loopback.
+"""
+import atexit, base64, json, os, random, re, shutil, subprocess, sys, tempfile
+
+tempfile.tempdir = os.environ["TMPDIR"] = os.path.realpath(tempfile.mkdtemp(prefix="tincan-contract-"))
+atexit.register(shutil.rmtree, tempfile.tempdir, ignore_errors=True)
+
+go, blood = map(os.path.abspath, sys.argv[1:3])
+HOME = os.path.join(tempfile.tempdir, "home")
+os.mkdir(HOME)
+ENV = {"HOME": HOME, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": tempfile.tempdir, "TINCAN_SHARED": "1"}
+failures = checks = 0
+
+
+def check(name, ok, detail=""):
+    global failures, checks
+    checks += 1
+    if not ok:
+        failures += 1
+        if failures <= 40: print(f"FAIL {name}: {str(detail)[:1500]}")
+
+
+def ask(who, jobs):
+    "The answers of one of the two programs to jobs."
+    args = [go, "-test.run", "^TestShared$"] if who == "go" else [blood]
+    p = subprocess.run(args, input="".join(json.dumps(j) + "\n" for j in jobs).encode(), cwd=tempfile.tempdir, env=ENV, capture_output=True, timeout=900)
+    assert p.returncode == 0, (who, p.stdout[-2000:], p.stderr[-2000:])
+    lines = p.stdout.decode().splitlines()
+    out = [json.loads(l[7:]) for l in lines if l.startswith("answer ")] if who == "go" else [json.loads(l) for l in lines]
+    assert len(out) == len(jobs), (who, len(out), len(jobs))
+    return out
+
+
+# Approval policies: written files in every state of repair.
+
+NAMES = ["muse", "instinct", "cx", "council", "dot", "visitor", "grokbot", "a", "0-", "x" * 32]
+BAD_NAMES = ["", "Muse", "bad name", "-x", "x" * 33, "mu_se", "é", "É", "*", "\u212a", "muse\n", "\ud800", "@owner"]
+TTLS = ["2h", "1ms", "1h30m", "90s", "1.5h", ".5h", "+3m", "1000µs", "1000μs", "2562047h47m16.854775807s", "1000000h", "0.0010000000000000000000001s"]
+BAD_TTLS = ["0s", "bad", "-2h", "999us", "2", "1h ", " 1h", "2562047h47m16.854775808s", "9999999999h", "1d", "0", "1hh", "h", ".s", "1.2.3s", "0.0009999s", "99999999999999999999ns"]
+
+
+def rule(r):
+    names = lambda: [r.choice(NAMES) for _ in range(r.choice([0, 1, 1, 2, 4]))]
+    return r.choice([lambda: {"from": "*"}, lambda: {"from": names()}, lambda: {"unless": names()}])()
+
+
+def policy(r):
+    p = {}
+    if r.random() < .9: p["gate"] = {r.choice(NAMES): rule(r) for _ in range(r.choice([0, 1, 1, 2, 3]))}
+    if r.random() < .4: p["notify"] = r.choice(NAMES + [""])
+    if r.random() < .4: p["hold_ttl"] = r.choice(TTLS + [""])
+    items = list(p.items()); r.shuffle(items)
+    return items
+
+
+JUNK = [None, True, 0, -1.5, "", "x", [], {}, ["muse"], [None], [1], {"from": "*"}, "*", 1e300]
+
+
+def spoil(r, p):
+    "One mistake in a policy, as pairs so that a key can come twice."
+    p = json.loads(json.dumps(p))
+    gate = next((v for k, v in p if k == "gate" and v), None)
+    n = r.randrange(16)
+    if n == 0: p.append(["typo", r.choice(JUNK)])
+    elif n == 1 and p: p.append([r.choice([str.upper, str.title, str])(p[0][0]), r.choice([p[0][1], *JUNK])])
+    elif n == 2 and p: p[r.randrange(len(p))][1] = r.choice(JUNK)
+    elif n == 3: p = [q for q in p if q[0] != "hold_ttl"] + [["hold_ttl", r.choice(BAD_TTLS)]]
+    elif n == 4: p = [q for q in p if q[0] != "notify"] + [["notify", r.choice(BAD_NAMES)]]
+    elif n == 5 and gate: gate[r.choice(BAD_NAMES)] = rule(r)
+    elif n == 6 and gate: gate[r.choice(list(gate))] = r.choice(JUNK)
+    elif n == 7 and gate: gate[r.choice(list(gate))] = {"from": r.choice(JUNK)}
+    elif n == 8 and gate: gate[r.choice(list(gate))] = {"unless": r.choice(JUNK)}
+    elif n == 9 and gate: gate[r.choice(list(gate))] = {"from": ["muse"], "unless": r.choice([[], ["cx"]])}
+    elif n == 10 and gate: gate[r.choice(list(gate))] = {r.choice(["form", "", "from ", "unles", "un\u017fess", "unle\u017fs", "From", "UNLESS", "fr-om", "unle_ss"]): r.choice(["*", [], ["muse"]])}
+    elif n == 11 and gate: gate[r.choice(list(gate))] = {r.choice(["from", "unless"]): ["muse", r.choice(BAD_NAMES)]}
+    elif n == 12 and p: p[0][0] = r.choice(["GATE", "Gate", "gates", "hold-ttl", "holdttl", "Hold_TTL", "NOTIFY", "\u212a", "gate\u0000"])
+    elif n == 13 and gate: k = r.choice(list(gate)); gate[k.upper()] = rule(r)
+    elif n == 14 and gate: gate[r.choice(list(gate))] = {"from": "*", "FROM": []}
+    elif n == 15 and gate: gate[r.choice(list(gate))] = {"unless": ["muse"], "unle\u017fs": r.choice([[], "x", ["cx"]])}
+    return p
+
+
+def text(r, p):
+    dump = lambda v: json.dumps(v, ensure_ascii=r.random() < .5, separators=r.choice([(",", ":"), (", ", ": "), (" ,\n\t", " :\r\n ")]))
+    return ("{" + ",".join(dump(k) + ":" + dump(v) for k, v in p) + "}").encode("utf-8", "surrogatepass")
+
+
+def damage(r, raw):
+    "A file cut short or with bytes changed."
+    n = r.randrange(9)
+    at = r.randrange(len(raw) + 1)
+    if n < 3: return raw[:at]
+    if n == 3: return raw[:at] + bytes([r.randrange(256)]) + raw[at:]
+    if n == 4: return raw[:at] + raw[at + 1:]
+    if n == 5: return raw + r.choice([b"{}", b" x", b"null", b"\n\n", b"}", b",", b"\x00", b"[", b"\"", b"//", b"\xef\xbb\xbf"])
+    if n == 6: return r.choice([b"\xef\xbb\xbf", b" \n", b"\x0c", b"[", b"\xff"]) + raw
+    if n == 7: return raw.replace(b'"', b"'", 1)
+    return raw.replace(b"m", r.choice([b"\\u006d", b"\\u006D", b"\\x6d", b"\\u00", b"\\ud83d", b"\\ud83d\\ude00", b"\xff", b"\xc3"]), 1)
+
+
+EXAMPLES = [b"", b"null", b"5", b"5x", b"5 x", b"1e999", b'{"gate":1e999}', b'{"gate":{"muse":{"unless":[1e400]}}}', b"[]", b"[1 2]", b"[1,]", b"true", b"tru", b'"x"', b"{}", b" {} ", b"{},", b'{"gate":{}} {}',
+            b'{"gate":{}}{"gate":{"muse":{"from":"*"}}}', b'{"gate":{"muse":{"from":"\\u002a"}}}', b'{"gate":{"muse":{"from":"everyone"}}}', b'{"notify":"instinct","notify":"muse"}',
+            b'{"gate":{"muse":{"from":"*"}},"gate":{}}', b'{"gate":{"muse":{"from":"*","from":[]}}}', b'{"gate":{"muse":{"from":["bad name"]},"Bad":{"from":"*"},"cx":{}}}',
+            b'{"gate":{"\xff":{},"\xfe":{}}}', b'{"gate":{"\\ud800":{},"\\udfff":{}}}', b'{"gate":{},"x":-}', b'{"gate":{},"x":01}', b'{"gate":{},"x":1.}', b'{"gate":{},"x":.1}', b'{"gate":{},"x":1e}', b'{"gate":{},"x":-0}',
+            b'{"gate":{"muse":{"from":"*"}},"hold_ttl":"2h","notify":"instinct"}' + b" " * (1 << 20), b" " * ((1 << 20) - 2) + b"{}", b" " * ((1 << 20) - 1) + b"{}",
+            b"[" * 9000 + b"]" * 9000, b'{"gate":' + b"[" * 9999 + b"]" * 9999 + b"}", b"[" * 10001 + b"]" * 10001, b"[" * 200000, b'{"a\tb":1}', b'{"gate":{}\x0b}']
+
+
+def compare(name, jobs, a, b):
+    "Go names every message a file with several mistakes can get."
+    for j, x, y in zip(jobs, a, b):
+        if isinstance(x.get("problem"), list) and y.get("problem") in x["problem"]: x = {**x, "problem": y["problem"]}
+        check(name, x == y, f"{j} {j.get('about', '')}\n  go    {x}\n  blood {y}")
+
+
+def policies():
+    r = random.Random(20260118)
+    raws = [(raw, 0o600) for raw in EXAMPLES]
+    while len(raws) < len(EXAMPLES) + 10_000:
+        p, n = policy(r), r.random()
+        if n > .45: p = spoil(r, p)
+        raw = text(r, p)
+        if n > .75: raw = damage(r, raw)
+        raws.append((raw, r.choice([0o600] * 30 + [0o400, 0o700, 0o644, 0o640, 0o601])))
+    folder = os.path.join(tempfile.tempdir, "policies"); path = os.path.join(folder, "approval.json")
+    jobs, files, last = [], [], None
+    for i, (raw, mode) in enumerate(raws):
+        about = repr(raw[:300]) + oct(mode)
+        do = lambda what, **more: jobs.append({"op": "policy", "do": what, "path": path, "about": about, **more})
+        def turn(asks):
+            for _ in range(asks):
+                chain = [r.choice(NAMES) for _ in range(r.randrange(4))]
+                do("held", to=r.choice(NAMES), **{"from": r.choice(NAMES)}, chain=chain, contributors=[r.choice(NAMES)] * (r.random() < .2))
+            do("gated", to=r.choice(NAMES)); do("notify")
+        files.append((f"{folder}/{i}", raw, mode))
+        do("swap", **{"from": f"{folder}/{i}"})
+        # Now and then the relay keeps running while its file changes.
+        if i % 5 or not i: do("load"); do("inspect")
+        turn(5)
+        if i % 7 == 0: do("set", to=r.choice(["muse", "", "cx", "Bad"])); turn(1)
+        if i % 11 == 0: do("swap", **{"from": ""}); turn(2); do("inspect")
+        if i % 77 == 0: do("set", to=r.choice(["muse", ""])); turn(1)
+    answers = []
+    for who in ["go", "blood"]:
+        shutil.rmtree(folder, ignore_errors=True); os.mkdir(folder)
+        for name, raw, mode in files:
+            with open(name, "wb") as f: f.write(raw)
+            os.chmod(name, mode)
+        answers.append(ask(who, jobs))
+    kept = [x for j, x in zip(jobs, answers[0]) if j["do"] == "load"]
+    valid = sum(x["problem"] == [""] for x in kept)
+    held = sum(x.get("held", False) for x in answers[0])
+    print(f"policies: {len(raws)} files, {valid} of {len(kept)} loaded are valid, {held} asks held")
+    check("policies", 2000 < valid < len(kept) - 2000 and held > 2000, "the generated policies are all alike")
+    compare("policy", jobs, *answers)
+
+    # A file that is no plain file, or cannot be read.
+    odd = os.path.join(tempfile.tempdir, "odd"); os.mkdir(odd)
+    os.mkdir(f"{odd}/dir"); os.symlink(files[0][0], f"{odd}/link"); os.mkfifo(f"{odd}/fifo"); os.symlink("nowhere", f"{odd}/dangling")
+    open(f"{odd}/secret", "w").close(); os.chmod(f"{odd}/secret", 0)
+    jobs = [{"op": "policy", "do": d, "path": f"{odd}/{f}"} for f in ["dir", "link", "fifo", "dangling", "secret/x", "none"] + ["secret"] * (os.getuid() != 0) for d in ["load", "inspect"]]
+    compare("odd file", jobs, ask("go", jobs), ask("blood", jobs))
+
+
+# The checks before a request is taken, over what the Go relay's store says.
+
+def nonce(body):
+    "A guest's text with its random mark made the same everywhere."
+    m = re.search(r"<<<GUEST ([0-9a-f]{16})>>>", body)
+    return body.replace(m[1], "MARK") if m and body.count(m[1]) == 4 else body
+
+
+def rules():
+    path = os.path.join(tempfile.tempdir, "rules.json")
+    said = {}
+    for n, p in enumerate([None, {}, {"gate": {"cx": {"from": ["visitor", "dot"]}, "dot": {"from": []}}, "notify": "instinct", "hold_ttl": "5m"},
+                           {"gate": {"muse": {"unless": ["instinct", "muse", "council"]}, "council": {"from": "*"}, "pass": {"unless": []}}}]):
+        if p is not None:
+            with open(path, "w") as f: json.dump(p, f)
+            os.chmod(path, 0o600)
+        steps = [s for scenario in ask("go", [{"op": "scenario", "path": path if p is not None else "", "seed": n * 1000 + i} for i in range(60)]) for s in scenario]
+        got = ask("blood", [s["given"] for s in steps])
+        for s, g in zip(steps, got):
+            w = s["want"]
+            for x in (w, g):
+                if "ask" in x: x["ask"]["body"] = nonce(x["ask"]["body"])
+            if s["given"]["do"] in ("charge", "refund", "start"): g.pop("ask", None); w.pop("ask", None)
+            check("rules", w == g, f"{json.dumps(s['given'])[:900]}\n  go    {w}\n  blood {g}")
+            what = f"{s['given']['do']} " + (re.sub(r":.*", "", w["problem"]) if "problem" in w else "held" if w.get("ask", {}).get("held") else "taken")
+            said[what] = said.get(what, 0) + 1
+    print("rules:", ", ".join(f"{k} {v}" for k, v in sorted(said.items())))
+    for what in ["request would loop", "request chain is too long", "parent request is not", "urgent limit", "too many requests", "ping cannot", "held", "taken"]:
+        check("rules", any(k.startswith("prepare " + what) and v >= 5 for k, v in said.items()), f"no scenario reached: {what}")
+
+
+for case in sys.argv[3:] or ["policies", "rules"]:
+    globals()[case]()
+print(f"shared: {checks} checks, {failures} failed")
+sys.exit(failures > 0)

@@ -1,0 +1,383 @@
+package contract
+
+import (
+	"bufio"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand"
+	"os"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/mvanhorn/agent-tincan/internal/envelope"
+	"github.com/mvanhorn/agent-tincan/internal/identity"
+	"github.com/mvanhorn/agent-tincan/internal/policy"
+	"github.com/mvanhorn/agent-tincan/internal/relay"
+	"github.com/mvanhorn/agent-tincan/internal/store"
+)
+
+// TestShared is the Go side of shared_contract.py. It answers one JSON job a
+// line on standard input with one JSON line, as shared_driver/ does with the
+// Blood program's helpers.
+func TestShared(t *testing.T) {
+	if os.Getenv("TINCAN_SHARED") == "" {
+		t.Skip("only runs for contract/shared_contract.py")
+	}
+	in := bufio.NewReaderSize(os.Stdin, 1<<20)
+	out := bufio.NewWriter(os.Stdout)
+	defer out.Flush()
+	var side sharedSide
+	for {
+		line, err := in.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var job sharedJob
+		if err := json.Unmarshal(line, &job); err != nil {
+			t.Fatal(err)
+		}
+		var answer any
+		switch job.Op {
+		case "policy":
+			answer = side.policy(job)
+		case "scenario":
+			answer = policyScenario(t, job)
+		default:
+			t.Fatalf("no job %q", job.Op)
+		}
+		raw, err := json.Marshal(answer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(out, "answer %s\n", raw)
+		if in.Buffered() == 0 {
+			out.Flush()
+		}
+	}
+}
+
+type sharedJob struct {
+	Op, Do, Path, From, To string
+	Chain, Contributors    []string
+	Seed                   int64
+}
+
+// sharedSide is what the jobs of one policy case share.
+type sharedSide struct {
+	path     string
+	approval *policy.Approval
+}
+
+type answer map[string]any
+
+func problem(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// problems is every message Go may give for the file at path. It checks the
+// targets in the order of a map, so several mistakes can show in any order.
+func problems(path string, err error) []string {
+	if err == nil {
+		return []string{""}
+	}
+	out := []string{err.Error()}
+	for range 60 {
+		if _, err := policy.InspectApprovalFile(path); err != nil && !slices.Contains(out, err.Error()) {
+			out = append(out, err.Error())
+		}
+	}
+	return out
+}
+
+func (s *sharedSide) policy(job sharedJob) answer {
+	switch job.Do {
+	case "swap":
+		_ = os.Remove(job.Path)
+		if job.From != "" {
+			_ = os.Rename(job.From, job.Path)
+		}
+		return answer{}
+	case "load":
+		var err error
+		s.path = job.Path
+		s.approval, err = policy.LoadApproval(job.Path)
+		return answer{"problem": problems(job.Path, err)}
+	case "inspect":
+		spec, err := policy.InspectApprovalFile(job.Path)
+		if err != nil {
+			return answer{"problem": problems(job.Path, err), "missing": spec.Missing}
+		}
+		gate := map[string][]any{}
+		for target, rule := range spec.Gate {
+			gate[target] = []any{rule.Kind, append([]string{}, rule.Names...), rule.Describe()}
+		}
+		return answer{"problem": "", "gate": gate, "notify": spec.Notify, "ttl": spec.HoldTTL, "text": spec.HoldTTLText, "mode": spec.ModeWarning}
+	case "held":
+		req := envelope.Request{From: job.From, To: job.To, Chain: job.Chain, Contributors: job.Contributors}
+		held, err := s.approval.Held(&req)
+		if held {
+			return answer{"held": true, "problem": problems(s.path, err), "ttl": req.HoldTTL, "notify": req.ApprovalNotify}
+		}
+		return answer{"held": false, "problem": problems(s.path, err)}
+	case "gated":
+		gated, err := s.approval.Gated(job.To)
+		return answer{"gated": gated, "problem": problems(s.path, err)}
+	case "notify":
+		return answer{"notify": s.approval.NotifyDestination()}
+	case "set":
+		err := policy.New(nil, policy.Config{Approval: s.approval}).SetNotifyDestination(job.To)
+		raw, _ := os.ReadFile(job.Path)
+		mode := os.FileMode(0)
+		if info, err := os.Lstat(job.Path); err == nil {
+			mode = info.Mode().Perm()
+		}
+		return answer{"problem": problem(err), "file": hex.EncodeToString(raw), "mode": mode}
+	}
+	panic("no such policy job " + job.Do)
+}
+
+func askJSON(r envelope.Request) answer {
+	out := answer{"id": r.ID, "from": r.From, "to": r.To, "kind": r.Kind, "body": r.Body, "urgent": r.Urgent, "parent_id": r.ParentID, "trace_id": r.TraceID,
+		"hop": r.Hop, "chain": append([]string{}, r.Chain...), "contributors": append([]string{}, r.Contributors...), "created_at": int64(0), "from_session": r.FromSession,
+		"no_parent": r.NoParent, "follow_of": r.FollowOf, "from_guest": r.FromGuest, "guest_approved": r.GuestApproved, "approved": r.Approved,
+		"held": r.Status == envelope.StatusHeld, "room_post_id": r.RoomPostID, "task_id": r.TaskID, "task_room_scope": r.TaskRoomScope,
+		"task_context_parent_id": r.TaskContextParentID, "task_filing_charged": r.TaskFilingCharged, "skip_task_recovery": r.SkipTaskRecovery, "recovery_source": r.RecoverySource}
+	if !r.CreatedAt.IsZero() {
+		out["created_at"] = r.CreatedAt.UnixNano()
+	}
+	if r.Status == envelope.StatusHeld {
+		out["hold_ttl"], out["notify"] = r.HoldTTL, r.ApprovalNotify
+	}
+	return out
+}
+
+// policyScenario drives the relay's policy over a store of its own with random
+// sends, claims, replies, answers and moves. Before each check it writes down
+// what the store says, so that another program can be asked the same.
+func policyScenario(t *testing.T, job sharedJob) []answer {
+	rng := rand.New(rand.NewSource(job.Seed))
+	pick := func(from []string) string { return from[rng.Intn(len(from))] }
+	chance := func(n int) bool { return rng.Intn(100) < n }
+	ctx := t.Context()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Unix(1_790_000_000, 0)
+	st.SetClock(func() time.Time { return now })
+	kinds := map[string]string{"muse": "", "instinct": "hermes", "cx": "codex", "council": "council", "council-2": "council", "dot": "dot-web", "duet": "duet-web",
+		"pass": "pass", "notes": "notes", "visitor": "", "friend": ""}
+	var names []string
+	for name, kind := range kinds {
+		names = append(names, name)
+		a := identity.Agent{Name: name, NodeID: "n-" + name, Kind: kind}
+		if name == "visitor" || name == "friend" {
+			a.Guest = identity.GuestTerms{Until: now.Add(100 * time.Hour), Asks: []string{"muse"}, NoHold: name == "friend"}
+		}
+		if err := st.PutAgent(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	slices.Sort(names)
+	names = append(names, "stranger")
+	var approval *policy.Approval
+	if job.Path != "" {
+		if approval, err = policy.LoadApproval(job.Path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	perHour := rng.Intn(3)
+	p := policy.New(st, policy.Config{Approval: approval, UrgentPerHour: perHour, Now: func() time.Time { return now }})
+	steps := []answer{{"given": answer{"op": "rules", "do": "start", "path": job.Path, "urgent_per_hour": perHour}, "want": answer{}}}
+	var ids []string
+	// Who claimed last, and who used up its sends: asks from them go further.
+	last, busy := "muse", "muse"
+	id := func() string {
+		if len(ids) == 0 || chance(5) {
+			return "nothing"
+		}
+		return ids[len(ids)-1-rng.Intn(min(len(ids), 6))]
+	}
+	known := func(r envelope.Request, to string) answer {
+		agents, requests := answer{}, answer{}
+		look := func(name string) {
+			a, _, err := st.AgentByName(ctx, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			agents[name] = answer{"kind": a.Kind, "guest": a.Guest.Set(), "no_hold": a.Guest.NoHold}
+		}
+		look(r.From)
+		look(r.To)
+		look(to)
+		for _, id := range []string{r.ParentID, r.FollowOf} {
+			q, status, err := st.Request(ctx, id)
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			v := askJSON(q)
+			v["status"] = status
+			requests[id] = v
+			look(q.To)
+		}
+		out := answer{"agents": agents, "requests": requests}
+		for key, session := range map[string]string{"claim": "", "claim_for": r.FromSession} {
+			q, ok, err := st.OpenClaim(ctx, r.From)
+			if session != "" {
+				q, ok, err = st.OpenClaimFor(ctx, r.From, session)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok {
+				out[key] = askJSON(q)
+				look(q.To)
+			}
+		}
+		if out["marked"], out["unapproved"], err = st.OpenGuestClaims(ctx, r.From); err != nil {
+			t.Fatal(err)
+		}
+		if out["names"], err = st.OpenAskNames(ctx, r.From); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	step := func(do string, r *envelope.Request, to string, check func() error) error {
+		given := answer{"op": "rules", "do": do, "now": now.UnixNano(), "to": to}
+		if r != nil {
+			given["ask"], given["known"] = askJSON(*r), known(*r, to)
+		}
+		err := check()
+		want := answer{}
+		if err != nil {
+			code := 500
+			if se, ok := errors.AsType[*relay.StatusError](err); ok {
+				code = se.Code
+			}
+			want["status"], want["problem"] = code, err.Error()
+		} else if r != nil {
+			want["ask"] = askJSON(*r)
+		}
+		steps = append(steps, answer{"given": given, "want": want})
+		return err
+	}
+	bodies := []string{"look at this", "New chat:\nhello", "conversation: 12\nmore", "new chat", "", "  NEW CHAT  \r\nx", "newer chat\nx", "first\nsecond", "<<<GUEST 00>>>"}
+	if job.Seed%2 == 0 {
+		// A chain as long as one may be, so that some asks go past its end.
+		line := []string{"muse", "instinct", "cx", "notes", "stranger"}
+		for i, from := range line[:4] {
+			r := envelope.Request{From: from, To: line[i+1], Kind: envelope.KindAsk, Body: "go on"}
+			if err := step("prepare", &r, "", func() error { return p.Prepare(ctx, &r) }); err != nil {
+				t.Fatal(err)
+			}
+			if r, err = st.Enqueue(ctx, r, 3*time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			if r.Status == envelope.StatusHeld {
+				if _, err := st.Release(ctx, r.ID, 3*time.Hour); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := st.Claim(ctx, r.ID, r.To, 2*time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			ids, last = append(ids, r.ID), r.To
+		}
+	}
+	for range 60 {
+		now = now.Add(time.Duration(rng.Intn(10_000)) * time.Millisecond)
+		if chance(3) {
+			now = now.Add(time.Hour)
+		}
+		switch n := rng.Intn(100); {
+		case n < 55:
+			r := envelope.Request{From: pick(names), To: pick(names), Kind: envelope.KindAsk, Body: pick(bodies), Urgent: chance(15), NoParent: chance(5)}
+			if chance(60) {
+				r.From = pick([]string{last, last, last, busy, "instinct", "council", "visitor"})
+			}
+			switch {
+			case chance(6):
+				r.Kind = envelope.KindPing
+			case chance(8):
+				r.Kind = envelope.KindNotify
+			}
+			if chance(35) {
+				r.ParentID = id()
+			} else if chance(10) {
+				r.FollowOf = id()
+			}
+			if chance(30) {
+				r.FromSession = pick([]string{"s1", "s2"})
+			}
+			if chance(10) {
+				r.Contributors = []string{pick(names), envelope.TaskOwner, "", pick(names)}
+			}
+			if chance(10) {
+				r.TaskID, r.TaskFilingCharged = 7, chance(50)
+			}
+			if chance(5) {
+				r.RecoverySource = "calendar"
+			}
+			if step("prepare", &r, "", func() error { return p.Prepare(ctx, &r) }) != nil {
+				continue
+			}
+			if chance(10) {
+				if err := step("refund", &r, "", func() error { p.Refund(r); return nil }); err != nil {
+					t.Fatal(err)
+				}
+				continue
+			}
+			r.TaskID, r.TaskFilingCharged = 0, false
+			if stored, err := st.Enqueue(ctx, r, 3*time.Hour); err == nil {
+				ids = append(ids, stored.ID)
+				if stored.Status == envelope.StatusHeld && chance(60) {
+					_, _ = st.Release(ctx, stored.ID, 3*time.Hour)
+				}
+				if chance(70) {
+					if _, err := st.ClaimLeasesFrom(ctx, stored.ID, stored.To, pick([]string{"", "s1", "s2"}), store.QueueScope{}, 2*time.Hour, 2*time.Hour); err == nil {
+						last = stored.To
+					}
+				}
+			}
+		case n < 75:
+			q, _, err := st.Request(ctx, id())
+			if err != nil {
+				continue
+			}
+			_, _ = st.Reply(ctx, q.ID, q.To, envelope.Reply{Body: "done", Status: pickStatus(rng)})
+		case n < 85:
+			q, _, err := st.Request(ctx, id())
+			if err != nil {
+				continue
+			}
+			_ = step("answer", &q, "", func() error { return p.CheckAnswer(ctx, &q) })
+		case n < 95:
+			q, _, err := st.Request(ctx, id())
+			if err != nil {
+				continue
+			}
+			to := pick(names)
+			_ = step("move", &q, to, func() error { return p.CheckMove(ctx, q, to) })
+		default:
+			from := pick(names)
+			busy = from
+			for range rng.Intn(40) {
+				_ = step("charge", nil, from, func() error { return p.Charge(from) })
+			}
+		}
+	}
+	return steps
+}
+
+func pickStatus(rng *rand.Rand) envelope.Status {
+	return []envelope.Status{envelope.StatusAnswered, envelope.StatusAnswered, envelope.StatusFailed, envelope.StatusNeedsInput}[rng.Intn(4)]
+}

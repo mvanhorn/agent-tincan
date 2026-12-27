@@ -27,7 +27,7 @@
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null | sed 's/^v//')
 LDFLAGS := -X main.Version=$(VERSION)
 
-.PHONY: build test vet lint contract blood blood-sqlite blood-sqlite-source blood-test sqlite-driver sqlite-contract blood-linux spike extension extension-test store dist checksums sign-mac notarize-mac release-mac release mac-app macapp-zip-check
+.PHONY: build test vet lint contract blood blood-sqlite blood-sqlite-source blood-test sqlite-driver sqlite-contract shared-driver shared-contract blood-linux spike extension extension-test store dist checksums sign-mac notarize-mac release-mac release mac-app macapp-zip-check
 
 build:
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o tincan ./cmd/tincan
@@ -163,6 +163,24 @@ sqlite-driver: blood-sqlite
 sqlite-contract: sqlite-driver
 	CGO_ENABLED=0 go test -c -o dist/sqlite/go.test ./contract
 	python3 contract/sqlite_contract.py dist/sqlite/go.test $(SQLITE_DRIVER)/driver
+
+# shared-contract compares the helpers several parts of the Blood program use
+# (blood/policy and its neighbours) with the Go program's packages. The test
+# program is the whole of blood/ with a main of its own, for the same reason.
+SHARED_DRIVER := dist/shared/driver
+
+shared-driver: blood-sqlite
+	rm -rf $(SHARED_DRIVER)
+	mkdir -p $(SHARED_DRIVER)
+	cp -R blood/. $(SHARED_DRIVER)/
+	mkdir $(SHARED_DRIVER)/jobs
+	cp contract/shared_driver/*.blood $(SHARED_DRIVER)/jobs/
+	mv $(SHARED_DRIVER)/jobs/package.blood $(SHARED_DRIVER)/
+	cd $(SHARED_DRIVER) && BLOOD_CPU=generic $(BLOOD) build -o driver
+
+shared-contract: shared-driver
+	CGO_ENABLED=0 go test -c -o dist/shared/go.test ./contract
+	python3 contract/shared_contract.py dist/shared/go.test $(SHARED_DRIVER)/driver
 
 # blood-linux puts the Linux Blood clients of VERSION in dist/, and the Mac one
 # when this machine cannot build it. They are built
