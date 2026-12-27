@@ -150,12 +150,18 @@ func TestSuites(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		seen := map[string]bool{}
 		for line := range strings.Lines(string(raw)) {
 			words := strings.Fields(line)
 			if len(words) == 0 {
 				t.Errorf("%s has an empty line", path)
 				continue
 			}
+			// run.sh keeps one result for each suite of an area.
+			if seen[words[0]] {
+				t.Errorf("%s names %s on two lines; put its cases on one", path, words[0])
+			}
+			seen[words[0]] = true
 			if len(words) == 1 {
 				take(words[0], area)
 			}
