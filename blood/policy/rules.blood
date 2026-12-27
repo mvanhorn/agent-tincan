@@ -341,8 +341,11 @@ pub fn check_move(mut p: Policy, ask: Ask, to: str) needs { std.sys.Fs, Lookups 
     let moved = ask.clone()
     moved.to = to.clone()
     moved.held = false
-    if !hold_by_rule(mut p, mut moved)? { hold_by_kind(p, mut moved, false) }
-    if moved.held { fail Refused { status: 409, reason: .MoveHeld, message: "asks to this agent wait for the owner's approval: $to" } }
+    // Refused either way, so a file that cannot be used is the reason to give.
+    let d = held(mut p.approval, to, moved.from, moved.chain, moved.contributors)
+    if d.problem != "" { fail down(d.problem) }
+    if !d.held { hold_by_kind(p, mut moved, false) }
+    if d.held || moved.held { fail Refused { status: 409, reason: .MoveHeld, message: "asks to this agent wait for the owner's approval: $to" } }
 }
 
 /// Gives back the urgent slot `ask` took, when the relay then failed to queue it.

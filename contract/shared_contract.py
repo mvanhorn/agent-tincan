@@ -181,9 +181,9 @@ def nonce(body):
 def rules():
     path = os.path.join(tempfile.tempdir, "rules.json")
     said = {}
-    for n, p in enumerate([None, {}, {"gate": {"cx": {"from": ["visitor", "dot"]}, "dot": {"from": []}}, "notify": "instinct", "hold_ttl": "5m"},
+    for n, p in enumerate([None, "missing", {}, {"gate": {"cx": {"from": ["visitor", "dot"]}, "dot": {"from": []}}, "notify": "instinct", "hold_ttl": "5m"},
                            {"gate": {"muse": {"unless": ["instinct", "muse", "council"]}, "council": {"from": "*"}, "pass": {"unless": []}}}]):
-        if p is not None:
+        if isinstance(p, dict):
             with open(path, "w") as f: json.dump(p, f)
             os.chmod(path, 0o600)
         steps = [s for scenario in ask("go", [{"op": "scenario", "path": path if p is not None else "", "seed": n * 1000 + i} for i in range(60)]) for s in scenario]
@@ -192,13 +192,18 @@ def rules():
             w = s["want"]
             for x in (w, g):
                 if "ask" in x: x["ask"]["body"] = nonce(x["ask"]["body"])
-            if s["given"]["do"] in ("charge", "refund", "start"): g.pop("ask", None); w.pop("ask", None)
+            if s["given"]["do"] in ("charge", "refund", "start", "file"): g.pop("ask", None); w.pop("ask", None)
             check("rules", w == g, f"{json.dumps(s['given'])[:900]}\n  go    {w}\n  blood {g}")
             what = f"{s['given']['do']} " + (re.sub(r":.*", "", w["problem"]) if "problem" in w else "held" if w.get("ask", {}).get("held") else "taken")
             said[what] = said.get(what, 0) + 1
+            # While the file cannot be used, an ask is held or refused.
+            if s["given"].get("file") in ("cut", "unknown", "open"):
+                what = f"unusable: {s['given']['do']} " + (str(w["status"]) if "problem" in w else "held" if w.get("ask", {}).get("held") else "taken")
+                said[what] = said.get(what, 0) + 1
     print("rules:", ", ".join(f"{k} {v}" for k, v in sorted(said.items())))
     for what in ["request would loop", "request chain is too long", "parent request is not", "urgent limit", "too many requests", "ping cannot", "held", "taken"]:
         check("rules", any(k.startswith("prepare " + what) and v >= 5 for k, v in said.items()), f"no scenario reached: {what}")
+    for what in ["prepare 503", "prepare held", "answer 503", "answer held", "move 503"]: check("rules", said.get(f"unusable: {what}", 0) >= 5, f"no scenario reached with a broken file: {what}")
 
 
 # What a pass request's text names.

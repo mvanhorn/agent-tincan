@@ -259,7 +259,8 @@ func askJSON(r envelope.Request) answer {
 
 // policyScenario drives the relay's policy over a store of its own with random
 // sends, claims, replies, answers and moves. Before each check it writes down
-// what the store says, so that another program can be asked the same.
+// what the store says, so that another program can be asked the same. Now and
+// then it damages or takes away the policy file, and puts it right again.
 func policyScenario(t *testing.T, job sharedJob) []answer {
 	rng := rand.New(rand.NewSource(job.Seed))
 	pick := func(from []string) string { return from[rng.Intn(len(from))] }
@@ -351,8 +352,36 @@ func policyScenario(t *testing.T, job sharedJob) []answer {
 		}
 		return out
 	}
+	state := "good"
+	good, err := os.ReadFile(job.Path)
+	if err != nil {
+		// Until there is a first valid file, no rules are known at all.
+		state, good = "gone", []byte(`{"gate": {}}`)
+	}
+	start := state
+	file := func(to string) {
+		state = to
+		text, mode := string(good), os.FileMode(0o600)
+		switch to {
+		case "cut":
+			text = text[:len(text)-1]
+		case "unknown":
+			text = `{"gates": {}}`
+		case "open":
+			mode = 0o644
+		case "gone":
+			text = ""
+		}
+		_ = os.Remove(job.Path)
+		if to != "gone" {
+			if err := os.WriteFile(job.Path, []byte(text), mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		steps = append(steps, answer{"given": answer{"op": "rules", "do": "file", "path": job.Path, "text": text, "mode": mode}, "want": answer{}})
+	}
 	step := func(do string, r *envelope.Request, to string, check func() error) error {
-		given := answer{"op": "rules", "do": do, "now": now.UnixNano(), "to": to}
+		given := answer{"op": "rules", "do": do, "now": now.UnixNano(), "to": to, "file": state}
 		if r != nil {
 			given["ask"], given["known"] = askJSON(*r), known(*r, to)
 		}
@@ -397,6 +426,13 @@ func policyScenario(t *testing.T, job sharedJob) []answer {
 		now = now.Add(time.Duration(rng.Intn(10_000)) * time.Millisecond)
 		if chance(3) {
 			now = now.Add(time.Hour)
+		}
+		if job.Path != "" {
+			if chance(15) {
+				file(pick([]string{"cut", "unknown", "open", "gone"}))
+			} else if state != "good" && chance(15) {
+				file("good")
+			}
 		}
 		switch n := rng.Intn(100); {
 		case n < 55:
@@ -474,6 +510,9 @@ func policyScenario(t *testing.T, job sharedJob) []answer {
 				_ = step("charge", nil, from, func() error { return p.Charge(from) })
 			}
 		}
+	}
+	if job.Path != "" && state != start {
+		file(start)
 	}
 	return steps
 }
