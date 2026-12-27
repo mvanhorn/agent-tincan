@@ -18,12 +18,18 @@ fn when(v: std.json.Value, key: str) -> Option<i64> {
     moment(s)
 }
 
+/// The last moment handled here, in 2258. Sums with a later one might not fit.
+const LAST_MOMENT: i64 = 9_100_000_000 * SECOND
+
 /// An RFC 3339 time as Unix nanoseconds, or `.None` when it is not one or is so
 /// far off (before 1748 or after 2258) that sums with it would not fit.
 fn moment(s: str) -> Option<i64> {
     let t = std.time.parse_rfc3339(s) catch { std.Malformed { .. } => return .None }
-    if t.ns < -7_000_000_000 * SECOND || t.ns > 9_100_000_000 * SECOND { .None } else { .Some(t.ns) }
+    if t.ns < -7_000_000_000 * SECOND || t.ns > LAST_MOMENT { .None } else { .Some(t.ns) }
 }
+
+/// The moment `d` nanoseconds after `now`, or `.None` when it is too far off.
+fn later(now: i64, d: i64) -> Option<i64> { if d > LAST_MOMENT - now { .None } else { .Some(now + d) } }
 
 fn items(v: std.json.Value, key: str) -> u64 {
     if v.get_view(key) is .Some(x) { if x.is_array() { x.len() } else { 0 } } else { 0 }

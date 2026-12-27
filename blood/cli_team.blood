@@ -27,7 +27,7 @@ fn team_command(c: Caller, name: str, g: Given) -> End needs { Work } fails { To
     let json = on(g, "json")
     if name == "schedules" {
         let list = match schedules(c)? { .Ok(x) => x.clone(), .Err(d) => return oops(d) }
-        if json { say_json(if list.is_empty() { "null" } else { list_text(list) }) } else { say(schedules_text(list, now)) }
+        if json { say_json(if list.is_empty() { "null" } else { list_text(list) }) } else { say(schedules_text(list, now)?) }
         return ok()
     }
     if name == "unschedule" {
@@ -50,7 +50,7 @@ fn team_command(c: Caller, name: str, g: Given) -> End needs { Work } fails { To
     if name == "lease acquire" {
         let .Some(ttl) = wait_of(g, "ttl", HOUR) else { fail .UseGo }
         if ttl <= 0 { fail .UseGo }
-        return match lease_call(c, "POST", lease_body(g.pos[0], (ttl + SECOND - 1) / SECOND, value(g, "note")))? { .Ok(v) => { say("${lease_text(v, now)}\n"); ok() }, .Err(d) => oops(d) }
+        return match lease_call(c, "POST", lease_body(g.pos[0], (ttl - 1) / SECOND + 1, value(g, "note")))? { .Ok(v) => { say("${lease_text(v, now)}\n"); ok() }, .Err(d) => oops(d) }
     }
     if name == "lease release" {
         return match lease_call(c, "DELETE", "{\"resource\":${std.json.encode(g.pos[0])}}")? { .Ok(v) => { say("Released ${quote(field(v, "resource"))}, held by ${field(v, "holder")}.\n"); ok() }, .Err(d) => oops(d) }

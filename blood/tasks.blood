@@ -94,7 +94,7 @@ fn parse_due(text: str, t: Tasks) -> Due needs { std.sys.Clock } fails { ToolErr
         fail .UseGo
     }
     if phrase.starts_with("in ") {
-        if go_duration(phrase[3..phrase.len()].clone()) is .Some(d) { if d > 0 { return timed(zone, (now_ns + d) / SECOND) } }
+        if go_duration(phrase[3..phrase.len()].clone()) is .Some(d) { if d > 0 { if later(now_ns, d) is .Some(then) { return timed(zone, then / SECOND) } } }
         fail .UseGo
     }
     let cut = phrase.find(" ") catch { std.NotFound => phrase.len() }
