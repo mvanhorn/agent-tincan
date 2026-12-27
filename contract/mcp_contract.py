@@ -18,6 +18,10 @@ def scrub(s):
     s = re.sub(r"127\.0\.0\.1:\d+", "<addr>", s)
     s = re.sub(r"(?<!\d)\d{1,2}:\d\d(:\d\d)?\b( [AP]M)?", "<clock>", s)
     return re.sub(r"\b(just now|\d+s( ago)?)", "<age>", s)
+def where(p):
+    "Prints what each thread of a program that does not end is doing."
+    look = ["sample", str(p.pid), "1"] if sys.platform == "darwin" else ["sh", "-c", f"cd /proc/{p.pid}/task && for t in *; do echo $t $(cat $t/comm $t/wchan $t/syscall); done"]
+    print(f"{p.args} still runs:\n" + subprocess.run(look, capture_output=True, text=True).stdout[:20000])
 class Relay:
     def __init__(self, **env): self.env = env
     def __enter__(self):
@@ -63,7 +67,7 @@ class Host:
     def close(self):
         self.p.stdin.close()
         try: return self.p.wait(15)
-        except subprocess.TimeoutExpired: self.p.kill(); return "<hung>"
+        except subprocess.TimeoutExpired: where(self.p); self.p.kill(); return "<hung>"
     def launches(self):
         for d, _, f in os.walk(self.home):
             if d.endswith("mcp-launches"): return [json.load(open(os.path.join(d, x))) for x in sorted(f)]
