@@ -168,7 +168,7 @@ fn runs_tincan(name: str, server: std.json.Value) -> bool {
 
 /// Gives each provider a Tincan server with the config at `want`, but for those
 /// that have one, unless `over`.
-fn wire_providers(home: str, t3: str, program: str, want: str, over: bool) -> Vec<Provided> needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Trouble } {
+fn wire_providers(home: str, t3: str, program: str, want: str, over: bool) -> Vec<Provided> needs { std.sys.Fs, std.os.Libc } fails { Trouble } {
     let all = providers_now(home, t3, want)?
     for i in 0..all.len() {
         let state = all[i].state

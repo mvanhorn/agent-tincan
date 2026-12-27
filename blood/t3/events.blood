@@ -29,7 +29,8 @@ fn listen(s: Server, name: str, cursor: str, limit_ms: u64, told: Said -> bool) 
     let p = members()
     p.always("name", name)
     p.raw("arguments", "{}")
-    p.raw("heartbeatMs", "$BEAT_MS")
+    // A look at whether events come at all asks for them sooner.
+    p.raw("heartbeatMs", "${if limit_ms == 0 { BEAT_MS } else { 5000 }}")
     p.text("cursor", cursor)
     let url = "${s.origin}/mcp"
     let lines = Lines { held: std.bytes.Bytes.new(), data: [] }
