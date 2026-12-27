@@ -247,3 +247,13 @@ next:
 	}
 	return "", false
 }
+
+// HeaderRecorded reports whether a recording holds the header name when a
+// message has it, and otherwise whether the line's hidden count has it.
+func HeaderRecorded(name string) (written, counted bool) {
+	if connectionHeaders[strings.ToLower(name)] {
+		return false, false
+	}
+	_, written = headerFields.rule(name)
+	return written, !written
+}
