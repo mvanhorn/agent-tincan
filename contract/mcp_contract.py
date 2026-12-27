@@ -290,7 +290,10 @@ def crowd(b, r):
         except BrokenPipeError: return "<eof>"
         finally: h.p.kill(); h.p.wait()
     with concurrent.futures.ThreadPoolExecutor(4) as pool: got = list(pool.map(session, range(4)))
-    s.shutdown(); return got
+    s.shutdown()
+    # Two programs that lose a session alike are not a match.
+    if got != ["lived"] * 4: raise Exception(f"sessions ended {got}")
+    return got
 def record(b, r):
     h = Host(b, r.instinct); h.hello(); h.ask("tools/list"); h.tool("list_agents"); h.close(); time.sleep(.2)
     ls = h.launches()
