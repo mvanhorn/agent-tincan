@@ -28,9 +28,20 @@ threading.Thread(target=TailnetServer(TAILNET, Tailnet).serve_forever, daemon=Tr
 THREAD = "3f2b8c1e-aaaa-4bbb-8ccc-0123456789ab"
 
 
+# The bridges that were started, each leading a group of its own: a program can
+# be a wrapper that leaves the real one behind when it alone is ended.
+BRIDGES = []
+def stop(p, how):
+    try: os.killpg(p.pid, how)
+    except (ProcessLookupError, PermissionError): pass
+def stop_all():
+    for p in BRIDGES: stop(p, signal.SIGKILL)
+atexit.register(stop_all)
+
+
 def scrub(s, home):
     "Hide values that differ on every run: ids, times, ports and paths."
-    if re.search(r"listed [1-9]\d* (tailnet )?peers", s): print("FAIL: a program looked for a relay on the real tailnet"); os._exit(1)
+    if re.search(r"listed [1-9]\d* (tailnet )?peers", s): print("FAIL: a program looked for a relay on the real tailnet"); stop_all(); os._exit(1)
     s = s.replace(home, "<home>")
     s = re.sub(r"\b[0-9a-f]{20}\b", "<id>", s)
     s = re.sub(r"\bgroup-[A-Z2-7]{26}\b", "<group>", s)
@@ -563,7 +574,7 @@ class Bridge:
         self.thread(id, self.begins, f"Done with {a['message']}.", f"run-{self.made + 1}"); return {}
 
     def begin(self, *args, **env):
-        self.t3.held.clear(); self.t3.asked(); self.args, self.log = args, tempfile.NamedTemporaryFile("a", delete=False); self.p = subprocess.Popen([self.run.binary, "t3", "serve", *args], env=self.run.environ(TINCAN_CONFIG=self.own, **env), cwd=self.run.home, stdout=self.log, stderr=self.log); return self
+        self.t3.held.clear(); self.t3.asked(); self.args, self.log = args, tempfile.NamedTemporaryFile("a", delete=False); self.p = subprocess.Popen([self.run.binary, "t3", "serve", *args], env=self.run.environ(TINCAN_CONFIG=self.own, **env), cwd=self.run.home, stdout=self.log, stderr=self.log, start_new_session=True); BRIDGES.append(self.p); return self
 
     def ready(self): until("the event streams", lambda: self.p.poll() is not None or all(k in self.t3.held for k in KINDS)); assert self.p.poll() is None, self.said(); return self
 
@@ -572,7 +583,7 @@ class Bridge:
     def end(self, how=signal.SIGTERM):
         "Ends it and notes what it logged. Its threads log as they come, so in no order."
         until("the relay's answers", lambda: all(t[2] for t in self.way.told)); time.sleep(.3)
-        self.p.send_signal(how); self.p.wait(30); lines = sorted({re.sub(r"(relay poll failed: ).*", r"\1<why>", re.sub(r"^<time> ", "<time> ", scrub(x, self.run.home))) for x in self.said().splitlines()}); self.run.note("serve", self.args, self.p.returncode, lines); self.log.close()
+        stop(self.p, how); self.p.wait(30); lines = sorted({re.sub(r"(relay poll failed: ).*", r"\1<why>", re.sub(r"^<time> ", "<time> ", scrub(x, self.run.home))) for x in self.said().splitlines()}); self.run.note("serve", self.args, self.p.returncode, lines); self.log.close()
 
     def go_on(self, *bodies):
         "Asks for each, by turns as nobody may ask too often, and notes the answer and all that was done for it."
@@ -813,7 +824,6 @@ def played(case, binary):
     try:
         case(run)
     except Exception as e:
-        for p in subprocess.run(["pgrep", "-f", run.binary], capture_output=True, text=True).stdout.split(): os.kill(int(p), signal.SIGKILL)
         return run.log, f"{binary} broke the case: {type(e).__name__}: {e}"
     return run.log, ""
 
