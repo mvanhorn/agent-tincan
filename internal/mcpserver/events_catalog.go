@@ -124,6 +124,7 @@ func EventCatalog(delivery, deliveryModes []string) []EventDefinition {
 					"urgent":       map[string]any{"type": "boolean"},
 					"queued_count": map[string]any{"type": "integer", "minimum": 0},
 					"queued_at":    map[string]any{"type": "string", "format": "date-time"},
+					"rev":          map[string]any{"type": "integer", "minimum": 0},
 					"hint":         map[string]any{"type": "string"},
 				},
 				"additionalProperties": false,
@@ -293,7 +294,7 @@ func NewEventID(prefix string) string {
 }
 
 // BuildInboxRequestData builds the strict metadata-only payload for inbox.request.
-func BuildInboxRequestData(requestID, from, kind string, urgent bool, queuedCount int, queuedAt time.Time) map[string]any {
+func BuildInboxRequestData(requestID, from, kind string, urgent bool, queuedCount int, queuedAt time.Time, rev int64) map[string]any {
 	switch kind {
 	case "ask", "notify", "ping":
 	default:
@@ -309,6 +310,7 @@ func BuildInboxRequestData(requestID, from, kind string, urgent bool, queuedCoun
 		"urgent":       urgent,
 		"queued_count": queuedCount,
 		"queued_at":    queuedAt.UTC().Format(time.RFC3339),
+		"rev":          rev,
 		"hint":         "Call check_inbox to read pending requests.",
 	}
 }

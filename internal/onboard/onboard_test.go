@@ -568,9 +568,12 @@ func TestWakeBlocksMentionReplies(t *testing.T) {
 		{Name: "mail", Wake: "email"},
 		{Name: "claude-code", Wake: "channel", Kind: "claude-code"},
 	}})
-	for _, n := range []string{"muse", "zed"} {
+	for n, wants := range map[string][]string{
+		"muse": {"MCP Events", "events/poll", "tincan inbox", "needs_input", "session-scoped", "held for"},
+		"zed":  {"a count of replies to your own requests", "tincan inbox", "finish the work that was waiting", "start tincan wait & again"},
+	} {
 		txt := block(t, k, n).Instructions
-		for _, want := range []string{"a count of replies to your own requests", "tincan inbox", "finish the work that was waiting", "start tincan wait & again"} {
+		for _, want := range wants {
 			if !strings.Contains(txt, want) {
 				t.Errorf("%s wait block missing %q:\n%s", n, want, txt)
 			}
