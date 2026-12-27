@@ -445,7 +445,7 @@ func manyChatsFake(n int, needle string) *fakeChannel {
 		switch req.Op {
 		case OpChatGPTList:
 			var items []map[string]any
-			for i := range min(n, req.Args.Count) {
+			for i := req.Args.Offset; i < min(n, req.Args.Offset+req.Args.Count); i++ {
 				items = append(items, map[string]any{"id": id(i), "title": "chat " + id(i), "update_time": at(i)})
 			}
 			b, _ := json.Marshal(map[string]any{"items": items})
@@ -467,6 +467,32 @@ func manyChatsFake(n int, needle string) *fakeChannel {
 		}
 		return nil, errors.New("unexpected op")
 	}}
+}
+
+// Stepping Offset by the list's count reaches every chat, and Archived
+// goes to the extension with it.
+func TestChatGPTListPages(t *testing.T) {
+	ctx := context.Background()
+	ch := manyChatsFake(230, "")
+	r := newTestChatGPT(ch)
+	seen := map[string]bool{}
+	for offset := 0; offset < 300; offset += MaxListCount {
+		page, err := r.List(ctx, MaxListCount, Options{Offset: offset, Archived: offset == 200})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range page.Conversations {
+			seen[c.ID] = true
+		}
+	}
+	if len(seen) != 230 {
+		t.Fatalf("listed %d chats, want 230", len(seen))
+	}
+	for i, call := range ch.calls {
+		if want := (OpArgs{Count: MaxListCount, Offset: i * MaxListCount, Archived: i == 2}); call.Args != want {
+			t.Fatalf("call %d asked %+v, want %+v", i, call.Args, want)
+		}
+	}
 }
 
 // A live List says why it came back short: the list cap used up by web

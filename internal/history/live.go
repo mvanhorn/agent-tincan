@@ -58,12 +58,14 @@ func splitRef(img Image) (pointer, name string, ok bool) {
 
 func (l *live) clock() time.Time { return orNow(l.now) }
 
-// list asks the extension for the n newest conversations, newest first.
+// list asks the extension for the n newest conversations, newest first;
+// page is a List's Offset and Archived.
 // more says older conversations may be left unlisted: the list is full
 // (n, capped at MaxListCount), or the source says it was cut short.
-func (l *live) list(ctx context.Context, n int) (convs []Conversation, more bool, err error) {
+func (l *live) list(ctx context.Context, n int, page OpArgs) (convs []Conversation, more bool, err error) {
 	n = min(max(n, 1), MaxListCount)
-	raw, err := l.client.Request(ctx, l.listOp, OpArgs{Count: n})
+	page.Count = n
+	raw, err := l.client.Request(ctx, l.listOp, page)
 	if err != nil {
 		return nil, false, err
 	}
@@ -115,7 +117,11 @@ func (l *live) List(ctx context.Context, count int, opts Options) (Page, error) 
 	if !opts.All {
 		fetch += len(owned)
 	}
-	convs, full, err := l.list(ctx, fetch)
+	var from OpArgs
+	if l.source == SourceChatGPT {
+		from = OpArgs{Offset: opts.Offset, Archived: opts.Archived}
+	}
+	convs, full, err := l.list(ctx, fetch, from)
 	if err != nil {
 		return Page{}, err
 	}
@@ -185,7 +191,7 @@ func (l *live) Read(ctx context.Context, q Query, opts Options) (Page, error) {
 	}
 	// A full or cut-short list may have older conversations behind it.
 	listStart := time.Now()
-	cands, more, err := l.list(ctx, fetch)
+	cands, more, err := l.list(ctx, fetch, OpArgs{})
 	listTook := time.Since(listStart)
 	if err != nil {
 		return Page{}, &ReadProgressError{ListTook: listTook, Err: err}

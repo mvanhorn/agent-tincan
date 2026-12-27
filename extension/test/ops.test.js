@@ -40,6 +40,7 @@ test('validate accepts only the fixed operation set with exact args', () => {
   assert.deepEqual(validate({ id: 8, op: 'grok.file', args: { file_id: 'r1_0', conversation_id: 'c1' } }).args, { file_id: 'r1_0', conversation_id: 'c1' });
   assert.deepEqual(validate({ id: 9, op: 'grok.send', args: { message: 'hi', conversation_id: '0e1d0000-0000-4000-8000-000000000001' } }).args.conversation_id, '0e1d0000-0000-4000-8000-000000000001');
   assert.deepEqual(validate({ id: 1, op: 'chatgpt.list', args: { count: 5 } }), { id: 1, op: 'chatgpt.list', args: { count: 5 } });
+  assert.deepEqual(validate({ id: 1, op: 'chatgpt.list', args: { count: 100, offset: 300, archived: true } }).args, { count: 100, offset: 300, archived: true });
   validate({ id: 2, op: 'chatgpt.file', args: { file_id: 'file_00000000abcd1234', conversation_id: 'abc-1' } });
   validate({ id: 3, op: 'claudeai.detail', args: { id: 'c1a0d000-0000-4000-8000-000000000001' } });
   assert.deepEqual(validate({ id: 4, op: 'chatgpt.send', args: { message: 'hello' } }).args, { message: 'hello' });
@@ -59,6 +60,12 @@ test('validate accepts only the fixed operation set with exact args', () => {
     { id: 1, op: 'chatgpt.list', args: { count: 2.5 } },
     { id: 1, op: 'chatgpt.list', args: { count: '5' } },
     { id: 1, op: 'chatgpt.list', args: { count: 1, code: 'alert(1)' } },
+    { id: 1, op: 'chatgpt.list', args: { count: 1, offset: -1 } },
+    { id: 1, op: 'chatgpt.list', args: { count: 1, offset: 1.5 } },
+    { id: 1, op: 'chatgpt.list', args: { count: 1, offset: '100&x=1' } },
+    { id: 1, op: 'chatgpt.list', args: { count: 1, offset: 1000001 } },
+    { id: 1, op: 'chatgpt.list', args: { count: 1, archived: 'true' } },
+    { id: 1, op: 'claudeai.list', args: { count: 1, offset: 100 } },
     { id: 1, op: 'chatgpt.detail', args: { id: '../../backend-api/me' } },
     { id: 1, op: 'chatgpt.detail', args: { id: 'a.b' } },
     { id: 1, op: 'chatgpt.detail', args: { id: 'abc?x=1' } },
@@ -110,6 +117,23 @@ test('chatgpt.list gets the token in the worker and never returns it', async () 
   assert.equal(f.calls[1].init.headers.Authorization, 'Bearer ' + TOKEN);
   assert.equal(f.calls[1].init.credentials, 'include');
   assert.equal(f.calls[1].init.method, 'GET');
+});
+
+test('chatgpt.list reads an older page and the archived chats', async () => {
+  const page = { items: [], total: 0, limit: 100, offset: 0 };
+  const base = 'https://chatgpt.com/backend-api/conversations';
+  for (const [args, url] of [
+    [{ count: 100, offset: 0 }, `${base}?offset=0&limit=100&order=updated`],
+    [{ count: 100, offset: 200 }, `${base}?offset=200&limit=100&order=updated`],
+    [{ count: 50, archived: false }, `${base}?offset=0&limit=50&order=updated`],
+    [{ count: 100, offset: 100, archived: true }, `${base}?offset=100&limit=100&order=updated&is_archived=true`],
+  ]) {
+    const f = fakeFetch({ [SESSION]: jsonResponse({ accessToken: TOKEN }), [url]: jsonResponse(page) });
+    const frames = await run(createRunner({ fetch: f }), 'chatgpt.list', args);
+    assert.deepEqual(frames[0].result, page);
+    assert.equal(f.calls[1].url, url);
+    assert.equal(f.calls[1].init.method, 'GET');
+  }
 });
 
 test('chatgpt.detail fetches one conversation', async () => {

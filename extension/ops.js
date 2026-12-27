@@ -67,6 +67,8 @@
 
 export const NATIVE_HOST = 'com.agenttincan.history';
 export const MAX_COUNT = 100;
+// MAX_OFFSET bounds how far back chatgpt.list may start.
+export const MAX_OFFSET = 1_000_000;
 // No site has live input acceptance yet. Output support is independent.
 export const IMAGE_INPUT_SITES = Object.freeze([]);
 export const MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -221,13 +223,14 @@ export const DUET_BUSY_WAIT_MS = 2 * 60 * 1000;
 export const DUET_BUSY_POLL_MS = 5000;
 
 // Argument kinds: 'count' is a required integer 1..MAX_COUNT, 'id' a
-// required id, 'id?' an optional id, 'bool?' an optional boolean and
-// 'message' a required non-blank string of at most MAX_MESSAGE_BYTES.
+// required id, 'id?' an optional id, 'bool?' an optional boolean, 'offset?'
+// an optional integer 0..MAX_OFFSET and 'message' a required non-blank
+// string of at most MAX_MESSAGE_BYTES.
 const SEND_SPEC = Object.freeze({ message: 'message', conversation_id: 'id?', new_chat: 'bool?' });
 const CLOSE_SPEC = Object.freeze({ conversation_id: 'id' });
 const SPEC = Object.freeze({
   ...Object.fromEntries(['chatgpt', 'claudeai', 'grok', 'gemini', 'perplexity', 'copilot', 'dots', 'duet'].map(site => [site + '.session', Object.freeze({})])),
-  'chatgpt.list': Object.freeze({ count: 'count' }),
+  'chatgpt.list': Object.freeze({ count: 'count', offset: 'offset?', archived: 'bool?' }),
   'chatgpt.detail': Object.freeze({ id: 'id' }),
   'chatgpt.file': Object.freeze({ file_id: 'id', conversation_id: 'id?' }),
   'claudeai.list': Object.freeze({ count: 'count' }),
@@ -470,8 +473,11 @@ export function validate(msg) {
     if (kind === 'count') {
       if (!Number.isInteger(v) || v < 1 || v > MAX_COUNT) throw bad(`${k} must be an integer from 1 to ${MAX_COUNT}`);
       out[k] = v;
-    } else if (v === undefined && (kind === 'id?' || kind === 'bool?')) {
+    } else if (v === undefined && (kind === 'id?' || kind === 'bool?' || kind === 'offset?')) {
       continue;
+    } else if (kind === 'offset?') {
+      if (!Number.isInteger(v) || v < 0 || v > MAX_OFFSET) throw bad(`${k} must be an integer from 0 to ${MAX_OFFSET}`);
+      out[k] = v;
     } else if (kind === 'bool?') {
       if (typeof v !== 'boolean') throw bad(`${k} must be a boolean`);
       out[k] = v;
@@ -1480,7 +1486,7 @@ export function createRunner({ fetch, sender = null, reload = null, permissions 
     },
     async 'chatgpt.list'(a) {
       const auth = await chatgptAuth();
-      return getJSON(`${CHATGPT}/backend-api/conversations?offset=0&limit=${a.count}&order=updated`, auth);
+      return getJSON(`${CHATGPT}/backend-api/conversations?offset=${a.offset ?? 0}&limit=${a.count}&order=updated${a.archived ? '&is_archived=true' : ''}`, auth);
     },
     async 'chatgpt.detail'(a) {
       const auth = await chatgptAuth();
