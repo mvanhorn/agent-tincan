@@ -292,7 +292,6 @@ fn list_of(name: str, value: str) -> Vec<str> fails { Bad } {
     let start = at
     while true {
         let field = std.bytes.Bytes.new()
-        let ended = false
         if at < s.len() && s[at] == '"' {
             at += 1
             while true {

@@ -180,8 +180,9 @@ shared-driver: blood-sqlite
 
 shared-contract: shared-driver
 	CGO_ENABLED=0 go test -c -o dist/shared/go.test ./contract
+	CGO_ENABLED=0 go test -c -o dist/shared/services.test ./internal/cli
 	CGO_ENABLED=0 go build -o dist/shared/tincan ./cmd/tincan
-	python3 contract/shared_contract.py dist/shared/go.test dist/shared/tincan $(SHARED_DRIVER)/driver
+	python3 contract/shared_contract.py dist/shared $(SHARED_DRIVER)/driver
 
 # blood-linux puts the Linux Blood clients of VERSION in dist/, and the Mac one
 # when this machine cannot build it. They are built

@@ -38,6 +38,9 @@ fn run(mut state: State, job: std.json.Value) -> str needs { Needs } {
         "pass" => pass(tincan.field(job, "text"))
         "flags" => flags(job)
         "flagtable" => flag_table(tincan.field(job, "text") == "install")
+        "install" => install(job)
+        "refresh" => refresh(job)
+        "public" => js(tincan.service.public_program(tincan.field(job, "path")))
         _ => "{\"error\":\"no such job\"}"
     }
 }

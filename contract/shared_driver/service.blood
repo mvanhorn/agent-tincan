@@ -1,0 +1,54 @@
+namespace driver
+
+fn install(job: std.json.Value) -> str needs { Needs } {
+    let flat = strs(job, "vars")
+    let vars: Vec<(str, str)> = []
+    for i in 0..flat.len() / 2 { vars.push((flat[2 * i].clone(), flat[2 * i + 1].clone())) }
+    let mode = (tincan.node(job, "mode").as_u64() ?? 0).to_u32()
+    let d = tincan.service.Definition { label: tincan.field(job, "label"), unit: tincan.field(job, "unit"), launchd: tincan.field(job, "launchd"), systemd: tincan.field(job, "systemd"), vars, args: strs(job, "args"), unsupported: tincan.field(job, "unsupported"), mode: if mode == 0 { 0o644 } else { mode } }
+    let t = tincan.service.Target { system: tincan.field(job, "os"), home: tincan.field(job, "home"), binary: tincan.field(job, "binary"), launcher: tincan.field(job, "launcher"), tool_dirs: strs(job, "toolDirs") }
+    let got = try { tincan.service.install(d, t)? }
+    match got { .Ok(i) => "{\"path\":${js(i.path)},\"next\":${js(i.next)}}", .Err(e) => "{\"problem\":${js(e.message)}}" }
+}
+
+/// What the stand-in for launchd knows and was asked.
+struct Fake { loaded: Vec<str>, calls: Vec<str>, fail_starts: u64 }
+
+fn let_go(move state: std.sync.Shared<std.sync.Mutex<Fake>>) { std.sync.Shared.release_mutex(move state) }
+
+layer FakeLaunchd(move state: std.sync.Shared<std.sync.Mutex<Fake>>): tincan.service.Launchd {
+    defer let_go(move state)
+    fn loaded(label: str) -> bool { std.sync.Shared.with_mutex(state, { mut f => f.loaded.contains(label) }) }
+    fn program(label: str) -> str { "" }
+    fn bootout(label: str) fails { tincan.service.Failed } {
+        std.sync.Shared.with_mutex(state, { mut f =>
+            f.calls.push("bootout $label")
+            let left: Vec<str> = []
+            for l in f.loaded { if l != label { left.push(l.clone()) } }
+            f.loaded = left
+        })
+    }
+    fn bootstrap(path: str) fails { tincan.service.Failed } {
+        let name = tincan.base_name(path)
+        let label = name[0..name.len() - 6].clone()
+        let up = std.sync.Shared.with_mutex(state, { mut f =>
+            f.calls.push("bootstrap $label")
+            if f.fail_starts > 0 { f.fail_starts -= 1; false } else { f.loaded.push(label.clone()); true }
+        })
+        if !up { fail tincan.service.Failed { message: "Bootstrap failed: 5: Input/output error" } }
+    }
+    fn pause() {}
+}
+
+fn refresh(job: std.json.Value) -> str needs { Needs } {
+    let state = std.sync.Shared.new_mutex(Fake { loaded: strs(job, "loaded"), calls: [], fail_starts: tincan.node(job, "fail").as_u64() ?? 0 })
+    let r = tincan.service.Refresh { home: tincan.field(job, "home"), program: tincan.field(job, "program"), launcher: tincan.field(job, "launcher"), restart: tincan.node(job, "restart").as_bool() ?? false, own: tincan.field(job, "own") }
+    let said = ""
+    let failed = false
+    provide { FakeLaunchd(std.sync.Shared.share(state)) } {
+        for o in tincan.service.refresh(r) { said = "$said${o.label}: ${o.said}\n"; if o.failed { failed = true } }
+    }
+    let calls = std.sync.Shared.with_mutex(state, { mut f => f.calls.clone() })
+    std.sync.Shared.release_mutex(move state)
+    "{\"said\":${js(said)},\"calls\":${std.json.encode(calls)},\"failed\":$failed}"
+}

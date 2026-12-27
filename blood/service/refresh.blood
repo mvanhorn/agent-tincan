@@ -1,0 +1,319 @@
+namespace tincan.service
+
+// Moving the services of this Mac onto, or off, the launcher in Agent
+// Tincan.app, with every other setting of theirs kept.
+
+const PLUTIL: str = "/usr/bin/plutil"
+const OUR_LABELS: str = "com.agenttincan."
+const NOTES: str = "com.agenttincan.notes"
+
+/// What refresh needs of launchd, for the user's own services.
+pub service Launchd {
+    fn loaded(label: str) -> bool
+    /// The program launchd runs for a loaded service, "" when it is not loaded.
+    fn program(label: str) -> str
+    fn bootout(label: str) fails { Failed }
+    fn bootstrap(path: str) fails { Failed }
+    /// Waits a second, for launchd to finish.
+    fn pause()
+}
+
+/// The real one.
+pub layer Launchctl: Launchd needs { std.sys.Clock, std.sys.Process } {
+    fn loaded(label: str) -> bool { (try launchctl(["print", job_name(label)])) is .Ok(_) }
+    fn program(label: str) -> str {
+        let said = launchctl(["print", job_name(label)]) catch { _ => return "" }
+        for line in said.split("\n") {
+            let l = tincan.trim_space(line)
+            if l.starts_with("program = ") { return tincan.trim_space(l["program = ".len()..]) }
+        }
+        ""
+    }
+    fn bootout(label: str) fails { Failed } { launchctl(["bootout", job_name(label)])?; () }
+    fn bootstrap(path: str) fails { Failed } { launchctl(["bootstrap", "gui/${std.os.current_euid() ?? 0}", path.clone()])?; () }
+    fn pause() { std.sys.Clock.sleep(std.time.millis(1000)) }
+}
+
+fn job_name(label: str) -> str { "gui/${std.os.current_euid() ?? 0}/$label" }
+
+fn launchctl(args: Vec<str>) -> str needs { std.sys.Process } fails { Failed } { run("/bin/launchctl", args)? }
+
+/// What a program wrote, or how it failed as Go words it.
+fn run(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Failed } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let out = std.sys.Process.run_status(cmd) catch { e => fail failed("${tincan.os_reason(e)}: ") }
+    match out.status {
+        .Code { code: 0 } => out.stdout.clone(),
+        .Code { code } => fail failed("exit status $code: ${tincan.trim_space("${out.stdout}${out.stderr}")}"),
+        _ => fail failed("killed: "),
+    }
+}
+
+/// What a launchd plist runs. With a launcher in front, `target` is the program
+/// that the launcher runs, and `args` are that program's.
+pub struct Job { pub target: str, pub args: Vec<str>, pub launcher: str, by_key: bool }
+
+/// Whether this is the notes service, by its label or by what it runs. It never
+/// goes through the launcher: macOS could then let every service that does read
+/// the folders that only notes may.
+pub fn Job.is_notes(j: Job, label: str) -> bool { label == NOTES || j.args.len() > 0 && j.args[0] == "notes" }
+
+fn Job.runs(j: Job, program: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.resolve(j.target) ?? "") == program }
+
+fn job_of(plist: std.json.Value) -> Option<Job> {
+    let words = texts(plist, "ProgramArguments") ?? []
+    let j = Job { target: "", args: [], launcher: "", by_key: false }
+    if tincan.node(plist, "Program") is .Str { value } { j.target = value.clone(); j.by_key = true } else if words.len() > 0 { j.target = words[0].clone() } else { return .None }
+    // With Program, the first argument is only the name it is given.
+    for i in 1..words.len() { j.args.push(words[i].clone()) }
+    if tincan.base_name(j.target) == "agent-tincan" && tincan.parent_dir(j.target).ends_with("Agent Tincan.app/Contents/MacOS") && j.args.len() > 0 {
+        j.launcher = j.target.clone()
+        j.target = j.args[0].clone()
+        j.args = j.args[1..].to_vec()
+    }
+    .Some(j)
+}
+
+/// The strings of a list, or none when it is no list of only strings.
+fn texts(v: std.json.Value, key: str) -> Option<Vec<str>> {
+    let list = tincan.node(v, key)
+    if !(list is .List { .. }) { return .None }
+    let out: Vec<str> = []
+    for i in 0..list.len() { out.push((list.at_view(i)?).as_str()?) }
+    .Some(out)
+}
+
+fn read_plist(path: str) -> std.json.Value needs { std.sys.Process } fails { Failed } {
+    let text = run(PLUTIL, ["-convert", "json", "-o", "-", path.clone()]) catch { e => fail failed(e.message[0..e.message.find(": ") ?? e.message.len()].clone()) }
+    let v = std.json.Value.parse(text) catch { _ => fail failed("not a property list") }
+    if v.is_object() { v } else { fail failed("not a property list of names and values") }
+}
+
+/// A tincan service of this user. `job` is none when its plist cannot be read or
+/// names no program.
+pub struct Agent { pub path: str, pub label: str, pub readable: bool, pub job: Option<Job>, pub ours: bool }
+
+/// The launchd services of the user at `home` that are tincan's: those with its
+/// labels, and any other whose program is `program`, such as a relay's that was
+/// written by hand. `ours` tells whether the service runs `program`, a path
+/// without links in it. Copies of a plist and other software's are left out.
+pub fn agents(home: str, program: str) -> Vec<Agent> needs { std.sys.Fs, std.sys.Process } {
+    let dir = "$home/Library/LaunchAgents"
+    let out: Vec<Agent> = []
+    let named: Vec<Agent> = []
+    let other: Vec<Agent> = []
+    for entry in std.sys.Fs.list(dir) catch { _ => return [] } {
+        if !entry.name.ends_with(".plist") { continue }
+        let path = "$dir/${entry.name}"
+        let file = file_label(path)
+        if entry.name.starts_with(OUR_LABELS) {
+            let plist = try { read_plist(path)? }
+            let job: Option<Job> = if plist is .Ok(p) { job_of(p) } else { .None }
+            let ours = if job is .Some(j) { j.runs(program) } else { false }
+            out.push(Agent { path, label: file, readable: plist is .Ok(_), job, ours })
+            continue
+        }
+        if entry.name.starts_with(".") || !plain_file(path) { continue }
+        let plist = read_plist(path) catch { _ => continue }
+        let label = tincan.field(plist, "Label")
+        if label == "" || label.starts_with(OUR_LABELS) { continue }
+        let Some(j) = job_of(plist) else { continue }
+        if !j.runs(program) { continue }
+        // A file with its label's name is the service. "x copy.plist" is not.
+        let own = file == label
+        let a = Agent { path, label, readable: true, job: .Some(j), ours: true }
+        if own { named.push(a) } else { other.push(a) }
+    }
+    for more in [named, other] {
+        for a in more {
+            let known = false
+            for b in out { if b.label == a.label { known = true } }
+            if !known { out.push(a.clone()) }
+        }
+    }
+    out
+}
+
+fn file_label(path: str) -> str { let n = tincan.base_name(path); n[0..n.len() - ".plist".len()].clone() }
+
+fn plain_file(path: str) -> bool needs { std.sys.Fs } { let s = std.sys.Fs.stat(path) catch { _ => return false }; s.kind == .File }
+
+/// What to refresh.
+pub struct Refresh {
+    pub home: str,
+    /// The tincan program, without links in its path. Services that run another
+    /// are left alone.
+    pub program: str,
+    /// The installed launcher, which must accept `program`, or "" to take
+    /// services off the launcher again.
+    pub launcher: str,
+    /// Also restart the services whose plist needs no change, so that they run
+    /// a program that was just replaced.
+    pub restart: bool = false,
+    /// The service this runs under, from XPC_SERVICE_NAME. It is never restarted.
+    pub own: str = "",
+}
+
+/// What became of one service, in words for the user.
+pub struct Outcome { pub label: str, pub said: str, pub failed: bool }
+
+/// Brings every tincan service of a Mac's user to the wanted form and restarts
+/// those that are loaded and changed. A plist is edited in place, so all its
+/// other settings stay. When a changed service does not start again, it gets its
+/// old plist back.
+pub fn refresh(r: Refresh) -> Vec<Outcome> needs { Launchd, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let out: Vec<Outcome> = []
+    for a in agents(r.home, r.program) {
+        let label = file_label(a.path)
+        let done = try { refresh_one(r, a.path, label)? }
+        match done { .Ok(said) => out.push(Outcome { label, said, failed: false }), .Err(e) => out.push(Outcome { label, said: e.message.clone(), failed: true }) }
+    }
+    out
+}
+
+fn refresh_one(r: Refresh, path: str, file: str) -> str needs { Launchd, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Failed } {
+    let there = std.sys.Fs.stat(path) catch { e => fail failed("cannot look at $path: ${tincan.os_reason(e)}") }
+    if there.kind != .File { return "skipped (not a regular file)" }
+    let mode = there.mode.to_u32() & 0o777
+    let plist = read_plist(path) catch { e => fail failed("read failed: ${e.message}") }
+    let label = tincan.field(plist, "Label")
+    if label != file && (label == "" || file.starts_with(OUR_LABELS)) { return "skipped (its Label ${tincan.quote(label)} does not match the file name)" }
+    if has(plist, "BundleProgram") { return "skipped (uses BundleProgram)" }
+    let Some(j) = job_of(plist) else { return "skipped (no program)" }
+    if !j.runs(r.program) { return "skipped (runs ${j.target}, not this tincan ${r.program})" }
+    let back = r.launcher == ""
+    if j.is_notes(label) && !back { return unchanged(r, label, path, "skipped (the notes service keeps running tincan directly so its Files and Folders grant stays its own)")? }
+    if back && j.launcher == "" { return unchanged(r, label, path, "already current")? }
+    let before = std.sys.Fs.read(path) catch { e => fail failed("cannot read $path: ${tincan.os_reason(e)}") }
+    let saved = "${r.home}/Library/Application Support/tincan/launchagent-originals/$label.plist"
+    if back {
+        // The plist as it was, when nobody edited it since.
+        if original(saved, plist, j.launcher) is .Some(bytes) {
+            write(path, bytes, mode)?
+            std.sys.Fs.remove(saved) catch { _ => {} }
+            return restarted(r, label, path, mode, before, "restored")?
+        }
+    }
+    let ids = texts(plist, "AssociatedBundleIdentifiers") ?? []
+    let want_ids: Vec<str> = []
+    for id in ids { if id != APP_ID { want_ids.push(id.clone()) } }
+    let want: Vec<str> = []
+    if !back { want.push(r.launcher.clone()); want_ids.push(APP_ID.clone()) }
+    want.push(j.target.clone())
+    for a in j.args { want.push(a.clone()) }
+    if !j.by_key && (texts(plist, "ProgramArguments") ?? []) == want && ids == want_ids { return unchanged(r, label, path, "already current")? }
+    if !back && j.launcher == "" {
+        let kept = try { make_folders(tincan.parent_dir(saved), 0o700)?; write(saved, before, 0o600)? }
+        if kept is .Err(e) { fail failed("save the original plist: ${e.message}") }
+    }
+    edit(path, before, mode, want, j.by_key, want_ids) catch { e => fail failed("update failed: ${e.message}") }
+    if back { std.sys.Fs.remove(saved) catch { _ => {} } }
+    restarted(r, label, path, mode, before, "updated")?
+}
+
+fn has(plist: std.json.Value, key: str) -> bool { plist.get_view(key) is .Some(_) }
+
+fn write(path: str, data: [u8], mode: u32) needs { std.os.Libc, std.sys.Fs } fails { Failed } {
+    tincan.replace_file(path, data, mode) catch { e => fail failed("cannot write $path: ${tincan.os_reason(e)}") }
+}
+
+/// Restarts a loaded service after its plist changed, or puts `before` back.
+fn restarted(r: Refresh, label: str, path: str, mode: u32, before: [u8], said: str) -> str needs { Launchd, std.os.Libc, std.sys.Fs } fails { Failed } {
+    if !Launchd.loaded(label) { return said.clone() }
+    if label == r.own { return "$said; takes effect at next restart (refresh is running under this service)" }
+    let done = try { restart(label, path)? }
+    let .Err(e) = done else { return "$said, restarted" }
+    let note = " and reloaded it"
+    let put = try { write(path, before, mode)? }
+    if put is .Err(p) { note = ", but writing it back failed: ${p.message}" }
+    else if !Launchd.loaded(label) {
+        let up = try { Launchd.bootstrap(path)? }
+        if up is .Err(b) { note = ", but loading it failed: ${b.message}" }
+    }
+    fail failed("restart failed (${e.message}); restored the original plist$note")
+}
+
+/// The answer for a service whose plist stays, restarted when that was asked.
+fn unchanged(r: Refresh, label: str, path: str, said: str) -> str needs { Launchd } fails { Failed } {
+    if !r.restart || label == r.own || !Launchd.loaded(label) { return said.clone() }
+    restart(label, path) catch { e => fail failed("$said, but the restart failed: ${e.message}") }
+    "$said, restarted"
+}
+
+/// Stops and starts a service. launchd can refuse to start one while the old
+/// run is still ending, so this waits for that and tries three times.
+fn restart(label: str, path: str) needs { Launchd } fails { Failed } {
+    Launchd.bootout(label)?
+    for _ in 0..10 { if !Launchd.loaded(label) { break }; Launchd.pause() }
+    let last = failed("")
+    for _ in 0..3 {
+        let up = try { Launchd.bootstrap(path)? }
+        match up { .Ok(_) => return, .Err(e) => { last = failed(e.message) } }
+        Launchd.pause()
+    }
+    fail last
+}
+
+/// The plist saved before refresh changed it, when `now` is just what refresh
+/// made of it. A plist edited since keeps its edits.
+fn original(saved: str, now: std.json.Value, launcher: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process } {
+    let bytes = std.sys.Fs.read(saved) catch { _ => return .None }
+    let old = read_plist(saved) catch { _ => return .None }
+    let j = job_of(old)?
+    let want: Vec<str> = [launcher.clone(), j.target.clone()]
+    for a in j.args { want.push(a.clone()) }
+    let ids: Vec<str> = []
+    for id in texts(old, "AssociatedBundleIdentifiers") ?? [] { if id != APP_ID { ids.push(id.clone()) } }
+    ids.push(APP_ID.clone())
+    if texts(now, "ProgramArguments") != .Some(want) || texts(now, "AssociatedBundleIdentifiers") != .Some(ids) { return .None }
+    if same(old, now, ["Program", "ProgramArguments", "AssociatedBundleIdentifiers"]) && !has(now, "Program") { .Some(bytes) } else { .None }
+}
+
+/// Whether two values say the same, whatever the order of their names, the names
+/// in `apart` left out.
+fn same(a: std.json.Value, b: std.json.Value, apart: Vec<str>) -> bool {
+    match a {
+        .Object { keys, values } => {
+            let shared: u64 = 0
+            for i in 0..keys.len() {
+                if apart.contains(keys[i]) { continue }
+                let .Some(other) = b.get_view(keys[i]) else { return false }
+                if !same(values[i], other, []) { return false }
+                shared += 1
+            }
+            if b is .Object { keys: others, .. } { for i in 0..others.len() { if !apart.contains(others[i]) { if shared == 0 { return false }; shared -= 1 } }; shared == 0 } else { false }
+        },
+        .List { items } => {
+            if !b.is_array() || b.len() != items.len() { return false }
+            for i in 0..items.len() { let .Some(other) = b.at_view(i) else { return false }; if !same(items[i], other, []) { return false } }
+            true
+        },
+        _ => a == b,
+    }
+}
+
+/// Changes the program arguments and the app names in the plist at `path`, which
+/// holds `before`. Apple's own tool does it on a copy, so nothing else changes
+/// and launchd never sees half a file.
+fn edit(path: str, before: [u8], mode: u32, args: Vec<str>, by_key: bool, ids: Vec<str>) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { Failed } {
+    let seed = std.sys.Fs.temp_seed(path)
+    let copy = "${tincan.parent_dir(path)}/.tincan-refresh-${seed.0}-${seed.1}.plist"
+    write(copy, before, mode)?
+    let done = try {
+        let steps: Vec<Vec<str>> = [["-replace", "ProgramArguments", "-json", std.json.encode(args), copy.clone()]]
+        if by_key { steps.push(["-remove", "Program", copy.clone()]) }
+        if ids.len() > 0 { steps.push(["-replace", "AssociatedBundleIdentifiers", "-json", std.json.encode(ids), copy.clone()]) }
+        else { steps.push(["-remove", "AssociatedBundleIdentifiers", copy.clone()]) }
+        for step in steps {
+            let done = try { run(PLUTIL, step)? }
+            if done is .Err(e) { if step[0] != "-remove" || !e.message.contains("No value to remove") { fail failed("plutil ${step[0]} ${step[1]}: ${e.message}") } }
+        }
+        run(PLUTIL, ["-lint", copy.clone()]) catch { e => fail failed("edited plist is invalid: ${e.message}") }
+        std.sys.Fs.rename(copy, path) catch { e => fail failed(tincan.os_reason(e)) }
+    }
+    if done is .Err(e) {
+        std.sys.Fs.remove(copy) catch { _ => {} }
+        fail failed(e.message)
+    }
+}

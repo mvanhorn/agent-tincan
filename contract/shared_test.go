@@ -12,12 +12,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mvanhorn/agent-tincan/internal/council"
 	"github.com/mvanhorn/agent-tincan/internal/envelope"
+	"github.com/mvanhorn/agent-tincan/internal/history"
 	"github.com/mvanhorn/agent-tincan/internal/identity"
+	"github.com/mvanhorn/agent-tincan/internal/notes"
 	"github.com/mvanhorn/agent-tincan/internal/pass"
 	"github.com/mvanhorn/agent-tincan/internal/policy"
 	"github.com/mvanhorn/agent-tincan/internal/relay"
+	"github.com/mvanhorn/agent-tincan/internal/selfexe"
 	"github.com/mvanhorn/agent-tincan/internal/store"
+	"github.com/mvanhorn/agent-tincan/internal/watch"
 )
 
 // TestShared is the Go side of shared_contract.py. It answers one JSON job a
@@ -50,6 +55,13 @@ func TestShared(t *testing.T) {
 			} else {
 				reply = answer{"source": r.Source, "id": r.ID, "to": r.To}
 			}
+		case "install":
+			reply = installed(history.InstallServiceDef(history.ServiceOptions{GOOS: job.OS, Home: job.Home, Binary: job.Binary, Launcher: job.Launcher, ToolDirs: job.ToolDirs},
+				history.ServiceDef{Label: job.Label, Unit: job.Unit, Launchd: job.Launchd, Systemd: job.Systemd, Vars: job.Vars, Args: job.Args, Unsupported: job.Unsupported, Mode: job.Mode}))
+		case "public":
+			reply = selfexe.PublicOf(job.Path)
+		case "own services":
+			reply = ownServices(job)
 		case "scenario":
 			reply = policyScenario(t, job)
 		default:
@@ -70,6 +82,10 @@ type sharedJob struct {
 	Op, Do, Path, From, To, Text string
 	Chain, Contributors          []string
 	Seed                         int64
+
+	Label, Unit, Launchd, Systemd, Unsupported, OS, Home, Binary, Launcher string
+	Vars, Args, ToolDirs                                                   []string
+	Mode                                                                   os.FileMode
 }
 
 // sharedSide is what the jobs of one policy case share.
@@ -79,6 +95,26 @@ type sharedSide struct {
 }
 
 type answer map[string]any
+
+func installed(r history.ServiceResult, err error) answer {
+	if err != nil {
+		return answer{"problem": err.Error()}
+	}
+	return answer{"path": r.Path, "next": r.Next}
+}
+
+// ownServices writes the Go program's own services for job.OS into job.Home.
+func ownServices(job sharedJob) []answer {
+	o := history.ServiceOptions{GOOS: job.OS, Home: job.Home, Binary: job.Binary}
+	return []answer{
+		installed(history.InstallService(o)),
+		installed(pass.InstallService(o)),
+		installed(council.InstallService(o)),
+		installed(history.InstallWebService("grok", o)),
+		installed(notes.InstallService(notes.ServiceOptions{ServiceOptions: o, LibraryRoot: job.Home + "/My Notes & <more>"})),
+		installed(watch.InstallService(watch.ServiceOptions{ServiceOptions: o, Config: job.Home + "/c.json", AlertCmd: `say "it's $5 & 100% <down>\\"`, After: time.Minute, Every: time.Second})),
+	}
+}
 
 func problem(err error) string {
 	if err == nil {

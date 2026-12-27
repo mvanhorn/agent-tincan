@@ -1,17 +1,19 @@
 """Compares the Blood helpers several areas use with the Go program's packages.
 
-Usage: shared_contract.py GO_TEST GO_TINCAN BLOOD_DRIVER    make shared-contract builds all three
+Usage: shared_contract.py GO_FOLDER BLOOD_DRIVER    make shared-contract builds both
 
-GO_TEST is TestShared in shared_test.go, GO_TINCAN the Go program and
-BLOOD_DRIVER is shared_driver/ here. The first and the last answer the same JSON jobs, one a line. No job reaches a service manager, a
-relay or the network outside loopback.
+GO_FOLDER holds go.test (TestShared in shared_test.go), services.test
+(TestServicesShared in internal/cli) and tincan, the Go program. BLOOD_DRIVER is
+shared_driver/ here. The tests and the driver answer the same JSON jobs, one a
+line. No job reaches a service manager, a relay or the network outside loopback.
 """
 import atexit, concurrent.futures, json, os, plistlib, random, re, shutil, subprocess, sys, tempfile
 
 tempfile.tempdir = os.environ["TMPDIR"] = os.path.realpath(tempfile.mkdtemp(prefix="tincan-contract-"))
 atexit.register(shutil.rmtree, tempfile.tempdir, ignore_errors=True)
 
-go, tincan, blood = map(os.path.abspath, sys.argv[1:4])
+go, services, tincan = (os.path.abspath(os.path.join(sys.argv[1], f)) for f in ["go.test", "services.test", "tincan"])
+blood = os.path.abspath(sys.argv[2])
 HOME = os.path.join(tempfile.tempdir, "home")
 os.mkdir(HOME)
 ENV = {"HOME": HOME, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": tempfile.tempdir, "TINCAN_SHARED": "1"}
@@ -26,13 +28,13 @@ def check(name, ok, detail=""):
         if failures <= 40: print(f"FAIL {name}: {str(detail)[:1500]}")
 
 
-def ask(who, jobs):
-    "The answers of one of the two programs to jobs."
-    args = [go, "-test.run", "^TestShared$"] if who == "go" else [blood]
-    p = subprocess.run(args, input="".join(json.dumps(j) + "\n" for j in jobs).encode(), cwd=tempfile.tempdir, env=ENV, capture_output=True, timeout=900)
+def ask(who, jobs, **env):
+    "The answers of one of the programs to jobs."
+    args = {"go": [go, "-test.run", "^TestShared$"], "services": [services, "-test.run", "^TestServicesShared$"], "blood": [blood]}[who]
+    p = subprocess.run(args, input="".join(json.dumps(j) + "\n" for j in jobs).encode(), cwd=tempfile.tempdir, env={**ENV, **env}, capture_output=True, timeout=900)
     assert p.returncode == 0, (who, p.stdout[-2000:], p.stderr[-2000:])
     lines = p.stdout.decode().split("\n")[:-1]
-    out = [json.loads(l[7:]) for l in lines if l.startswith("answer ")] if who == "go" else [json.loads(l) for l in lines]
+    out = [json.loads(l[7:]) for l in lines if l.startswith("answer ")] if who != "blood" else [json.loads(l) for l in lines]
     assert len(out) == len(jobs), (who, len(out), len(jobs))
     return out
 
@@ -246,12 +248,9 @@ def service_file(home):
 
 def service_words(path):
     "The arguments of a service file after `tincan relay`."
-    if sys.platform == "darwin":
-        with open(path, "rb") as f: words = plistlib.load(f)["ProgramArguments"]
-        return words[words.index("relay") + 1:]
-    with open(path) as f: line = next(l for l in f if l.startswith("ExecStart="))
-    words = re.findall(r'"((?:[^"\\]|\\.)*)"', line[len("ExecStart="):])[1:]
-    return [re.sub(r"\\(.)", r"\1", w).replace("%%", "%").replace("$$", "$") for w in words]
+    if sys.platform != "darwin": return unit_words(path)[1:]
+    with open(path, "rb") as f: words = plistlib.load(f)["ProgramArguments"]
+    return words[words.index("relay") + 1:]
 
 
 def go_flags(args):
@@ -304,7 +303,220 @@ def flags():
     compare("flags", jobs, a, b)
 
 
-for case in sys.argv[4:] or ["policies", "rules", "passes", "flags"]:
+# Service files.
+
+PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__TINCAN_BINARY__</string>
+    <string>serve</string>
+    <string>__CONFIG__</string>
+    __ARGS__
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>__PATH__</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/x.log</string>
+</dict>
+</plist>
+"""
+UNIT = """[Service]
+ExecStart="__TINCAN_BINARY__" "serve" "__CONFIG__"__ARGS__
+Environment="PATH=__PATH__"
+Restart=always
+"""
+
+
+def tree(home):
+    "Every file and link under home, with what is in it and its mode."
+    out = {}
+    for folder, dirs, files in os.walk(home):
+        for n in dirs + files:
+            p = os.path.join(folder, n); s = os.lstat(p)
+            out[os.path.relpath(p, home)] = (oct(s.st_mode), os.readlink(p) if os.path.islink(p) else open(p, "rb").read() if n in files else None)
+    return out
+
+
+def unit_words(path):
+    "The command of a unit whose words are all quoted, as systemd reads it."
+    with open(path) as f: line = next(l for l in f if l.startswith("ExecStart="))
+    return [re.sub(r"\\(.)", r"\1", w).replace("%%", "%").replace("$$", "$") for w in re.findall(r'"((?:[^"\\]|\\.)*)"', line[len("ExecStart="):])]
+
+
+def installs():
+    r = random.Random(5)
+    tools = os.path.join(tempfile.tempdir, "tools"); os.makedirs(f"{tools}/codex d"); os.makedirs(f"{tools}/claude"); os.makedirs(f"{tools}/plain")
+    for p, mode in [("codex d/codex", 0o755), ("claude/claude", 0o755), ("plain/codex", 0o644)]:
+        with open(f"{tools}/{p}", "w") as f: f.write("#!/bin/sh\n")
+        os.chmod(f"{tools}/{p}", mode)
+    os.mkdir(f"{tools}/plain/claude")
+    odd = ["", "a", "a b", "it's", 'say "hi"', "back\\slash", "$HOME", "$$", "100%", "%h", "<&>", "é\u2028", "\t", "\x01", "\ufffe", "\U0001f600", "__ARGS__", "__HOME__", "--flag=__PATH__", "]]>", "\\", "`x`", "# no comment"]
+    for path in [f"{tools}/plain::rel:{tools}//codex d/:{tools}/claude:/usr/bin:/bin", "/usr/bin:/bin"]:
+        jobs = []
+        for i in range(250):
+            home = os.path.join(tempfile.tempdir, "services", r.choice(["h", "h ome", "h&<%\\$", "h\u00e9"]) + str(i))
+            jobs.append({"op": "install", "os": r.choice(["darwin", "linux"]) if i % 50 else "plan9", "home": home, "binary": r.choice(["/opt/tincan", "/opt/a b/tincan", "/opt/$x&'/tincan"] * 3 + ["tincan", '/a"b', "/a%b", "/a\nb", "/a\\b"]),
+                "launcher": r.choice(["", "", "/Apps/Agent <Tincan>.app/x"]), "label": "com.example.x", "unit": "x.service", "launchd": PLIST.replace("LABEL", "com.example.x") if i % 9 else r.choice(["no array __HOME__", PLIST + "\n"]), "systemd": UNIT,
+                "vars": ["__CONFIG__", r.choice(odd)] + ["__EXTRA__", "x"] * (i % 2), "args": [r.choice(odd) for _ in range(r.randrange(4))], "toolDirs": [r.choice(["/t/one", "/t/two", "rel", "", "/a:b", "/usr/bin", "/q\"q"]) for _ in range(r.randrange(3))],
+                "unsupported": "no service here", "mode": r.choice([0, 0, 0o600])})
+        # Go writes each service first. Blood then writes over it and must leave the same file.
+        a = ask("go", jobs, PATH=path); before = tree(os.path.join(tempfile.tempdir, "services"))
+        b = ask("blood", jobs, PATH=path); after = tree(os.path.join(tempfile.tempdir, "services"))
+        compare("install", jobs, a, b)
+        check("install over Go's", before == after, [k for k in before if before[k] != after.get(k)][:5])
+        shutil.rmtree(os.path.join(tempfile.tempdir, "services"))
+        os.umask(0o002)
+        c = ask("blood", jobs, PATH=path); fresh = tree(os.path.join(tempfile.tempdir, "services"))
+        os.umask(0o022)
+        compare("install afresh", jobs, a, c)
+        for k in sorted(set(before) | set(fresh)): check("install afresh", before.get(k) == fresh.get(k), f"{k}\n  go    {before.get(k)}\n  blood {fresh.get(k)}")
+        good = 0
+        for j, x in zip(jobs, c):
+            if "path" not in x or j["launchd"].startswith("no array") or j["vars"][1] == "__ARGS__": continue
+            # Each file must mean what was asked, as the system reads it.
+            want = [j["binary"], "serve", j["vars"][1], *j["args"]]
+            if j["os"] == "darwin":
+                want = [j["launcher"]] * bool(j["launcher"]) + [re.sub("[\x01\ufffe]", "\ufffd", w) for w in want]
+                with open(x["path"], "rb") as f: p = plistlib.load(f)
+                check("plist", p["ProgramArguments"] == want and p.get("AssociatedBundleIdentifiers", []) == ["com.agenttincan.app"] * bool(j["launcher"]), (want, p))
+            else:
+                # The caller itself doubles a $ in vars, so only args can hold one.
+                want[2] = want[2].replace("$$", "$")
+                check("unit", unit_words(x["path"]) == want, (want, unit_words(x["path"])))
+            good += 1
+        check("install", good > 130, f"only {good} services were written")
+        shutil.rmtree(os.path.join(tempfile.tempdir, "services"))
+    print(f"installs: {len(jobs) * 2} services")
+
+    # Which program a service names: tincan, never the tincan-go beside it.
+    d = os.path.join(tempfile.tempdir, "own")
+    for f in ["both/tincan", "both/tincan-go", "alone/tincan-go", "folder/tincan-go", "folder/tincan/x", "linked/tincan-go", "dangling/tincan-go"]:
+        os.makedirs(os.path.dirname(f"{d}/{f}"), exist_ok=True); open(f"{d}/{f}", "w").close()
+    os.symlink("../both/tincan", f"{d}/linked/tincan"); os.symlink("none", f"{d}/dangling/tincan"); os.symlink("both/tincan-go", f"{d}/tincan"); os.symlink("both/tincan", f"{d}/tincan-go")
+    jobs = [{"op": "public", "path": f"{d}/{f}"} for f in ["both/tincan", "both/tincan-go", "alone/tincan-go", "folder/tincan-go", "linked/tincan-go", "dangling/tincan-go", "tincan", "tincan-go", "none"]]
+    a, b = ask("go", jobs), ask("blood", jobs)
+    for j, x, y in zip(jobs, a, b): check("own program", x == y, (j, x, y))
+    check("own program", b[1] == b[6] == os.path.realpath(d) + "/both/tincan", b)
+
+
+# `tincan services refresh`, with a stand-in for launchd.
+
+def refreshes():
+    if sys.platform != "darwin": print("refreshes: not run, only macOS has launchd and plutil"); return
+    r = random.Random(9)
+    root = os.path.join(tempfile.tempdir, "refresh"); counts = {}
+
+    def fixture(home):
+        agents = f"{home}/Library/LaunchAgents"; os.makedirs(agents); os.makedirs(f"{home}/bin")
+        for n in ["tincan", "tincan-go", "other"]:
+            with open(f"{home}/bin/{n}", "w") as f: f.write("#!/bin/sh\n")
+            os.chmod(f"{home}/bin/{n}", 0o755)
+        os.symlink("tincan", f"{home}/bin/linked")
+        app = f"{home}/Applications/Agent Tincan.app/Contents/MacOS/agent-tincan"
+        def one(label, name=None):
+            prog = r.choice([f"{home}/bin/tincan"] * 6 + [f"{home}/bin/linked", f"{home}/bin/other", f"{home}/bin/none", "/bin/echo", ""])
+            args = [prog, *r.choice([["history", "serve"], ["relay", "--admin=a & b", "--x=é\"'"], [], ["notes", "serve"], ["web"]])]
+            p = {"Label": label, "ProgramArguments": args, "KeepAlive": r.choice([True, {"SuccessfulExit": False}]), "EnvironmentVariables": {"PATH": "/usr/bin", "TINCAN_CONFIG": "/a b/<c>.json"}, "ThrottleInterval": 10}
+            n = r.random()
+            if n < .2: args.insert(0, r.choice([app, "/old/Agent Tincan.app/Contents/MacOS/agent-tincan", "/x/agent-tincan"]))
+            elif n < .3: p["Program"] = args[0]; args[0] = "tincan"
+            elif n < .33: p["BundleProgram"] = "x"
+            elif n < .36: del p["ProgramArguments"]
+            elif n < .38: p["ProgramArguments"] = r.choice(["x", [1], [prog, 2], []])
+            elif n < .4: p["StartDate"] = __import__("datetime").datetime(2026, 1, 1)
+            elif n < .43: del p["Label"]
+            elif n < .46: p["Label"] = "com.agenttincan.elsewhere"
+            if r.random() < .25: p["AssociatedBundleIdentifiers"] = r.choice([["com.agenttincan.app"], ["com.example.a"], ["com.agenttincan.app", "com.example.a"], [], "com.agenttincan.app"])
+            path = f"{agents}/{name or label}.plist"
+            with open(path, "wb") as f:
+                if r.random() < .05: f.write(b"<plist>" if r.random() < .5 else plistlib.dumps([1]))
+                else: plistlib.dump(p, f, fmt=r.choice([plistlib.FMT_XML, plistlib.FMT_XML, plistlib.FMT_BINARY]), sort_keys=r.random() < .5)
+            os.chmod(path, r.choice([0o644, 0o644, 0o600]))
+        for l in r.sample(["history", "relay", "web.dots", "notes", "pass", "council"], r.randrange(1, 5)): one("com.agenttincan." + l)
+        for l in r.sample(["com.example.relay", "my relay", "net.other"], r.randrange(3)):
+            one(l)
+            if r.random() < .4: one(l, l + " copy")
+            if r.random() < .3: one(l, "." + l)
+        if r.random() < .2: one("com.example.moved", "a-name")
+        if r.random() < .1: os.symlink(f"{home}/bin/other", f"{agents}/com.agenttincan.link.plist")
+        if r.random() < .1: os.symlink("none", f"{agents}/other.plist")
+        if r.random() < .1: os.mkdir(f"{agents}/com.agenttincan.dir.plist")
+        return app
+
+    for n in range(60):
+        homes = {}
+        state = r.getstate()
+        steps = None
+        for who in ["services", "blood"]:
+            # Both work at the same path, since plists hold it.
+            shutil.rmtree(root, ignore_errors=True); home = os.path.join(root, "u s&r"); os.makedirs(home)
+            r.setstate(state); app = fixture(home)
+            labels = sorted({os.path.basename(p)[:-6] for p in os.listdir(f"{home}/Library/LaunchAgents")})
+            seen = []
+            for i in range(4):
+                job = {"op": "refresh", "home": home, "program": os.path.realpath(f"{home}/bin/tincan"), "launcher": r.choice([app, app, app.replace("Applications", "Moved"), ""]) if i else r.choice([app] * 4 + [""]), "restart": r.random() < .4,
+                       "own": r.choice(labels) if r.random() < .3 else "", "loaded": [l for l in labels if r.random() < .7], "fail": r.choice([0] * 5 + [1, 2, 3, 4, 6, 7, 20])}
+                got = ask(who, [job])[0]
+                # plutil writes the names of a binary plist in any order.
+                kept = {k: (m, plistlib.loads(v)) if isinstance(v, bytes) and v.startswith(b"bplist") else (m, v) for k, (m, v) in tree(home).items()}
+                seen.append((job, got, kept))
+                if r.random() < .3:
+                    # Someone edits a plist between two runs.
+                    for p in sorted(os.listdir(f"{home}/Library/LaunchAgents"))[:2]:
+                        p = f"{home}/Library/LaunchAgents/{p}"
+                        if os.path.isfile(p) and not os.path.islink(p): subprocess.run(["/usr/bin/plutil", "-replace", "ThrottleInterval", "-integer", "30", p], capture_output=True)
+            homes[who] = seen
+        for (job, a, x), (_, b, y) in zip(homes["services"], homes["blood"]):
+            # Blood's words for a plist that is no dictionary, see contract/differences/setup.md.
+            a["said"] = a["said"].replace("json: cannot unmarshal array into Go value of type map[string]interface {}", "not a property list of names and values")
+            check("refresh", a == b, f"{job}\n  go    {a}\n  blood {b}")
+            check("refresh files", x == y, [(k, x.get(k), y.get(k)) for k in sorted(set(x) | set(y)) if x.get(k) != y.get(k)][:2])
+            for l in a["said"].split("\n")[:-1]:
+                what = re.sub(r"\(.*", "", l.split(": ", 1)[1]).strip(); counts[what] = counts.get(what, 0) + 1
+    print("refreshes:", ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    for k in ["updated", "updated, restarted", "restored", "restored, restarted", "already current", "already current, restarted", "restart failed", "skipped"]: check("refresh", counts.get(k, 0) >= 5, f"no run said: {k}")
+
+
+def starts():
+    """The Go program's own services, refreshed by Blood, keep their settings and run.
+    A script stands in for tincan and one for the app's launcher: what the service
+    file says is run as the system would, and the script writes down how."""
+    home = os.path.join(tempfile.tempdir, "starts"); bin = f"{home}/bin/tincan"; app = f"{home}/Applications/Agent Tincan.app/Contents/MacOS/agent-tincan"
+    for p, does in [(bin, f"printf '%s\\0' \"$@\" >'{home}/ran'; printf '%s' \"$PATH\" >'{home}/path'"), (app, 'exec "$@"')]:
+        os.makedirs(os.path.dirname(p)); open(p, "w").write(f"#!/bin/sh\n{does}\n"); os.chmod(p, 0o755)
+    def run(argv, env):
+        subprocess.run(argv, env=env, check=True, cwd="/", timeout=30)
+        with open(f"{home}/ran") as f, open(f"{home}/path") as g: return f.read().split("\0")[:-1], g.read()
+    count = 0
+    if sys.platform == "darwin":
+        [wrote] = ask("go", [{"op": "own services", "os": "darwin", "home": home, "binary": bin}])
+        subprocess.run([tincan, "relay", "install", "--binary", bin, "--admin", 'a,"b,c"', "--state-dir", "/s t&/x"], env={**ENV, "HOME": home}, check=True, capture_output=True, timeout=60)
+        paths = [w["path"] for w in wrote] + [service_file(home)]
+        read = lambda: [plistlib.load(open(p, "rb")) for p in paths]
+        plain = read(); first = tree(home); labels = [p["Label"] for p in plain]
+        for launcher in [app, ""]:
+            [got] = ask("blood", [{"op": "refresh", "home": home, "program": bin, "launcher": launcher, "restart": True, "loaded": labels}])
+            check("services refreshed", not got["failed"] and sorted(got["calls"]) == sorted(f"{c} {l}" for l in labels for c in ["bootout", "bootstrap"]), got)
+            for old, new in zip(plain, read()):
+                wrapped = bool(launcher) and "notes" not in old["Label"]
+                check("service keeps its settings", new == {**old, **({"ProgramArguments": [app, *old["ProgramArguments"]], "AssociatedBundleIdentifiers": ["com.agenttincan.app"]} if wrapped else {})}, (old, new))
+                ran = run(new["ProgramArguments"], new["EnvironmentVariables"])
+                check("service starts", ran == (old["ProgramArguments"][1:], old["EnvironmentVariables"]["PATH"]), (old, ran)); count += 1
+        last = {k: v for k, v in tree(home).items() if k in first and k not in ("ran", "path")}
+        check("services taken back", last == first, "a plist is not as Go wrote it")
+    # systemd has no such step: installing again is the refresh, checked for every kind of value in installs.
+    print(f"starts: {count} services started")
+
+
+for case in sys.argv[3:] or ["policies", "rules", "passes", "flags", "installs", "refreshes", "starts"]:
     globals()[case]()
 print(f"shared: {checks} checks, {failures} failed")
 sys.exit(failures > 0)
