@@ -163,6 +163,7 @@
   "background": {
     "cli.runRelay": 5,
     "cli.shutdown": 1,
+    "relay.OpenRecording": 1,
     "relay.Server.Run": 1,
     "relay.Server.SetPusher": 1,
     "relay.Server.pushLoop": 1,
