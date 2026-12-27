@@ -168,22 +168,23 @@ func ownServices(job sharedJob) []answer {
 	}
 }
 
-func problem(err error) string {
-	if err == nil {
-		return ""
-	}
-	return err.Error()
-}
-
 // problems is every message Go may give for the file at path. It checks the
 // targets in the order of a map, so several mistakes can show in any order.
 func problems(path string, err error) []string {
+	return everyProblem(err, func() error {
+		_, err := policy.InspectApprovalFile(path)
+		return err
+	})
+}
+
+// everyProblem is err and what else try gives when asked again and again.
+func everyProblem(err error, try func() error) []string {
 	if err == nil {
 		return []string{""}
 	}
 	out := []string{err.Error()}
 	for range 60 {
-		if _, err := policy.InspectApprovalFile(path); err != nil && !slices.Contains(out, err.Error()) {
+		if err := try(); err != nil && !slices.Contains(out, err.Error()) {
 			out = append(out, err.Error())
 		}
 	}
@@ -226,13 +227,17 @@ func (s *sharedSide) policy(job sharedJob) answer {
 	case "notify":
 		return answer{"notify": s.approval.NotifyDestination()}
 	case "set":
-		err := policy.New(nil, policy.Config{Approval: s.approval}).SetNotifyDestination(job.To)
+		set := func() error {
+			return policy.New(nil, policy.Config{Approval: s.approval}).SetNotifyDestination(job.To)
+		}
+		// A refused change leaves the file as it is, so it can be asked again.
+		said := everyProblem(set(), set)
 		raw, _ := os.ReadFile(job.Path)
 		mode := os.FileMode(0)
 		if info, err := os.Lstat(job.Path); err == nil {
 			mode = info.Mode().Perm()
 		}
-		return answer{"problem": problem(err), "file": hex.EncodeToString(raw), "mode": mode}
+		return answer{"problem": said, "file": hex.EncodeToString(raw), "mode": mode}
 	}
 	panic("no such policy job " + job.Do)
 }
