@@ -43,9 +43,11 @@ fn send_bytes(method: str, url: str, headers: Vec<(str, str)>, move body: Vec<u8
         let r = http.Client.execute(req) catch { e => fail unheard(method, url, why_unheard(url, e)) }
         Heard { status: r.status, kind: r.header("Content-Type") ?? "", location: r.header("Location") ?? "", body: r.body.clone() }
     }
-    if [301u16, 302, 303, 307, 308].to_vec().contains(heard.status) && heard.location != "" { fail unheard(method, heard.location, "redirects are not allowed on T3 MCP requests") }
+    if redirects(heard.status) && heard.location != "" { fail unheard(method, heard.location, "redirects are not allowed on T3 MCP requests") }
     heard
 }
+
+fn redirects(status: u16) -> bool { [301u16, 302, 303, 307, 308].to_vec().contains(status) }
 
 fn request(method: str, url: str, headers: Vec<(str, str)>, move body: Vec<u8>, timeout: http.ClientTimeout) -> http.ClientRequest fails { Trouble } {
     let req = (if method == "GET" { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_bytes_body(move body) }).with_timeout(timeout)

@@ -24,6 +24,8 @@ def scrub(s, home):
     s = re.sub(r"(127\.0\.0\.1|localhost):\d+", r"<\1>", s)
     # Only Go says what its JSON library stumbled on.
     s = re.sub(r"unexpected end of JSON input|invalid character '.+?' (looking for beginning of|after|in) [a-z :]+( ?\(expecting '.'\))?", "it is not valid JSON", s)
+    s = re.sub(r'json: cannot unmarshal[^\n]*?(?=",?\n|\n|$)', "it is not valid JSON", s)
+    s = re.sub(r'(unreachable as \S+: )(Get .*?connection refused|the relay cannot be reached)', r"\1no way there", s)
     s = re.sub(r"\b(REPLY|TASK) [A-Z2-7]{16}\b", r"\1 <mark>", s)
     s = re.sub(r"\b\d\d:\d\d\b", "<clock>", s)
     return re.sub(r"\b(just now|\d+s( ago)?)", "<age>", s)
@@ -141,8 +143,14 @@ class T3:
         said = self.say.get(name if method == "tools/call" else method, {})
         if callable(said): said = said(p.get("arguments", p))
         if isinstance(said, tuple): return h.answer(*said[:3], **(said[3] if len(said) > 3 else {}))
+        if isinstance(said, list): return self.stream(h, said)
         if method == "tools/call" and not (isinstance(said, dict) and ("content" in said or "structuredContent" in said or "isError" in said)): said = {"structuredContent": said, "content": [{"type": "text", "text": json.dumps(said)}]}
         h.answer(200, {"jsonrpc": "2.0", "id": q["id"], "result": said})
+
+    def stream(self, h, items):
+        "Server-sent events: text as it is, and the rest as notifications of [method, params]."
+        h.close_connection = True; h.send_response(200); h.send_header("Content-Type", "text/event-stream; charset=utf-8"); h.send_header("Connection", "close"); h.end_headers()
+        for i in items: h.wfile.write((i if isinstance(i, str) else "data: " + json.dumps({"jsonrpc": "2.0", "method": "notifications/events/" + i[0], "params": i[1]}) + "\n\n").encode()); h.wfile.flush()
 
     def asked(self):
         "The calls since the last look, told apart from another run's by nothing but the port."
@@ -366,6 +374,82 @@ def approving(run):
     run("t3", "auth", "--no-restart", "--no-browser", "--t3-url", t3.url, code=1)
 
 
+TOML = """# mine
+model = "x" # not [a table]
+[mcp_servers.other]
+command = "a"
+[mcp_servers."agent-tincan"] # was here
+command = 'old'
+[mcp_servers.agent-tincan.env]
+TINCAN_CONFIG = "/else/\\u0061.json" # why
+[[list]]
+a = 1
+[mcp_servers.agent-tincan-two]
+TINCAN_CONFIG = '/two.json'
+
+
+"""
+
+
+def wiring(run):
+    "t3 install: the providers it gives a Tincan server, and the service it writes."
+    own = run.config(run.t3 + "/t3.json", "http://127.0.0.1:1", "t3"); t3 = run.home + "/.t3"; settings = t3 + "/userdata/settings.json"; os.makedirs(t3 + "/userdata")
+    profile = lambda id: t3 + "/userdata/providers/antigravity/" + hashlib.sha256(id.encode()).hexdigest() + "/config"
+    service = run.home + ("/Library/LaunchAgents/com.agenttincan.t3.plist" if sys.platform == "darwin" else "/.config/systemd/user/tincan-t3.service")
+    def seen():
+        for dir, _, names in sorted(os.walk(run.home)):
+            for name in sorted(names):
+                if dir != run.home + "/bin" and dir != run.t3: run.note("in", dir); run.file(dir + "/" + name)
+    def go_on(*args, **env): run("t3", "install", *args, **env); seen()
+    go_on(); go_on("--t3-url", "http://127.0.0.1:9/mcp/", "--t3-home", "~/.t3", "--default-project", "it's <mine>", "--default-provider", "claude", "--default-model", "m \"q\" & é", "--yolo", "--notify-expiry", " grokbot ", "--binary", "/opt/tin can/tincan")
+    for args in (["--runtime-mode", "no"], ["--runtime-mode", "auto", "--yolo"], ["--t3-url", "http://example.com"], ["--config", run.home + "/none.json"], ["--runtime-mode", " Edits ", "--wire-providers=false"], ["--runtime-mode", "inherit"]): go_on(*args)
+    run("t3", "install", PATH="", code=0); run.file(service)
+    for said in ("{", "[]", {"providerInstances": []}, {"providerInstances": {"a": 1}}, {"providerInstances": {"a": {"enabled": "no"}}}, {"providerInstances": None}, "null"): run.write(settings, said); go_on()
+    # Every kind of provider, with files that are missing, empty, broken and full.
+    for d in (profile("agy two"), profile("unknown"), run.home + "/claude two", run.home + "/codex two", run.home + "/.config/opencode", run.home + "/.codex", run.home + "/claude three", run.home + "/claude four"): os.makedirs(d)
+    run.write(settings, {"more": 1, "providerInstances": {"z": {"driver": " ClaudeAgent ", "displayName": "Home <&>"}, "b": {"driver": "claude", "config": {"homePath": "~/claude two"}}, "again": {"driver": "claude", "config": {"homePath": run.home + "/claude two/"}}, "off": {"driver": "codex", "enabled": False, "config": {"homePath": "/off"}},
+        "c": {"driver": "codex", "enabled": True, "config": {"homePath": " ~/codex two "}}, "agy two": {"driver": "antigravity"}, "agy one": {"driver": "Antigravity", "displayName": "One"}, "odd": {"driver": "cursor"}, "o": {"driver": "opencode"}, "broken": {"driver": "claude", "config": {"homePath": "~/claude three"}}, "list": {"driver": "claude", "config": {"homePath": "~/claude four"}}}})
+    run.write(run.home + "/.claude.json", '{"z": 1.0, "a": [1e21, 1e20, 0.000001, 1e-7, -0.0, 12345678901234567890, 1.5E+3, 100, 0.25], "é<>&\\u2028\\b": {"y": null, "x": true}, "mcpServers": {"other": {"command": "b", "args": []}}, "z": {}}', 0o644)
+    run.write(run.home + "/claude two/.claude.json", {"mcpServers": {"agent-tincan": {"command": "/a/tincan", "env": {"TINCAN_CONFIG": "/other.json"}}}}); run.write(run.home + "/claude three/.claude.json", "{"); run.write(run.home + "/claude four/.claude.json", "[]")
+    run.write(run.home + "/.codex/config.toml", TOML, 0o640); run.write(run.home + "/codex two/config.toml", ""); run.write(run.home + "/.config/opencode/opencode.json", {"mcp": {"agent-tincan": {"command": ["tincan", "mcp"], "environment": {}}}}); run.write(profile("agy two") + "/mcp_config.json", " \n")
+    run("t3", "doctor"); go_on(); run("t3", "doctor"); run("t3", "doctor", "--json"); go_on("--override-shared"); go_on("--override-shared"); run("t3", "doctor")
+    for said in ("[mcp_servers.agent-tincan]\n", "[mcp_servers.'agent-tincan']\r\nTINCAN_CONFIG=" + own + "\n", "[mcp_servers . \"my.Tincan\"]\nTINCAN_CONFIG = \"" + own + "\"\n", '[mcp_servers."agent-tincan]\n', "[mcp_servers.agent-tincan] x\n", "[mcp_servers]\nagent-tincan = 1", "\n\n[a.\"b\\\"].c\"]\nx = 1\n\n"): run.write(run.home + "/.codex/config.toml", said, 0o640); go_on()
+
+
+def checking(run):
+    "t3 doctor, with each thing it looks at good and bad."
+    auth, own, sessions = run.t3 + "/t3-auth.json", run.t3 + "/t3.json", run.home + "/.claude-swap-backup/agy/sessions"
+    def look(*args, **env): run("t3", "doctor", *args, **env); run("t3", "doctor", "--json", *args, **env)
+    look(); os.makedirs(run.home + "/.t3/userdata")
+    with Relay() as r, T3() as t3:
+        good = {"_meta": {"io.modelcontextprotocol/serverInfo": {"name": "T3 <Code>", "version": "0.1"}}, "events": [{"name": n} for n in ("thread.run_settled", "thread.needs_input", "thread.input_resolved", "pr.watch_wake", "more")]}
+        t3.say.update({"events/list": good, "events/stream": [["active", {"cursor": "c"}]], "orchestrator_capabilities": {"runtimeMode": "full-access"}})
+        for config in ("{", {"relay": ""}, {"relay": r.muse + "/", "agent": "muse"}, {"relay": r.muse, "agent": "nobody"}, {"relay": "http://127.0.0.1:1", "agent": "muse"}): run.write(own, config); look()
+        look(TINCAN_RELAY=r.muse); run.config(own, r.muse, "muse")
+        signed_in(run, t3, expires_at=moment(10), refresh_token="r", token_source="oauth", runtime_mode_ceiling="full-access"); look(); run.note("asked", [(c[0], c[1]) for c in t3.asked()])
+        for more in ({"expires_at": moment(2)}, {"expires_at": moment(-1)}, {"expires_at": moment(-1)[:-1] + ".25+02:00"}, {"origin": ""}, {"origin": "http://127.0.0.1:1"}, {"token": ""}): signed_in(run, t3, **more); look()
+        signed_in(run, t3); look("--t3-url", "http://example.com"); look("--t3-url", t3.url)
+        for said in (*BAD.values(), {}, {"events": good["events"][1:3]}, {"events": good["events"]}): t3.say["events/list"] = said; look()
+        t3.say["events/list"] = good
+        for said in ([], [": hello\n\n", ["heartbeat", {"cursor": "x"}], ["active", {}]], ["data: {\n"], ["data: {\"method\":\ndata:\"notifications/events/active\"}\r\n\r\n"], [["error", {}]], [["error", {"error": {"code": 3, "message": "three"}}]], [["terminated", {}]], [["terminated", {"error": {"code": 4, "message": "four"}}]], [["unknown", {}]], ['data: {"error":{"code":5,"message":"five"}}\n\n'], ['data: {"method":"notifications/events/active"}'], *BAD.values()): t3.say["events/stream"] = said; look()
+        t3.say["events/stream"] = [["active", {}]]
+        for saved in ("", "auto"):
+            signed_in(run, t3, runtime_mode_ceiling=saved)
+            for live in ("full-access", "auto", "", "new"): t3.say["orchestrator_capabilities"] = {"runtimeMode": live}; look()
+            t3.say["orchestrator_capabilities"] = failed("no"); look()
+        # The mode an installed service gives threads, on either system.
+        t3.say["orchestrator_capabilities"] = {"runtimeMode": "auto"}; plist, unit = run.home + "/Library/LaunchAgents/com.agenttincan.t3.plist", run.home + "/.config/systemd/user/tincan-t3.service"; [os.makedirs(os.path.dirname(p), exist_ok=True) for p in (plist, unit)]
+        for line in ("ExecStart='x' t3 serve --runtime-mode 'approval-required' --y", "ExecStart=x --runtime-mode auto", "ExecStart=x --runtime-mode ''", "Other=x --runtime-mode auto"): run.write(unit, "[Service]\n" + line + "\n"); look()
+        for mode in ("auto-accept-edits", "inherit", "9"): run.write(plist, "<string>--runtime-mode</string>\n    <string>" + mode + "</string>"); look()
+        run("t3", "watch", THREAD, "--notify", "a", code=0); run("t3", "watch", "b", "--notify", "a", code=0); state = json.load(open(run.t3 + "/t3-state.json")); state["asks"] = {"a": {"request_id": "a"}, "b": {"request_id": "b", "done": True}}; run.write(run.t3 + "/t3-state.json", state); look(); run.write(run.t3 + "/t3-state.json", "{"); look()
+        # Sessions that a wrapper around Antigravity has made.
+        program = run.home + "/wrap"
+        for id in ("two", "one", "three"): os.makedirs(sessions + "/" + id + "/config")
+        run.write(sessions + "/one/config/mcp_config.json", {"mcpServers": {"tincan": {}}}); run.write(sessions + "/three/config/mcp_config.json", "{")
+        for text, name in (("#!/bin/sh\nexec CCSWAP agy run\n", "~/wrap"), ("ccswap only", program), ("", "/x/Agy-Auto-1"), ("", ""), ("", "/none")):
+            run.write(program, text); run.write(run.home + "/.t3/userdata/settings.json", {"providerInstances": {"a": {"driver": "antigravity", "config": {"binaryPath": name}}}}); look()
+
+
 def played(case, binary):
     "What a case noted with one binary, and what went wrong."
     run = Runner(binary)
@@ -378,7 +462,7 @@ def played(case, binary):
 
 bad = 0
 only = sys.argv[4:]
-cases = [case for case in [routes_cli, routes_mcp, together, watching, looking, signing_in, approving] if not only or case.__name__ in only]
+cases = [case for case in [routes_cli, routes_mcp, together, watching, looking, signing_in, approving, wiring, checking] if not only or case.__name__ in only]
 # Each has a home and a relay of its own, so they need not wait for each other.
 with concurrent.futures.ThreadPoolExecutor(6) as pool: ran = [(case, [pool.submit(played, case, binary) for binary in (go, other)]) for case in cases]
 for case, runs in ran:

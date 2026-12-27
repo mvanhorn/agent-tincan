@@ -1,0 +1,294 @@
+namespace tincan.t3
+
+// The MCP settings of the apps T3 Code runs, its providers: which of them have
+// a Tincan server, and giving one to those that have none.
+
+@derive(std.Eq, Copy)
+enum Format { Claude, OpenCode, Codex }
+
+@derive(std.Eq, Copy)
+enum Wiring { Wired, Other, Missing, Broken }
+
+/// One provider's file of MCP servers, and what is in it.
+struct Provided {
+    id: str, driver: str, name: str = "", path: str, format: Format,
+    state: Wiring = .Missing,
+    /// The config its Tincan server has now.
+    config: str = "",
+    action: str = "", detail: str = "",
+}
+
+fn state_name(w: Wiring) -> str { match w { .Wired => "wired", .Other => "shared_other", .Missing => "missing", .Broken => "error" } }
+
+fn provider_text(p: Provided) -> str {
+    let m = members()
+    m.always("instance_id", p.id)
+    m.always("driver", p.driver)
+    m.text("display_name", p.name)
+    m.always("config_path", p.path)
+    m.always("format", match p.format { .Claude => "mcpServers", .OpenCode => "opencode", .Codex => "codex" })
+    m.always("state", state_name(p.state))
+    m.text("existing_config", p.config)
+    m.text("action", p.action)
+    m.text("detail", p.detail)
+    m.done()
+}
+
+/// A provider as T3 Code's settings have it.
+struct Instance { id: str, driver: str, name: str, home: str, program: str }
+
+fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(_) }
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    s.kind == .Dir
+}
+
+/// The enabled providers in T3 Code's settings, by id. None without settings.
+fn instances(t3: str) -> Vec<Instance> needs { std.sys.Fs } fails { Trouble } {
+    let path = std.path.normalize("$t3/userdata/settings.json")
+    let raw = std.sys.Fs.read(path) catch { _ => return [] }
+    let bad = plain("parse T3 settings $path: it is not valid JSON")
+    let v = std.json.Value.parse_bytes(raw) catch { std.json.Bad { .. } => fail bad }
+    let all = tincan.node(v, "providerInstances")
+    if !(v.is_object() || v.is_null()) || !(all.is_object() || all.is_null()) { fail bad }
+    let out: Vec<Instance> = []
+    for (id, x) in entries(v, "providerInstances")? {
+        let on = tincan.node(x, "enabled")
+        let config = tincan.node(x, "config")
+        if !(x.is_object() || x.is_null()) || !(on.is_bool() || on.is_null()) || !(config.is_object() || config.is_null()) { fail bad }
+        if on.as_bool() == .Some(false) { continue }
+        out.push(Instance { id: id.clone(), driver: tincan.field(x, "driver"), name: tincan.field(x, "displayName"), home: tincan.trim_space(tincan.field(config, "homePath")), program: tincan.trim_space(tincan.field(config, "binaryPath")) })
+    }
+    out.sort_by({ a, b => std.text.cmp(a.id, b.id) })
+    out
+}
+
+/// The kind of app a provider is, in the settings' own words.
+fn kind_of(p: Instance) -> str { std.text.lower(tincan.trim_space(p.driver)) }
+
+fn in_home(p: str, home: str) -> str { if p == "~" { home.clone() } else if p.starts_with("~/") { std.path.normalize("$home/${p[2..]}") } else { p.clone() } }
+
+/// The folders in `dir` that have a folder called config, in order.
+fn with_config(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) catch { _ => return [] } { if is_folder("$dir/${e.name}/config") { out.push("$dir/${e.name}/config") } }
+    out.sort_by({ a, b => std.text.cmp(a, b) })
+    out
+}
+
+/// Every file of MCP servers that T3 Code's providers read.
+fn find_providers(home: str, t3: str) -> Vec<Provided> needs { std.sys.Fs } fails { Trouble } {
+    let out: Vec<Provided> = []
+    let lone: Vec<Instance> = []
+    let profiles = "$t3/userdata/providers/antigravity"
+    for p in instances(t3)? {
+        let base = if p.home == "" { home.clone() } else { in_home(p.home, home) }
+        let w = Provided { id: p.id.clone(), driver: p.driver.clone(), name: p.name.clone(), path: "", format: .Claude }
+        match kind_of(p) {
+            "claudeagent" | "claude" => w.path = "$base/.claude.json",
+            "opencode" => { w.path = "$home/.config/opencode/opencode.json"; w.format = .OpenCode },
+            "codex" => { w.path = if p.home == "" { "$home/.codex/config.toml" } else { "$base/config.toml" }; w.format = .Codex },
+            "antigravity" => {
+                // T3 Code names each one's folder by the hash of its id.
+                let id = tincan.trim_space(p.id)
+                let dir = "$profiles/${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(id)))}/config"
+                if id == "" || !is_folder(dir) { lone.push(p.clone()); continue }
+                w.path = "$dir/mcp_config.json"
+            },
+            _ => continue,
+        }
+        add_provider(mut out, w)
+    }
+    // Those whose hash is of an id that is not known any more.
+    let rest = if lone.len() == 1 { lone[0].clone() } else { Instance { id: "antigravity", driver: "antigravity", name: "Antigravity (T3)", home: "", program: "" } }
+    for dir in with_config(profiles) { add_provider(mut out, Provided { id: rest.id.clone(), driver: rest.driver.clone(), name: rest.name.clone(), path: "$dir/mcp_config.json", format: .Claude }) }
+    // T3 Code runs these too without naming them in its settings.
+    for w in [Provided { id: "claudeAgent", driver: "claudeAgent", path: "$home/.claude.json", format: .Claude }, Provided { id: "opencode", driver: "opencode", path: "$home/.config/opencode/opencode.json", format: .OpenCode }, Provided { id: "codex", driver: "codex", path: "$home/.codex/config.toml", format: .Codex }] {
+        if is_there(w.path) { add_provider(mut out, w) }
+    }
+    out
+}
+
+fn add_provider(mut all: Vec<Provided>, w: Provided) {
+    let one = w.clone()
+    one.path = std.path.normalize(w.path)
+    for p in all { if p.path == one.path { return } }
+    all.push(one)
+}
+
+/// The providers, each with what its file says now of the config at `want`.
+fn providers_now(home: str, t3: str, want: str) -> Vec<Provided> needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let out = find_providers(home, t3)?
+    for i in 0..out.len() { look_into(mut out[i], want) }
+    out
+}
+
+fn look_into(mut p: Provided, want: str) needs { std.sys.Env, std.sys.Fs } {
+    let got = try {
+        let raw = std.sys.Fs.read(p.path) catch { e => if e.kind == .NotFound { p.detail = "config file does not exist yet"; return } else { fail unread_file(p.path, e) } }
+        let text = std.bytes.to_str(raw) catch { _ => fail plain("${p.path} is not valid UTF-8") }
+        if p.format == .Codex { toml_config(text) } else { json_config(p, text)? }
+    }
+    match got {
+        .Err(e) => { p.state = .Broken; p.detail = e.text.clone() },
+        .Ok(.None) => {},
+        .Ok(.Some(config)) => {
+            p.config = config.clone()
+            p.state = if config != "" && whole_path(config) == whole_path(want) { .Wired } else { .Other }
+        },
+    }
+}
+
+fn unread_file(path: str, e: std.sys.IoError) -> Trouble { file_trouble(if e.kind == .IsDir { "read" } else { "open" }, path, e) }
+
+/// The key of the servers in a file, and of the environment in a server.
+fn keys_of(f: Format) -> (str, str) { if f == .OpenCode { ("mcp", "environment") } else { ("mcpServers", "env") } }
+
+/// `toml_config` for a file of JSON.
+fn json_config(p: Provided, text: str) -> Option<str> fails { Trouble } {
+    if tincan.trim_space(text) == "" { return .None }
+    let bad = plain("invalid JSON in ${p.path}: it is not valid JSON")
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail bad }
+    if !v.is_object() && !v.is_null() { fail bad }
+    let (servers, env) = keys_of(p.format)
+    if tincan.node(v, servers) is .Object { keys, values } {
+        for i in 0..keys.len() { if values[i].is_object() && runs_tincan(keys[i], values[i]) { return .Some(tincan.field(tincan.node(values[i], env), "TINCAN_CONFIG")) } }
+    }
+    .None
+}
+
+/// Whether an MCP server is a Tincan one, by its name or by what it runs.
+fn runs_tincan(name: str, server: std.json.Value) -> bool {
+    if low(name).contains("tincan") { return true }
+    let c = tincan.node(server, "command")
+    let program = c.as_str() ?? (if c.at_view(0) is .Some(first) { first.as_str() ?? "" } else { "" })
+    tincan.base_name(program) == "tincan"
+}
+
+/// Gives each provider a Tincan server with the config at `want`, but for those
+/// that have one, unless `over`.
+fn wire_providers(home: str, t3: str, program: str, want: str, over: bool) -> Vec<Provided> needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Trouble } {
+    let all = providers_now(home, t3, want)?
+    for i in 0..all.len() {
+        let state = all[i].state
+        if state == .Broken { all[i].action = "error"; continue }
+        if state == .Wired { all[i].action = "unchanged"; continue }
+        if state == .Other && !over {
+            all[i].action = "skipped"
+            all[i].detail = "kept existing agent-tincan (${if tincan.trim_space(all[i].config) == "" { "default config" } else { all[i].config.clone() }}); pass --override-shared to switch to $want"
+            continue
+        }
+        let done = try write_server(all[i], program, want)
+        if done is .Err(e) { all[i].state = .Broken; all[i].action = "error"; all[i].detail = e.text.clone(); continue }
+        all[i].state = .Wired
+        all[i].action = "wired"
+        all[i].config = want.clone()
+        all[i].detail = "added agent-tincan pinned to $want"
+    }
+    all
+}
+
+/// Adds the server to a provider's file, of which it keeps a copy beside it.
+fn write_server(p: Provided, program: str, config: str) needs { std.sys.Fs, std.os.Libc } fails { Trouble } {
+    let mode: u32 = 0o600
+    let text = ""
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p.path))) is .Ok(s) {
+        mode = (s.mode & 0o777).to_u32()
+        let raw = std.sys.Fs.read(p.path) catch { e => fail unread_file(p.path, e) }
+        let _ = try tincan.replace_file("${p.path}.bak-tincan-t3", raw, mode)
+        text = std.bytes.to_str(raw) catch { _ => fail plain("${p.path} is not valid UTF-8") }
+    }
+    let new = if p.format == .Codex { with_server(text, program, config) } else { "${tincan.pretty(with_json_server(p, text, program, config)?)}\n" }
+    let dir = tincan.parent_dir(p.path)
+    private_folder(dir) catch { e => fail file_trouble("mkdir", dir, e) }
+    tincan.replace_file(p.path, std.bytes.of_str(new), mode) catch { e => fail file_trouble("write", p.path, e) }
+}
+
+fn with_json_server(p: Provided, text: str, program: str, config: str) -> str fails { Trouble } {
+    let bad = plain("parse ${p.path}: it is not valid JSON")
+    let v = std.json.Value.parse(if tincan.trim_space(text) == "" { "{}" } else { text.clone() }) catch { std.json.Bad { .. } => fail bad }
+    let (servers, env) = keys_of(p.format)
+    let own = tincan.object([("TINCAN_CONFIG", std.json.encode(config))])
+    let entry = if p.format == .OpenCode { "{\"command\":[${std.json.encode(program)},\"mcp\"],\"enabled\":true,\"$env\":$own,\"type\":\"local\"}" } else { "{\"args\":[\"mcp\"],\"command\":${std.json.encode(program)},\"$env\":$own}" }
+    let list = tincan.members(tincan.node(v, servers))
+    tincan.put_member(mut list, "agent-tincan", entry)
+    let whole = tincan.members(v)
+    tincan.put_member(mut whole, servers, tincan.object(list))
+    by_key(tincan.json_value(tincan.object(whole)))?
+}
+
+/// `v` as Go writes what it has read without knowing its shape: members by
+/// name, and every number as a float.
+fn by_key(v: std.json.Value) -> str fails { Trouble } {
+    match v {
+        .Number { .. } => {
+            let .Some(f) = v.as_f64() else { fail plain("the number ${std.json.encode(v)} is out of range") }
+            go_number(f)
+        },
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() { out.push(by_key(items[i])?) }
+            "[${std.text.join(out, ",")}]"
+        },
+        .Object { keys, values } => {
+            let out: Vec<(str, str)> = []
+            for i in 0..keys.len() { tincan.put_member(mut out, keys[i], by_key(values[i])?) }
+            sorted_object(out)
+        },
+        _ => std.json.encode(v),
+    }
+}
+
+/// `f` as Go puts it in JSON: in full from a millionth up to 1e21.
+fn go_number(f: f64) -> str {
+    let text = "$f"
+    let sign = if text.starts_with("-") { "-" } else { "" }
+    let e = text.find("e") catch { NotFound => text.len() }
+    let number = text[sign.len()..e].clone()
+    let point = number.find(".") catch { NotFound => number.len() }
+    let digits = "${number[0..point]}${if point < number.len() { number[point + 1..].clone() } else { "" }}"
+    // Where the point is, counted from the first digit that is kept.
+    let at = point.to_i64() + (if e < text.len() { std.num.parse_i64(text[e + 1..]) ?? 0 } else { 0 })
+    while digits.starts_with("0") { digits = digits[1..].clone(); at -= 1 }
+    while digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+    if digits == "" { return "${sign}0" }
+    let n = digits.len().to_i64()
+    if at > 21 || at < -5 {
+        let more = if n > 1 { ".${digits[1..]}" } else { "" }
+        return "$sign${digits[0..1]}${more}e${if at > 0 { "+" } else { "" }}${at - 1}"
+    }
+    if at <= 0 { return "${sign}0.${"0".repeat((0 - at).to_u64())}$digits" }
+    if at >= n { return "$sign$digits${"0".repeat((at - n).to_u64())}" }
+    "$sign${digits[0..at.to_u64()]}.${digits[at.to_u64()..]}"
+}
+
+/// The files of sessions that a ccswap wrapper has made for an Antigravity
+/// provider and that have no Tincan server. Such a session reads its own file
+/// and not the provider's.
+fn unwired_sessions(home: str, t3: str, want: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let wrapped = false
+    for p in instances(t3) catch { Trouble { .. } => return [] } { if kind_of(p) == "antigravity" && p.program != "" && is_wrapper(in_home(p.program, home)) { wrapped = true; break } }
+    let out: Vec<str> = []
+    if !wrapped { return out }
+    for dir in with_config("$home/.claude-swap-backup/agy/sessions") {
+        let w = Provided { id: "", driver: "", path: std.path.normalize("$dir/mcp_config.json"), format: .Claude }
+        look_into(mut w, want)
+        if w.state == .Missing || w.state == .Broken { out.push(w.path.clone()) }
+    }
+    out
+}
+
+/// Whether a program is a script that runs Antigravity through ccswap.
+fn is_wrapper(path: str) -> bool needs { std.sys.Fs } {
+    if low(tincan.base_name(path)).contains("agy-auto") { return true }
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    if s.kind != .File { return false }
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return false }
+    let start = std.bytes.Bytes.new()
+    let got = try std.sys.Fs.read_at(fd, 0, 4096, mut start)
+    std.sys.Fs.close_quiet(move fd)
+    if got is .Err(_) { return false }
+    let text = low(std.text.from_utf8_lossy(start.view_range(0, start.len())))
+    text.contains("ccswap") && (text.contains("agy run") || text.contains("agy-auto"))
+}

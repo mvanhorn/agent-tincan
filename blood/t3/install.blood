@@ -62,3 +62,113 @@ fn ran(program: str, args: Vec<str>, limit_ms: u64) needs { std.sys.Process } fa
     let how = match out.status { .Code { code } => "exit status $code", _ => "signal: killed" }
     fail plain(if said == "" { how } else { "$how: $said" })
 }
+
+/// What the service runs: the program's arguments after its config, as names
+/// with their values.
+fn serve_options(g: tincan.Given, url: str, mode: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (name, value) in [("--t3-url", url.clone()), ("--t3-home", tincan.value(g, "t3-home")), ("--default-project", tincan.value(g, "default-project")), ("--default-provider", tincan.value(g, "default-provider")),
+        ("--default-model", tincan.value(g, "default-model")), ("--runtime-mode", mode.clone()), ("--notify-expiry", tincan.trim_space(tincan.value(g, "notify-expiry")))] {
+        if value != "" { out.push((name.clone(), value.clone())) }
+    }
+    out
+}
+
+fn plist_text(program: str, config: str, options: Vec<(str, str)>, path: str, home: str) -> str {
+    let words: Vec<str> = [program.clone(), "t3", "serve", "--config", config.clone()]
+    for (name, value) in options { words.push(name.clone()); words.push(value.clone()) }
+    let args = ""
+    for w in words { args.push("    <string>${tincan.service.xml_text(w)}</string>\n") }
+    let log = tincan.service.xml_text(std.path.normalize("$home/Library/Logs/tincan-t3.log"))
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<!--
+  Agent Tincan T3 Code bridge: runs \"tincan t3 serve\" under launchd.
+  Written by \"tincan t3 install\". See docs/adapters/t3-code.md.
+-->
+<plist version=\"1.0\">
+<dict>
+  <key>Label</key>
+  <string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+$args  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>TINCAN_CONFIG</key>
+    <string>${tincan.service.xml_text(config)}</string>
+    <key>PATH</key>
+    <string>${tincan.service.xml_text(path)}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>$log</string>
+  <key>StandardErrorPath</key>
+  <string>$log</string>
+</dict>
+</plist>
+"
+}
+
+fn shell_word(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+fn unit_file(program: str, config: str, options: Vec<(str, str)>, path: str) -> str {
+    let line = "${shell_word(program)} t3 serve --config ${shell_word(config)}"
+    for (name, value) in options { line.push(" $name ${shell_word(value)}") }
+    "[Unit]
+Description=Agent Tincan T3 Code bridge
+After=network-online.target
+
+[Service]
+ExecStart=$line
+Environment=\"TINCAN_CONFIG=$config\"
+Environment=\"PATH=$path\"
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+"
+}
+
+/// Gives T3 Code's providers a Tincan server and writes the bridge's service.
+fn install_command(g: tincan.Given) needs { tincan.Main } fails { Trouble } {
+    let mode = launch_mode(g, "")?
+    let home = tincan.env_or("HOME")
+    if home == "" { fail plain("$$HOME is not defined") }
+    let config = whole_path(bridge_config(tincan.value(g, "config")).path)
+    if named_relay(config) == "" { fail plain("t3 teammate is not joined in $config; invite it with `tincan invite t3 --kind t3-code` and join with `TINCAN_CONFIG=$config tincan join <code> --relay <relay url>`") }
+    let url = tincan.value(g, "t3-url")
+    if url != "" { url = origin_of(url)? }
+    let program = tincan.value(g, "binary")
+    if program == "" {
+        program = tincan.service.own_program() catch { e => fail plain(e.message) }
+        program = std.sys.Fs.resolve(program) ?? program
+    }
+    if tincan.value(g, "wire-providers") != "false" {
+        for p in wire_providers(home, t3_home(tincan.value(g, "t3-home")), program, config, tincan.on(g, "override-shared")) catch { e => fail plain("wire T3 providers: ${e.text}") } {
+            tincan.say("provider ${p.id} (${p.driver}): ${p.action} [${p.path}]\n${if p.detail == "" { "" } else { "  ${p.detail}\n" }}")
+        }
+    }
+    let path = tincan.env_or("PATH")
+    if path == "" { path = "/usr/bin:/bin:/usr/sbin:/sbin" }
+    let options = serve_options(g, url, mode)
+    let file = service_file(home)
+    let mac = std.os.target() is .MacOs
+    tincan.service.put(file, if mac { plist_text(program, config, options, path, home) } else { unit_file(program, config, options, path) }, 0o644) catch { e => fail plain(e.message) }
+    tincan.say("Wrote $file\n")
+    if !mac { tincan.say("Enable and start it with: systemctl --user daemon-reload && systemctl --user enable --now $UNIT\n") } else if tincan.on(g, "start") {
+        let job = "gui/${std.os.current_euid() ?? 0}"
+        if (try tincan.service.launchctl(["print", "$job/$LABEL"])) is .Ok(_) { let _ = try tincan.service.launchctl(["bootout", "$job/$LABEL"]) }
+        let _ = tincan.service.launchctl(["bootstrap", job, file.clone()]) catch { e => fail plain("start $LABEL: ${e.message}") }
+        tincan.say("Started $LABEL\n")
+    } else { tincan.say("Load it with: launchctl bootstrap gui/${std.os.current_euid() ?? 0} $file\n") }
+    if (try load_auth(beside(config, AUTH_FILE))) is .Err(e) { tincan.say("Note: T3 Code is not authorized yet (${e.text}). Run `tincan t3 auth --config $config` next.\n") }
+}

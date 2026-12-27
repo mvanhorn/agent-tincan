@@ -6,6 +6,8 @@ fn shape(name: str) -> Option<tincan.Shape> {
     match name {
         "t3 watch" => .Some(tincan.Shape { takes: "notify events note", switches: "once", least: 1, most: 1 }),
         "t3 auth" => .Some(tincan.Shape { takes: "t3-url t3-home token-file listen-host require-mode", switches: "remote-approve no-browser full-access yolo no-restart" }),
+        "t3 install" => .Some(tincan.Shape { takes: "binary t3-url t3-home default-project default-provider default-model runtime-mode notify-expiry", switches: "yolo wire-providers override-shared start" }),
+        "t3 doctor" => .Some(tincan.Shape { takes: "t3-url t3-home", switches: "json" }),
         "t3 threads" => .Some(tincan.Shape { takes: "t3-url t3-home project limit", switches: "running json" }),
         "t3 models" => .Some(tincan.Shape { takes: "t3-url t3-home", switches: "json" }),
         "t3 switch" => .Some(tincan.Shape { takes: "t3-url t3-home provider model effort", least: 1, most: 1 }),
@@ -18,6 +20,9 @@ fn run(name: str, g: tincan.Given, mut h: tincan.Handover) -> Option<u8> needs {
     if (try tincan.whole(g, "limit", 0)) is .Err(_) { return .None }
     let done = match name {
         "t3 auth" => try { auth_command(g)?; "" },
+        "t3 install" => try { install_command(g)?; "" },
+        // What it found is said already.
+        "t3 doctor" => try { if !doctor_command(g)? { return .Some(1) }; "" },
         "t3 threads" => try threads_command(g),
         "t3 models" => try models_command(g),
         "t3 switch" => try switch_command(g),
@@ -27,6 +32,7 @@ fn run(name: str, g: tincan.Given, mut h: tincan.Handover) -> Option<u8> needs {
     }
     match done {
         .Ok(text) => { tincan.say(text); .Some(0) },
+        .Err(Trouble { kind: .ForGo, .. }) => .None,
         .Err(e) => { tincan.complain("tincan: ${e.text}"); .Some(1) },
     }
 }

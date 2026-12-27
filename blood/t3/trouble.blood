@@ -16,6 +16,8 @@ enum Kind {
     Refused,
     /// No answer, so the call may or may not have worked.
     Lost,
+    /// Only the Go program can do this. Nothing has been done or said yet.
+    ForGo,
 }
 
 fn plain(text: str) -> Trouble { Trouble { kind: .Plain, text: text.clone() } }
