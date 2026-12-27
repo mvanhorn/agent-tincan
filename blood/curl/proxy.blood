@@ -1,0 +1,155 @@
+namespace tincan.curl
+
+// Whether a request goes through a proxy, and which, as Go decides it from
+// HTTPS_PROXY and NO_PROXY.
+
+/// A proxy. `user` is the name and password as the variable has them, escaped.
+struct Proxy { scheme: str, user: str, host: str, port: u64 }
+
+fn Proxy.url(p: Proxy) -> str { "${p.scheme}://${if p.user == "" { "" } else { "${p.user}@" }}${p.host}:${p.port}" }
+
+fn env_either(name: str, other: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v == "" { std.sys.Env.var(other) ?? "" } else { v }
+}
+
+/// What a proxy's address is to Go.
+enum Read {
+    /// No URL.
+    Not,
+    /// A URL without a scheme or without a host.
+    Bare,
+    /// A URL nothing can connect to, or only Go.
+    Useless,
+    Good(Proxy),
+}
+
+fn proxy_way(to: Target, proxy: str, except: str) -> Way fails { Failed } {
+    if proxy == "" || spared(to, except) { return .Direct }
+    let unusable = failed(.Other, "the proxy in HTTPS_PROXY cannot be used")
+    match read_proxy(proxy) {
+        .Good(p) => .Through(p.clone()),
+        .Useless => fail unusable,
+        .Bare => match read_proxy("http://$proxy") { .Good(p) => .Through(p.clone()), _ => fail unusable },
+        // What is no URL either way is no proxy to Go.
+        .Not => match read_proxy("http://$proxy") { .Good(p) => .Through(p.clone()), .Not => .Direct, _ => fail unusable },
+    }
+}
+
+fn read_proxy(text: str) -> Read {
+    for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { return .Not } }
+    let end = text.find("#") catch { NotFound => text.len() }
+    if end < text.len() { if tincan.unescaped(text[end + 1..]) is .None { return .Not } }
+    let rest = text[0..end].clone()
+    let scheme = ""
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if tincan.is_letter(c) || i > 0 && (tincan.is_digit(c) || c == '+' || c == '-' || c == '.') { continue }
+        if c == ':' {
+            if i == 0 { return .Not }
+            scheme = std.text.ascii_lower_str(rest[0..i].clone()).clone()
+            rest = rest[i + 1..].clone()
+        }
+        break
+    }
+    rest = rest[0..rest.find("?") catch { NotFound => rest.len() }].clone()
+    if !rest.starts_with("/") {
+        if scheme != "" { return .Bare }
+        let first = rest[0..rest.find("/") catch { NotFound => rest.len() }].clone()
+        return if first.contains(":") || tincan.unescaped(rest) is .None { .Not } else { .Bare }
+    }
+    if !rest.starts_with("//") || scheme == "" && rest.starts_with("///") { return if tincan.unescaped(rest) is .None { .Not } else { .Bare } }
+    rest = rest[2..].clone()
+    let slash = rest.find("/") catch { NotFound => rest.len() }
+    let host = rest[0..slash].clone()
+    if tincan.unescaped(rest[slash..]) is .None { return .Not }
+    let user = ""
+    if (try host.rfind("@")) is .Ok(at) {
+        user = host[0..at].clone()
+        if !tincan.valid_userinfo(user) { return .Not }
+        host = host[at + 1..].clone()
+    }
+    if scheme != "http" && scheme != "https" && !host.starts_with("[") {
+        // Of these Go takes a host with colons in it, and then cannot find it.
+        let last = host.rfind(":") catch { NotFound => host.len() }
+        let name = host[0..last].clone()
+        if name.contains(":") {
+            let plain = name.replace(":", "").clone()
+            return if tincan.valid_host("$plain${host[last..]}") { .Useless } else { .Not }
+        }
+    }
+    if !tincan.valid_host(host) { return .Not }
+    if scheme == "" || host == "" { return .Bare }
+    // Go speaks to a proxy of a scheme it does not know as to one of http.
+    let port: u64 = match scheme { "http" => 80, "https" => 443, "socks5" | "socks5h" => 1080, _ => 0 }
+    // Go leaves the host's name to a socks5 proxy too.
+    let speaks = match scheme { "https" => "https", "socks5" | "socks5h" => "socks5h", _ => "http" }
+    let colon = host.rfind(":") catch { NotFound => host.len() }
+    if colon < host.len() && !host.ends_with("]") {
+        if colon + 1 < host.len() { port = std.num.parse_u64(host[colon + 1..]) catch { _ => 0 } }
+        host = host[0..colon].clone()
+    }
+    if port == 0 || port > 65_535 || host == "" { return .Useless }
+    if !host.starts_with("[") { for i in 0..host.len() { let c = host.byte(i); if !(tincan.is_letter(c) || tincan.is_digit(c) || c == '.' || c == '-' || c == '_') { return .Useless } } }
+    else if host.contains("%") { return .Useless }
+    // An @ in a name would end it for curl, and a name alone makes curl ask for
+    // the password.
+    if user != "" { user = user.replace("@", "%40").clone(); if !user.contains(":") { user.push(":") } }
+    .Good(Proxy { scheme: speaks.clone(), user, host, port })
+}
+
+/// Whether requests to a host go around the proxy: this machine, and what the
+/// list in NO_PROXY names.
+fn spared(to: Target, list: str) -> bool {
+    if to.host == "localhost" { return true }
+    let ip: Option<std.sys.IpAddr> = match (try std.sys.IpAddr.parse(to.host)) { .Ok(x) => .Some(x), .Err(_) => .None }
+    if ip is .Some(x) { if within(x, "127.0.0.0", 8) || within(x, "::1", 128) { return true } }
+    for item in list.split(",") {
+        let word = std.text.lower(tincan.trim_space(item)).clone()
+        if word == "" { continue }
+        if word == "*" { return true }
+        if (try word.find("/")) is .Ok(slash) {
+            if block(word, slash) is .Some((start, bits)) {
+                if ip is .Some(x) { if shares(x, start, bits) { return true } }
+                continue
+            }
+        }
+        let (name, port) = parted(word)
+        if name == "" { continue }
+        let ours = port == "" || port == "${to.port}"
+        if (try std.sys.IpAddr.parse(name)) is .Ok(want) {
+            if ip is .Some(x) { if ours && plain(x) == plain(want) { return true } }
+            continue
+        }
+        if ip is .Some(_) { continue }
+        // A name counts for all below it. One that starts with a dot is not
+        // itself meant.
+        let below = if name.starts_with("*.") { name[1..].clone() } else if name.starts_with(".") { name.clone() } else { ".$name" }
+        if ours && (to.host.ends_with(below) || below.len() == name.len() + 1 && to.host == name) { return true }
+    }
+    false
+}
+
+/// A block of addresses such as 10.0.0.0/8: where it starts and how many bits
+/// its addresses share.
+fn block(word: str, slash: u64) -> Option<(std.sys.IpAddr, u64)> {
+    let start = std.sys.IpAddr.parse(word[0..slash]) catch { _ => return .None }
+    let digits = word[slash + 1..].clone()
+    for i in 0..digits.len() { if !tincan.is_digit(digits.byte(i)) { return .None } }
+    let bits = std.num.parse_u64(digits) catch { _ => return .None }
+    if bits > (if start is .V4(_) { 32 } else { 128 }) { return .None }
+    // An IPv4 block may be written as an IPv6 one.
+    if start is .V6(_) && plain(start) is .V4(_) && bits >= 96 { return .Some((plain(start), bits - 96)) }
+    .Some((start, bits))
+}
+
+/// A host and its port, as Go's net.SplitHostPort has them. What it cannot
+/// split is all host.
+fn parted(word: str) -> (str, str) {
+    let colon = word.rfind(":") catch { NotFound => return (word.clone(), "") }
+    let name = word[0..colon].clone()
+    let port = word[colon + 1..].clone()
+    if name.starts_with("[") && name.ends_with("]") { name = name[1..name.len() - 1].clone() } else if name.contains(":") { return (word.clone(), "") }
+    if name.contains("[") || name.contains("]") || port.contains("[") || port.contains("]") { return (word.clone(), "") }
+    (name, port)
+}

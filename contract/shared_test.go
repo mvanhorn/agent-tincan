@@ -14,7 +14,10 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"regexp"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,6 +88,8 @@ func TestShared(t *testing.T) {
 			}
 		case "request":
 			reply = sent(t, job)
+		case "proxy":
+			reply = proxyFor(t, job.URL)
 		case "scenario":
 			reply = policyScenario(t, job)
 		default:
@@ -138,6 +143,45 @@ func sent(t *testing.T, job sharedJob) answer {
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	return answer{"status": resp.StatusCode, "body": hex.EncodeToString(raw)}
+}
+
+var (
+	proxyHost = regexp.MustCompile(`^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)$`)
+	proxyPort = map[string]string{"http": "80", "https": "443", "socks5": "1080", "socks5h": "1080"}
+)
+
+// proxyFor is the proxy Go's client takes for link by the variables this
+// program has, as the client then speaks to it.
+func proxyFor(t *testing.T, link string) any {
+	req, err := http.NewRequest("GET", link, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := http.ProxyFromEnvironment(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u == nil {
+		return "direct"
+	}
+	host, port := strings.TrimSuffix(u.Host, ":"+u.Port()), u.Port()
+	if port == "" {
+		host, port = strings.TrimSuffix(u.Host, ":"), proxyPort[u.Scheme]
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 || !proxyHost.MatchString(host) {
+		return "unusable"
+	}
+	scheme := map[string]string{"https": "https", "socks5": "socks5h", "socks5h": "socks5h"}[u.Scheme]
+	if scheme == "" {
+		scheme = "http"
+	}
+	user := ""
+	if u.User != nil && u.User.String() != "" {
+		password, _ := u.User.Password()
+		user = u.User.Username() + ":" + password
+	}
+	return answer{"scheme": scheme, "user": hex.EncodeToString([]byte(user)), "host": host, "port": n}
 }
 
 // sharedSide is what the jobs of one policy case share.
@@ -259,7 +303,8 @@ func askJSON(r envelope.Request) answer {
 
 // policyScenario drives the relay's policy over a store of its own with random
 // sends, claims, replies, answers and moves. Before each check it writes down
-// what the store says, so that another program can be asked the same.
+// what the store says, so that another program can be asked the same. Now and
+// then it damages or takes away the policy file, and puts it right again.
 func policyScenario(t *testing.T, job sharedJob) []answer {
 	rng := rand.New(rand.NewSource(job.Seed))
 	pick := func(from []string) string { return from[rng.Intn(len(from))] }
@@ -351,8 +396,36 @@ func policyScenario(t *testing.T, job sharedJob) []answer {
 		}
 		return out
 	}
+	state := "good"
+	good, err := os.ReadFile(job.Path)
+	if err != nil {
+		// Until there is a first valid file, no rules are known at all.
+		state, good = "gone", []byte(`{"gate": {}}`)
+	}
+	start := state
+	file := func(to string) {
+		state = to
+		text, mode := string(good), os.FileMode(0o600)
+		switch to {
+		case "cut":
+			text = text[:len(text)-1]
+		case "unknown":
+			text = `{"gates": {}}`
+		case "open":
+			mode = 0o644
+		case "gone":
+			text = ""
+		}
+		_ = os.Remove(job.Path)
+		if to != "gone" {
+			if err := os.WriteFile(job.Path, []byte(text), mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		steps = append(steps, answer{"given": answer{"op": "rules", "do": "file", "path": job.Path, "text": text, "mode": mode}, "want": answer{}})
+	}
 	step := func(do string, r *envelope.Request, to string, check func() error) error {
-		given := answer{"op": "rules", "do": do, "now": now.UnixNano(), "to": to}
+		given := answer{"op": "rules", "do": do, "now": now.UnixNano(), "to": to, "file": state}
 		if r != nil {
 			given["ask"], given["known"] = askJSON(*r), known(*r, to)
 		}
@@ -397,6 +470,13 @@ func policyScenario(t *testing.T, job sharedJob) []answer {
 		now = now.Add(time.Duration(rng.Intn(10_000)) * time.Millisecond)
 		if chance(3) {
 			now = now.Add(time.Hour)
+		}
+		if job.Path != "" {
+			if chance(15) {
+				file(pick([]string{"cut", "unknown", "open", "gone"}))
+			} else if state != "good" && chance(15) {
+				file("good")
+			}
 		}
 		switch n := rng.Intn(100); {
 		case n < 55:
@@ -474,6 +554,9 @@ func policyScenario(t *testing.T, job sharedJob) []answer {
 				_ = step("charge", nil, from, func() error { return p.Charge(from) })
 			}
 		}
+	}
+	if job.Path != "" && state != start {
+		file(start)
 	}
 	return steps
 }

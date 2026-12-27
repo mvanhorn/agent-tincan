@@ -21,7 +21,7 @@ fn team_native(name: str, args: std.json.Value) -> bool {
 fn team_tool(c: Caller, name: str, args: std.json.Value) -> Done needs { Work } fails { ToolError } {
     let now = std.sys.Clock.wall().ns
     if name == "list_schedules" {
-        return match schedules(c)? { .Ok(list) => done(schedules_text(list, now)), .Err(d) => d.clone() }
+        return match schedules(c)? { .Ok(list) => done(schedules_text(list, now)?), .Err(d) => d.clone() }
     }
     if name == "cancel_schedule" {
         return match cancel_schedule(c, num(args, "schedule_id"))? {
@@ -134,10 +134,12 @@ fn schedule_ask(c: Caller, a: Ask, at: str, every: str) -> Result<std.json.Value
         let when = 0i64
         if at.contains("T") {
             if !dated(at) { fail .UseGo }
-            when = (std.time.parse_rfc3339(at) catch { std.Malformed { .. } => fail .UseGo }).ns
+            let .Some(then) = moment(at) else { fail .UseGo }
+            when = then
         } else {
             let .Some(d) = go_duration(at) else { fail .UseGo }
-            when = std.sys.Clock.wall().ns + d
+            let .Some(then) = later(std.sys.Clock.wall().ns, d) else { fail .UseGo }
+            when = then
         }
         json_field(mut b, "at", std.json.encode(std.time.format_rfc3339(std.time.Timestamp { ns: when })))
     }
@@ -210,10 +212,13 @@ fn schedule_text(s: std.json.Value, now: i64) -> str needs { std.sys.Clock } {
     "Scheduled ask #$id to ${field(s, "to")}: ${schedule_when(s, now)}. Nothing was sent yet; its reply comes like any other. Stop it with tincan unschedule $id or cancel_schedule.\n"
 }
 
-fn schedules_text(list: Vec<std.json.Value>, now: i64) -> str needs { std.sys.Clock } {
+/// The scheduled asks as text. Go shows a time that is too far off for here.
+fn schedules_text(list: Vec<std.json.Value>, now: i64) -> str needs { std.sys.Clock } fails { ToolError } {
     if list.is_empty() { return "No scheduled asks.\n" }
     let out = ""
     for s in list {
+        let next = field(s, "next_at")
+        if next != "" && !next.starts_with("0001-") && moment(next) is .None { fail .UseGo }
         out.push("#${num(s, "id")} ${field(s, "from")} to ${field(s, "to")}: ${schedule_when(s, now)}${if flag(s, "blocked") { ", last fire refused" } else { "" }}: ${first_chars(plain_line(field(s, "body")), 80)}\n")
     }
     out

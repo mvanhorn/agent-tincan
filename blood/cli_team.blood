@@ -27,7 +27,7 @@ fn team_command(c: Caller, name: str, g: Given) -> End needs { Work } fails { To
     let json = on(g, "json")
     if name == "schedules" {
         let list = match schedules(c)? { .Ok(x) => x.clone(), .Err(d) => return oops(d) }
-        if json { say_json(if list.is_empty() { "null" } else { list_text(list) }) } else { say(schedules_text(list, now)) }
+        if json { say_json(if list.is_empty() { "null" } else { list_text(list) }) } else { say(schedules_text(list, now)?) }
         return ok()
     }
     if name == "unschedule" {
@@ -50,7 +50,7 @@ fn team_command(c: Caller, name: str, g: Given) -> End needs { Work } fails { To
     if name == "lease acquire" {
         let .Some(ttl) = wait_of(g, "ttl", HOUR) else { fail .UseGo }
         if ttl <= 0 { fail .UseGo }
-        return match lease_call(c, "POST", lease_body(g.pos[0], (ttl + SECOND - 1) / SECOND, value(g, "note")))? { .Ok(v) => { say("${lease_text(v, now)}\n"); ok() }, .Err(d) => oops(d) }
+        return match lease_call(c, "POST", lease_body(g.pos[0], (ttl - 1) / SECOND + 1, value(g, "note")))? { .Ok(v) => { say("${lease_text(v, now)}\n"); ok() }, .Err(d) => oops(d) }
     }
     if name == "lease release" {
         return match lease_call(c, "DELETE", "{\"resource\":${std.json.encode(g.pos[0])}}")? { .Ok(v) => { say("Released ${quote(field(v, "resource"))}, held by ${field(v, "holder")}.\n"); ok() }, .Err(d) => oops(d) }
@@ -246,19 +246,6 @@ fn add_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
     if again != "" { out.push("${again[1..again.len()]}\n") }
     say(out)
     ok()
-}
-
-/// `s` without white space at its ends, Unicode's included.
-fn trim_space(s: str) -> str {
-    let from: u64 = s.len()
-    let to: u64 = 0
-    let at: u64 = 0
-    for c in s.chars() {
-        let n: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
-        if !is_space(c) { if from == s.len() { from = at }; to = at + n }
-        at += n
-    }
-    if to == 0 { "" } else { s[from..to].clone() }
 }
 
 fn decide_command(c: Caller, g: Given, id: i64) -> End needs { Work } fails { ToolError } {

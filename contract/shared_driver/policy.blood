@@ -103,6 +103,13 @@ fn rules(mut state: State, job: std.json.Value) -> str needs { Needs } {
         state.policy = tincan.policy.new(approval, tincan.num(job, "urgent_per_hour"))
         return "{}"
     }
+    if doing == "file" {
+        let path = tincan.field(job, "path")
+        let _ = try std.sys.Fs.remove(path)
+        let text = tincan.field(job, "text")
+        if text != "" { let _ = try { tincan.replace_file(path, std.bytes.of_str(text), tincan.num(job, "mode").to_u32())? } }
+        return "{}"
+    }
     let ask = ask_of(tincan.node(job, "ask"))
     let to = tincan.field(job, "to")
     provide { Told.Of(tincan.node(job, "known")), Answers } {

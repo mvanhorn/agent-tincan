@@ -176,7 +176,7 @@ shared-driver: blood-sqlite
 	cp -R blood/. $(SHARED_DRIVER)/
 	mkdir $(SHARED_DRIVER)/jobs
 	cp contract/shared_driver/*.blood $(SHARED_DRIVER)/jobs/
-	mv $(SHARED_DRIVER)/jobs/package.blood $(SHARED_DRIVER)/
+	sed -e 's/"tincan"/"driver"/' -e 's/"tincan\.main"/"driver.main"/' blood/package.blood >$(SHARED_DRIVER)/package.blood
 	cd $(SHARED_DRIVER) && BLOOD_CPU=generic $(BLOOD) build -o driver
 
 shared-contract: shared-driver

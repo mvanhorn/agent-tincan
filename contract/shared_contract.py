@@ -7,7 +7,7 @@ GO_FOLDER holds go.test (TestShared in shared_test.go), services.test
 shared_driver/ here. The tests and the driver answer the same JSON jobs, one a
 line. No job reaches a service manager, a relay or the network outside loopback.
 """
-import atexit, concurrent.futures, http.server, json, os, plistlib, random, re, shlex, shutil, socket, ssl, stat, subprocess, sys, tempfile, threading, time
+import atexit, base64, concurrent.futures, http.server, json, os, plistlib, random, re, select, shlex, shutil, socket, ssl, stat, subprocess, sys, tempfile, threading, time
 
 tempfile.tempdir = os.environ["TMPDIR"] = os.path.realpath(tempfile.mkdtemp(prefix="tincan-contract-"))
 atexit.register(shutil.rmtree, tempfile.tempdir, ignore_errors=True)
@@ -181,9 +181,9 @@ def nonce(body):
 def rules():
     path = os.path.join(tempfile.tempdir, "rules.json")
     said = {}
-    for n, p in enumerate([None, {}, {"gate": {"cx": {"from": ["visitor", "dot"]}, "dot": {"from": []}}, "notify": "instinct", "hold_ttl": "5m"},
+    for n, p in enumerate([None, "missing", {}, {"gate": {"cx": {"from": ["visitor", "dot"]}, "dot": {"from": []}}, "notify": "instinct", "hold_ttl": "5m"},
                            {"gate": {"muse": {"unless": ["instinct", "muse", "council"]}, "council": {"from": "*"}, "pass": {"unless": []}}}]):
-        if p is not None:
+        if isinstance(p, dict):
             with open(path, "w") as f: json.dump(p, f)
             os.chmod(path, 0o600)
         steps = [s for scenario in ask("go", [{"op": "scenario", "path": path if p is not None else "", "seed": n * 1000 + i} for i in range(60)]) for s in scenario]
@@ -192,13 +192,18 @@ def rules():
             w = s["want"]
             for x in (w, g):
                 if "ask" in x: x["ask"]["body"] = nonce(x["ask"]["body"])
-            if s["given"]["do"] in ("charge", "refund", "start"): g.pop("ask", None); w.pop("ask", None)
+            if s["given"]["do"] in ("charge", "refund", "start", "file"): g.pop("ask", None); w.pop("ask", None)
             check("rules", w == g, f"{json.dumps(s['given'])[:900]}\n  go    {w}\n  blood {g}")
             what = f"{s['given']['do']} " + (re.sub(r":.*", "", w["problem"]) if "problem" in w else "held" if w.get("ask", {}).get("held") else "taken")
             said[what] = said.get(what, 0) + 1
+            # While the file cannot be used, an ask is held or refused.
+            if s["given"].get("file") in ("cut", "unknown", "open"):
+                what = f"unusable: {s['given']['do']} " + (str(w["status"]) if "problem" in w else "held" if w.get("ask", {}).get("held") else "taken")
+                said[what] = said.get(what, 0) + 1
     print("rules:", ", ".join(f"{k} {v}" for k, v in sorted(said.items())))
     for what in ["request would loop", "request chain is too long", "parent request is not", "urgent limit", "too many requests", "ping cannot", "held", "taken"]:
         check("rules", any(k.startswith("prepare " + what) and v >= 5 for k, v in said.items()), f"no scenario reached: {what}")
+    for what in ["prepare 503", "prepare held", "answer 503", "answer held", "move 503"]: check("rules", said.get(f"unusable: {what}", 0) >= 5, f"no scenario reached with a broken file: {what}")
 
 
 # What a pass request's text names.
@@ -588,10 +593,14 @@ def certificates():
 
 
 def visible():
-    "What any user, and more, can see of every process: arguments and environment."
-    if sys.platform == "darwin": return subprocess.run(["/bin/ps", "-axwwE", "-o", "command"], capture_output=True).stdout.decode(errors="replace")
+    """What any user, and more, can see of every process: arguments and environment.
+    Without the driver, which has a proxy's password from whoever started it."""
+    if sys.platform == "darwin": return "\n".join(l for l in subprocess.run(["/bin/ps", "-axwwE", "-o", "command"], capture_output=True).stdout.decode(errors="replace").split("\n") if not l.startswith(blood))
     out = ""
     for p in os.listdir("/proc"):
+        try:
+            if os.readlink(f"/proc/{p}/exe") == os.path.realpath(blood): continue
+        except OSError: pass
         for f in ["cmdline", "environ"]:
             try:
                 with open(f"/proc/{p}/{f}", "rb") as g: out += g.read().decode(errors="replace").replace("\0", " ") + "\n"
@@ -635,13 +644,38 @@ def requests():
         check("request", x == y, f"{str(j)[:300]}\n  go    {str(x)[:600]}\n  blood {str(y)[:600]}")
     tidy("requests")
 
-    # Nobody sees a secret while a request runs, or afterwards.
+    # A proxy that leads hooks.example.com to our server and refuses the rest.
+    asked, keys = [], []
+    class Proxy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_): pass
+        def do_CONNECT(self):
+            asked.append(self.path); keys.append(self.headers.get("Proxy-Authorization"))
+            if self.path != "hooks.example.com:443": return self.send_error(403)
+            self.send_response(200); self.end_headers(); self.close_connection = True
+            with socket.create_connection(("127.0.0.1", port)) as c:
+                while True:
+                    for a, b in ((self.connection, c), (c, self.connection)):
+                        if not select.select([a], [], [], .01)[0]: continue
+                        data = a.recv(65536)
+                        if not data: return
+                        b.sendall(data)
+    proxy = Server(("127.0.0.1", 0), Proxy); threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    at_proxy = f"127.0.0.1:{proxy.server_address[1]}"; through = {"HTTPS_PROXY": f"http://{at_proxy}"}
+
+    # Nobody sees a secret while a request runs, or afterwards. A Mac shows no
+    # environment of its own programs, so a script notes what curl is given.
+    noting = os.path.join(tempfile.tempdir, "noting"); os.mkdir(noting); given = os.path.join(noting, "given")
+    with open(f"{noting}/curl", "w") as f: f.write(f"#!/bin/sh\n{{ echo \"$@\"; env; }} >>'{given}'\nPATH=/usr/bin:/bin exec curl \"$@\"\n")
+    os.chmod(f"{noting}/curl", 0o755)
     secret = "s3cr3t-" + os.urandom(8).hex()
-    for path, more in [("/slow", {}), ("/slow", {"timeout": 1800}), ("/redirect-slow", {}), ("/broken-slow", {})]:
-        got = {}
-        t = threading.Thread(target=lambda: got.update(send(f"{path}?key={secret}-url", "POST", headers=["Authorization", f"Bearer {secret}-header", "X-Q", f'"\\{secret}'], body=f"{secret}-body".encode().hex(), **more)))
-        t.start(); seen, ran, bad = "", 0, []
-        while t.is_alive():
+    closely = {"HTTPS_PROXY": f"http://{secret}-user:{secret}%22%5c@{at_proxy}"}
+    far = "https://hooks.example.com/slow"
+    for path, want, more in [("/slow", 200, {}), ("/slow", "Timeout", {"timeout": 1800}), ("/redirect-slow", 302, {}), ("/broken-slow", "Other", {}), (far, 200, {"env": closely}), (far, "Timeout", {"env": closely, "timeout": 1800})]:
+        more["env"] = {**more.get("env", {}), "PATH": f"{noting}:/usr/bin:/bin"}
+        pool = concurrent.futures.ThreadPoolExecutor(1)
+        t = pool.submit(send, f"{path}?key={secret}-url", "POST", headers=["Authorization", f"Bearer {secret}-header", "X-Q", f'"\\{secret}'], body=f"{secret}-body".encode().hex(), **more)
+        seen, ran, bad = "", 0, []
+        while not t.done():
             now = visible(); seen += now; ran += "--config -" in now
             for folder, dirs, files in os.walk(tmp):
                 if folder != tmp and stat.S_IMODE(os.lstat(folder).st_mode) != 0o700: bad.append(folder)
@@ -650,12 +684,16 @@ def requests():
                     except FileNotFoundError: continue
                     if mode != 0o600: bad.append((f, mode))
             time.sleep(.1)
-        t.join()
+        got = t.result()
+        with open(given) as f: seen += f.read()
+        check("a slow request ends as it should", (got.get("status") or got.get("kind")) == want, (path, want, got))
         check("curl was looked at while it ran", ran > 0, ran)
         check("no secret in arguments or environment", secret not in seen, [l[:300] for l in seen.split("\n") if secret in l][:3])
         check("only the user can read the body's file", not bad, bad)
         check("no secret in the outcome", secret not in json.dumps(got), got)
         tidy("a slow request")
+    kind("the proxy refuses", "Other", send("https://api.example.com/", env=closely), secret)
+    check("the proxy gets its user and password", asked == ["hooks.example.com:443"] * 2 + ["api.example.com:443"] and set(keys) == {"Basic " + base64.b64encode(f'{secret}-user:{secret}"\\'.encode()).decode()}, (asked, keys))
 
     # Redirects are answers and are not followed.
     got = send(f"/redirect?{secret}", "POST", headers=["Authorization", secret], body="00")
@@ -695,34 +733,66 @@ def requests():
     tidy("answers")
 
     # Where a proxy counts.
-    asked = []
-    class Proxy(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *_): pass
-        def do_CONNECT(self): asked.append(self.path); self.send_error(403)
-    proxy = Server(("127.0.0.1", 0), Proxy); threading.Thread(target=proxy.serve_forever, daemon=True).start()
-    through = {"HTTPS_PROXY": f"http://127.0.0.1:{proxy.server_address[1]}"}
-    got = send("https://api.example.com/" + s, env=through); check("proxy", asked == ["api.example.com:443"] and "kind" in got and secret not in json.dumps(got), (asked, got))
-    send("/", env={**through, "NO_PROXY": "localhost"}); check("no proxy", len(asked) == 1, asked)
+    del asked[:], keys[:]
+    got = send("https://api.example.com/" + s, env=through); check("proxy", asked == ["api.example.com:443"] and keys == [None] and "kind" in got and secret not in json.dumps(got), (asked, got))
+    got = send("/", env=through); check("no proxy for this machine", got.get("status") == 200 and len(asked) == 1, (asked, got))
+
+    # Which proxy a request takes, by the variables, as Go's client decides it.
+    r = random.Random(5); pick = lambda *of: r.choice(of)
+    hosts = ["example.com", "api.example.com", "a.b.example.com", "badexample.com", "example.com.", "example.org", "10.1.2.3", "10.9.0.1", "192.168.0.7", "127.0.0.1", "127.9.9.9", "[::1]", "[2001:db8::5]", "[::ffff:10.1.2.3]", "[::ffff:127.0.0.1]", "localhost", "localhost.", "a.localhost", "8.8.8.8", "x_y"]
+    jobs = [{"op": "proxy", "url": f"https://{h}{p}/x"} for h in hosts for p in ("", ":443", ":8443")]
+    def address(): return pick("http://", "http://", "https://", "socks5://", "socks5h://", "HTTP://", "ftp://", "", "", "//", "http:", "http:/", ":", "h t://", "1http://") + pick("", "", "", "user:pass@", "user@", "u:p:q@", "a@b:c@", "u%40x:%22%3a@", "u%zz@", "é:x@", ":@", "@", "<:>@") + pick("proxy.example", "proxy.example", "10.0.0.1", "[::1]", "[fe80::1%25en0]", "[::1", "LOCALHOST", "", "a b", "é.example", "x%41", "p_q", "a:b") + pick("", ":3128", ":3128", ":", ":0", ":99999", ":x", ":080") + pick("", "", "/", "/%zz", "/p?q#f", "?%", "#%", "\t")
+    def entry(): return pick("", " ", "\u00a0") + pick(*hosts, "*", ".example.com", "*.example.com", "*.", ".", "EXAMPLE.com", "com", "ample.com", "10.0.0.0/8", "10.1.0.0/016", "10.0.0.0/33", "10.0.0.0/", "010.0.0.0/8", "::/0", "0.0.0.0/0", "2001:db8::/32", "::ffff:10.0.0.0/104", "::ffff:10.0.0.0/90", "::1", "2001:db8::5", "[2001:db8::5]", "::ffff:10.1.2.3", "a/b", "[", "[x]:1", "a:b:c", "") + pick("", "", "", ":443", ":8443", ":", ":x") + pick("", " ")
+    def variables(i):
+        out = {pick("HTTPS_PROXY", "HTTPS_PROXY", "https_proxy"): address() if i % 2 else "http://proxy.example:3128"}
+        if i % 4: out[pick("NO_PROXY", "NO_PROXY", "no_proxy")] = ",".join(entry() for _ in range(r.randrange(4)))
+        if not i % 9: out["https_proxy"], out["no_proxy"] = "http://other.example", "example.org"
+        return out
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        said = [(v, pool.submit(ask, "go", jobs, **v), pool.submit(ask, "blood", jobs, **v)) for v in [{}, *map(variables, range(1500))]]
+        for v, a, b in said: compare_plain(f"proxy {v}", jobs, a.result(), b.result())
+    ways = [x if isinstance(x, str) else x["scheme"] for _, a, _ in said for x in a.result()]; ways = {w: ways.count(w) for w in set(ways)}
+    check("proxies", len(ways) == 5 and min(ways.values()) > 200, ways)
 
     # Public callbacks and tailnet webhooks, with a name server of our own. A
     # script stands in for curl: it notes what it was told and leads the checked
-    # address to our server.
+    # addresses to our server, one to a port of it that refuses, and one to an
+    # address where nobody answers.
+    v4, v6, refuses, silent = "93.184.215.14", "2606:2800:21f:cb07:6820:80da:af6b:8b2c", "2606:2800::7", "93.184.215.15"
     stand = os.path.join(tempfile.tempdir, "stand"); os.mkdir(stand); told = os.path.join(stand, "told")
-    with open(f"{stand}/curl", "w") as f: f.write(f"""#!/bin/sh
-echo "$@" >>'{told}'; cat >'{told}.now'; cat '{told}.now' >>'{told}'
-sed -e 's/^connect-to = .*[:]\\(9999\\)"$/connect-to = "::127.0.0.1:{closed}"/' -e 't' -e 's/^connect-to = .*/connect-to = "::127.0.0.1:{port}"/' '{told}.now' | PATH=/usr/bin:/bin curl "$@"
+    with open(f"{stand}/curl", "w") as f: f.write(f"""#!{sys.executable} -I
+import re, subprocess, sys
+text = sys.stdin.read(); open({told!r}, "a").write(" ".join(sys.argv[1:]) + "\\n" + text)
+def lead(m):
+    to = [{{"{silent}": "127.0.0.2", "[{refuses}]": "[::1]"}}.get(a, "127.0.0.1") for a in m[2].split(",")]
+    return f'resolve = "{{m[1]}}:{port}:{{",".join(to)}}"'
+text = re.sub(r'^resolve = "([^:"]+):\\d+:(.*)"$', lead, text, flags=re.M)
+text = re.sub(r'^(connect-to = "::[^:"]+):\\d+"$', r'\\1:{port}"', text, flags=re.M)
+sys.exit(subprocess.run(["curl", *sys.argv[1:]], input=text.encode(), env={{**__import__("os").environ, "PATH": "/usr/bin:/bin"}}).returncode)
 """)
     os.chmod(f"{stand}/curl", 0o755)
+    # On a Mac nobody has 127.0.0.2. Elsewhere it is a server whose queue is full.
+    full = [socket.socket() for _ in range(9)]
+    try: full[0].bind(("127.0.0.2", port))
+    except OSError: pass
+    else:
+        full[0].listen(0)
+        for c in full[1:]: c.setblocking(False); c.connect_ex(("127.0.0.2", port))
     def led(where, route, addresses, name="hooks.example.com", **more):
         for f in [told, told + ".now"]:
             if os.path.exists(f): os.unlink(f)
         got = send(where, "POST", route=route, dns={name: addresses, "other.example": ["93.184.215.14"]}, body="00", env={**through, "PATH": f"{stand}:/usr/bin:/bin"}, **more)
-        return got, re.findall(r'^connect-to = "(.*)"$', open(told).read(), re.M) if os.path.exists(told) else []
-    v4, v6 = "93.184.215.14", "2606:2800:21f:cb07:6820:80da:af6b:8b2c"
-    for addresses, pins in [([v4], [f"::{v4}:443"]), ([v6, v4], [f"::[{v6}]:443"]), ([f"::ffff:{v4}"], [f"::{v4}:443"])]:
+        if not os.path.exists(told): return got, []
+        # A name that is in no name server, and the checked addresses for it.
+        name, at = re.findall(r'^connect-to = "::(\S+\.invalid):(\d+)"$', open(told).read(), re.M)[0]
+        return got, re.findall(rf'^resolve = "{name}:({at}:.*)"$', open(told).read(), re.M)
+    for addresses, pins in [([v4], [f"443:{v4}"]), ([v6, v4], [f"443:[{v6}],{v4}"]), ([f"::ffff:{v4}"], [f"443:{v4}"])]:
         got, to = led("https://hooks.example.com/x", "public", addresses); check("public", got.get("status") == 200 and to == pins, (got, to))
-    got, to = led("https://Hooks.Example.com.:8443/x", "public", [v4]); check("public port", to == [f"::{v4}:8443"], (got, to))
-    got, to = led("https://hooks.example.com:9999/x", "public", [v4, v6]); check("the next address after a refusal", got.get("kind") == "Refused" and to == [f"::{v4}:9999", f"::[{v6}]:9999"], (got, to))
+    got, to = led("https://Hooks.Example.com.:8443/x", "public", [v4]); check("public port", to == [f"8443:{v4}"], (got, to))
+    got, to = led("https://hooks.example.com/x", "public", [refuses]); check("refused", got.get("kind") == "Refused", (got, to))
+    got, to = led("https://hooks.example.com/x", "public", [refuses, v4]); check("the next address after a refusal", got.get("status") == 200, (got, to))
+    got, to = led("https://hooks.example.com/x", "public", [silent], timeout=1500); check("silence", got.get("kind") == "Timeout", (got, to))
+    got, to = led("https://hooks.example.com/x", "public", [silent, v4], timeout=5000); check("the next address after silence", got.get("status") == 200, (got, to))
     check("public goes by no proxy", len(asked) == 1, asked)
     for bad in [[v4, "10.0.0.1"], ["127.0.0.1", v4], ["100.100.1.1"], ["fd7a:115c:a1e0::5"], [v6, "::1"], ["::ffff:192.168.1.1"], ["169.254.169.254"], ["64:ff9b::a00:1"]]:
         got, to = led("https://hooks.example.com/x" + s, "public", bad); kind("mixed answers", "Blocked", got, secret); check("mixed answers: curl is not run", to == [] and not os.path.exists(told), to)
@@ -731,9 +801,9 @@ sed -e 's/^connect-to = .*[:]\\(9999\\)"$/connect-to = "::127.0.0.1:{closed}"/' 
     got, to = led("https://hooks.example.com/x", "public", []); kind("no address", "NotFound", got)
     got, to = led("http://hooks.example.com/x", "public", [v4]); kind("public http", "BadRequest", got)
     tail = "mac.example.ts.net"
-    for u, a, pin in [(f"https://{tail}/x", ["100.101.1.2"], "::100.101.1.2:443"), (f"https://{tail}./x", ["fd7a:115c:a1e0::5"], "::[fd7a:115c:a1e0::5]:443")]:
+    for u, a, pin in [(f"https://{tail}/x", ["100.101.1.2"], "443:100.101.1.2"), (f"https://{tail}./x", ["fd7a:115c:a1e0::5"], "443:[fd7a:115c:a1e0::5]")]:
         got, to = led(u, "tailnet", a, tail); check("tailnet", got.get("status") == 200 and to == [pin], (got, to))
-    got, to = led(f"http://100.101.1.2:8644/x", "tailnet", [], tail); check("tailnet by http", to == ["::100.101.1.2:8644"] and 'proto = "=http,https"' in open(told).read(), (got, to))
+    got, to = led(f"http://100.101.1.2:8644/x", "tailnet", [], tail); check("tailnet by http", to == ["8644:100.101.1.2"] and 'proto = "=http,https"' in open(told).read(), (got, to))
     for u, a in [(f"https://{tail}/", ["100.101.1.2", v4]), (f"https://{tail}/", ["127.0.0.1"]), ("https://hooks.example.com/", ["100.101.1.2"]), ("http://127.0.0.1/", []), (f"https://{v4}/", []), ("https://evilts.net/", ["100.101.1.2"])]:
         got, to = led(u, "tailnet", a, u.split("/")[2] or tail); kind("not the tailnet", "Blocked", got); check("not the tailnet: curl is not run", not os.path.exists(told), to)
     # The name in the certificate counts, not the address.
