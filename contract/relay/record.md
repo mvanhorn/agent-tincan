@@ -53,7 +53,7 @@ that are not needed by hand.
 
 The scripted run in `internal/cli/relay_record_test.go` writes 1.8 KB per
 request. That is everything around a request too: Tailscale lookups, sends
-and timed work. A poll that finds nothing is about half of that. Three things
+and timed work. A poll that finds nothing is about 0.7 KB. Three things
 are counted apart: an attachment takes four thirds of its size, the clock's
 own lines take 1.2 MB a day, and each start adds a copy of the state.
 
