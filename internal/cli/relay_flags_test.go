@@ -151,7 +151,7 @@ func TestEmailReplyInboxes(t *testing.T) {
 		"grokbot":  {Method: wake.Email, EmailTo: "g@example.com", AgentMailFrom: "a@agentmail.to", AgentMailKey: "k1"},
 		"hermes":   {Method: wake.Webhook, URL: "https://h.example"},
 	}
-	got := emailReplyInboxes(cfg)
+	got := emailReplyInboxes(cfg, nil)
 	if len(got) != 2 || got[0].Agent != "alpha" || got[0].Address != "alpha@example.com" || got[1].Agent != "instinct" || got[1].Address != "i@example.com" {
 		t.Fatalf("inboxes = %+v, want alpha and instinct", got)
 	}
@@ -160,7 +160,7 @@ func TestEmailReplyInboxes(t *testing.T) {
 			t.Fatalf("%s has no mailbox", in.Agent)
 		}
 	}
-	if emailReplyInboxes(wake.Config{"grokbot": cfg["grokbot"]}) != nil {
+	if emailReplyInboxes(wake.Config{"grokbot": cfg["grokbot"]}, nil) != nil {
 		t.Fatal("an agent without include_requests is polled")
 	}
 }

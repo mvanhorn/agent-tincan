@@ -25,6 +25,7 @@ import (
 
 	"github.com/mvanhorn/agent-tincan/internal/envelope"
 	"github.com/mvanhorn/agent-tincan/internal/mcpserver"
+	"github.com/mvanhorn/agent-tincan/internal/relay"
 )
 
 const (
@@ -62,6 +63,7 @@ type EventHubOptions struct {
 	MaxEventLogPerAgent    int
 	StreamBufferSize       int
 	MinHeartbeat           time.Duration
+	Recorder               relay.Recorder
 }
 
 type eventStream struct {
@@ -99,6 +101,7 @@ type EventHub struct {
 	validateURL   func(string) (*url.URL, error)
 	verifyClient  *http.Client
 	deliverClient *http.Client
+	rec           relay.Recorder
 
 	publishMu  sync.Mutex
 	agentLocks map[string]*sync.Mutex
@@ -191,8 +194,9 @@ func NewEventHub(db *sql.DB, opts EventHubOptions) (*EventHub, error) {
 		minHeartbeat:           minHeartbeat,
 		streamBufSize:          streamBufSize,
 		validateURL:            ValidateCallbackURL,
-		verifyClient:           SafeWebhookClient(verifyTimeout),
-		deliverClient:          SafeWebhookClient(deliverTimeout),
+		verifyClient:           opts.Recorder.Client("callback", SafeWebhookClient(verifyTimeout)),
+		deliverClient:          opts.Recorder.Client("callback", SafeWebhookClient(deliverTimeout)),
+		rec:                    opts.Recorder,
 		agentLocks:             map[string]*sync.Mutex{},
 		streams:                map[string]map[*eventStream]struct{}{},
 		sentTimes:              map[string][]time.Time{},
@@ -643,6 +647,7 @@ func (h *EventHub) run() {
 		case <-pollTicker.C:
 			h.processDue(h.ctx)
 		case <-sweepTicker.C:
+			h.rec.Timed("subscriptions")
 			if n, err := h.store.SweepExpired(h.ctx); err != nil {
 				log.Printf("gateway events: sweep expired: %v", err)
 			} else if n > 0 {
