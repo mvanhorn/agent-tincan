@@ -113,7 +113,7 @@ func historyCmd() *cobra.Command {
 				if list <= 0 || list > 200 {
 					return errors.New("--list must be between 1 and 200")
 				}
-				opts.Offset, opts.Archived = offset, archived
+				opts.Paged, opts.Offset, opts.Archived = cmd.Flags().Changed("offset"), offset, archived
 				page, err = r.List(cmd.Context(), list, opts)
 			} else {
 				q := history.Query{Source: r.Source(), Mode: history.ModeLatest, WantImages: imagesDir != ""}

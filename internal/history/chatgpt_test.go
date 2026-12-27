@@ -473,23 +473,36 @@ func manyChatsFake(n int, needle string) *fakeChannel {
 // goes to the extension with it.
 func TestChatGPTListPages(t *testing.T) {
 	ctx := context.Background()
+	used := filepath.Join(t.TempDir(), "used.json")
+	for _, id := range []string{"c000", "c019", "c150"} {
+		if err := recordWebUsed(used, id, liveNow); err != nil {
+			t.Fatal(err)
+		}
+	}
 	ch := manyChatsFake(230, "")
 	r := newTestChatGPT(ch)
-	seen := map[string]bool{}
-	for offset := 0; offset < 300; offset += MaxListCount {
-		page, err := r.List(ctx, MaxListCount, Options{Offset: offset, Archived: offset == 200})
+	r.AgentChats = used
+	const count = 20
+	seen := map[string]int{}
+	for offset := 0; offset < 240; offset += count {
+		page, err := r.List(ctx, count, Options{Paged: true, Offset: offset, Archived: offset == 200})
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, c := range page.Conversations {
-			seen[c.ID] = true
+			seen[c.ID]++
 		}
 	}
-	if len(seen) != 230 {
-		t.Fatalf("listed %d chats, want 230", len(seen))
+	if len(seen) != 227 {
+		t.Fatalf("listed %d chats, want 230 without the web agents' 3", len(seen))
+	}
+	for id, n := range seen {
+		if n != 1 {
+			t.Fatalf("%s is on %d pages", id, n)
+		}
 	}
 	for i, call := range ch.calls {
-		if want := (OpArgs{Count: MaxListCount, Offset: i * MaxListCount, Archived: i == 2}); call.Args != want {
+		if want := (OpArgs{Count: count, Offset: i * count, Archived: i == 10}); call.Args != want {
 			t.Fatalf("call %d asked %+v, want %+v", i, call.Args, want)
 		}
 	}

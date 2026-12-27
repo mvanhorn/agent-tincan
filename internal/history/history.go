@@ -233,7 +233,10 @@ type Options struct {
 	Whole bool
 	// Offset and Archived pick which of ChatGPT's conversations List
 	// lists: Offset skips that many of the newest, and Archived lists the
-	// archived ones instead. Other sources ignore them.
+	// archived ones instead. Paged keeps a page to exactly the count
+	// conversations at Offset, so that pages never overlap; left out ones
+	// make it shorter. Other sources ignore them.
+	Paged    bool
 	Offset   int
 	Archived bool
 }

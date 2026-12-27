@@ -114,7 +114,7 @@ func (l *live) List(ctx context.Context, count int, opts Options) (Page, error) 
 	// Skipped web agent chats must not use up the count, so ask for
 	// enough extra to cover them.
 	fetch := count
-	if !opts.All {
+	if !opts.All && !opts.Paged {
 		fetch += len(owned)
 	}
 	var from OpArgs
