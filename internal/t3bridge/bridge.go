@@ -1172,9 +1172,16 @@ func (b *Bridge) onThreadSettledLocked(ctx context.Context, snap StateData, m Mi
 		}
 	}
 
+	oneShotReady, oneShotRetry := oneShotSettleReady(tr.IsRunning(), m.RunID, curRunID)
 	consumed := map[string]struct{}{}
 	for _, w := range watches {
 		if !watchWantsEvent(w, "thread.run_settled") {
+			continue
+		}
+		if w.OneShot && !oneShotReady {
+			if oneShotRetry {
+				allOK = false
+			}
 			continue
 		}
 		body := formatSettledSummary(tr, m.Outcome, w.Note)
@@ -1656,6 +1663,21 @@ func formatPendingQuestion(threadID string, pq PendingQuestion) string {
 		}
 	}
 	return sb.String()
+}
+
+// oneShotSettleReady reports whether a run_settled event may consume a one-shot
+// watch. A settle for an earlier run than the thread's current one (delayed,
+// retried or replayed) is skipped, so the watch waits for the current run's own
+// settle. A settle naming the current run, or naming no run, while T3 still
+// reports the thread running is retried rather than answered with interim text.
+func oneShotSettleReady(running bool, settledRunID, curRunID string) (ready, retry bool) {
+	if settledRunID != "" && curRunID != "" && settledRunID != curRunID {
+		return false, false
+	}
+	if running {
+		return false, true
+	}
+	return true, false
 }
 
 func watchWantsEvent(w ThreadWatch, ev string) bool {
