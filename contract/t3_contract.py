@@ -5,7 +5,7 @@ Everything is on loopback in temporary homes: a relay of its own for each binary
 and a stand-in for the T3 Code server. The programs run without tincan-go
 beside them, so what the other binary says is its own.
 """
-import atexit, concurrent.futures, json, os, re, select, shutil, subprocess, sys, tempfile, time
+import atexit, concurrent.futures, http.server, json, os, re, select, shutil, subprocess, sys, tempfile, threading, time
 
 # Everything this run writes goes here and is removed when it ends.
 tempfile.tempdir = os.environ["TMPDIR"] = os.path.realpath(tempfile.mkdtemp(prefix="tincan-contract-"))
@@ -21,7 +21,7 @@ def scrub(s, home):
     s = re.sub(r"\bgroup-[A-Z2-7]{26}\b", "<group>", s)
     s = re.sub(r"\bcli-\d{16,}\b", "cli-<n>", s)
     s = re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:\d\d)", lambda m: m.group() if m.group() in KNOWN else "<time>", s)
-    s = re.sub(r"127\.0\.0\.1:\d+", "<addr>", s)
+    s = re.sub(r"(127\.0\.0\.1|localhost):\d+", r"<\1>", s)
     s = re.sub(r"\b(REPLY|TASK) [A-Z2-7]{16}\b", r"\1 <mark>", s)
     s = re.sub(r"\b\d\d:\d\d\b", "<clock>", s)
     return re.sub(r"\b(just now|\d+s( ago)?)", "<age>", s)
@@ -103,6 +103,49 @@ class Host:
         line, _, self.buf = self.buf.partition(b"\n"); return json.loads(line)
     def tool(self, name, **a): return "\n".join(c.get("text", "") for c in self.ask("tools/call", {"name": name, "arguments": a})["result"]["content"])
     def close(self): self.p.stdin.close(); return self.p.wait(15)
+
+
+class T3:
+    """A stand-in for the T3 Code server. `say` holds what each tool or method
+    answers: its result, or a function of its arguments. `calls` is what was asked."""
+    def __enter__(self):
+        self.say, self.calls, self.lock, t3 = {}, [], threading.Lock(), self
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *a): pass
+            def answer(self, status, body, kind="application/json", **headers):
+                body = body if isinstance(body, bytes) else body.encode() if isinstance(body, str) else json.dumps(body).encode()
+                self.send_response(status); self.send_header("Content-Type", kind); self.send_header("Content-Length", str(len(body)))
+                for k, v in headers.items(): self.send_header(k, v)
+                self.end_headers(); self.wfile.write(body)
+            def do_GET(self): self.do_POST()
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0)); t3.serve(self, body)
+        class Server(http.server.ThreadingHTTPServer):
+            daemon_threads, request_queue_size = True, 64
+            def handle_error(self, *a): pass
+        self.server = Server(("127.0.0.1", 0), Handler); self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, args=(.05,), daemon=True).start(); return self
+
+    def __exit__(self, *a): self.server.shutdown(); self.server.server_close()
+
+    def serve(self, h, body):
+        q = json.loads(body); p = dict(q["params"]); meta = p.pop("_meta"); method, name = q["method"], p.get("name", "")
+        with self.lock: self.calls.append((name or method, p.get("arguments", p), q["jsonrpc"], meta, {k: h.headers.get(k) for k in ("Authorization", "Content-Type", "Accept", "MCP-Protocol-Version", "MCP-Method", "MCP-Name")}, h.command, h.path))
+        said = self.say.get(name if method == "tools/call" else method, {})
+        if callable(said): said = said(p.get("arguments", p))
+        if isinstance(said, tuple): return h.answer(*said[:3], **(said[3] if len(said) > 3 else {}))
+        if method == "tools/call" and not (isinstance(said, dict) and ("content" in said or "structuredContent" in said or "isError" in said)): said = {"structuredContent": said, "content": [{"type": "text", "text": json.dumps(said)}]}
+        h.answer(200, {"jsonrpc": "2.0", "id": q["id"], "result": said})
+
+    def asked(self):
+        "The calls since the last look, told apart from another run's by nothing but the port."
+        with self.lock: calls, self.calls = self.calls, []
+        return calls
+
+
+def failed(text): return {"isError": True, "content": [{"type": "text", "text": text}]}
+def signed_in(run, t3, **more): return run.write(run.t3 + "/t3-auth.json", {"origin": t3.url, "token": "secret-token", **more})
 
 
 def in_order(path):
@@ -200,6 +243,50 @@ def watching(run):
     run("t3", "watch", THREAD, "--notify", "a", "--config", "~/else/muse.json", code=0); run.file(there);
 
 
+OPUS = {"id": "claude-opus-5", "label": "Claude Opus", "options": [{"id": "effort", "values": ["low", "medium", "high", "xhigh"], "default": "high"}, {"id": "thinking", "values": [True, 1, 1.5, None, 32000, 2500000], "default": 1}]}
+MODELS = {"runtimeMode": "auto", "interactionMode": "default", "inheritedProviderInstanceId": "p", "inheritedModel": "m", "more": 1, "providers": [
+    {"providerInstanceId": "off", "driverKind": "claudeAgent", "models": [{"id": "claude-opus-4"}], "canRunChildTask": False},
+    {"providerInstanceId": "odd", "driverKind": "other", "displayName": "Odd <&>", "models": [{"id": "sol-1", "label": "sol-1"}, {"id": "x/opus-like"}], "canRunChildTask": True},
+    {"providerInstanceId": "agy", "driverKind": "antigravity", "models": [{"id": "gemini-4-neon"}, {"id": "gemini-4-flash", "label": "Quick"}], "canRunChildTask": True},
+    {"providerInstanceId": "codex", "driverKind": "codex", "models": [{"id": "gpt-astra", "options": [{"id": "reasoningEffort"}]}, {"id": "gpt-sol", "options": [{"id": "Variant", "values": [1, "Min", "Low"]}]}], "runtimeModes": ["auto"], "canRunChildTask": True},
+    {"providerInstanceId": "claude-home", "driverKind": "claudeAgent", "models": [OPUS, {"id": "claude-haiku-5", "label": ""}], "canRunChildTask": True},
+    {"providerInstanceId": "empty", "driverKind": "opencode", "models": [], "canRunChildTask": True}]}
+PROJECTS = {"projects": [{"id": "p1", "title": "First", "workspaceRoot": "/src/one/"}, {"id": "P2", "title": " Second ", "workspaceRoot": "/src/two", "defaultModelSelection": {"model": "claude-haiku-5", "instanceId": "claude-home"}}, {"id": "p3", "title": "", "workspaceRoot": ""}]}
+THREADS = {"threads": [{"threadId": THREAD, "id": "other", "projectId": "p1", "projectTitle": "First", "title": " A <title> & é ", "link": "https://app.t3.codes/x", "status": "running", "branch": "b", "model": "m", "provider": "q", "settled": True, "more": 1}, {"id": "second"}]}
+# Every way a call can end badly, by what the server says.
+BAD = {"no sign-in": (401, "secret-token", "text/plain"), "forbidden": (403, {"error": {"code": 1, "message": "no"}}, "application/json"), "an error": (200, {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "a <b> error", "data": {"x": 1}}}, "application/json"),
+    "an error by status": (500, {"error": {"code": 5, "message": "five"}}, "application/json"), "only a status": (502, "<html>", "text/html"), "a status with a result": (500, {"result": {}}, "application/json"), "elsewhere": (302, "", "text/plain", {"Location": "/mcp"}), "nowhere": (302, "", "text/plain"),
+    "refused": failed("OrchestratorMcpFailure: {\"code\": \"forbidden\"}"), "refused in silence": {"isError": True, "content": []}, "no payload": {"content": []}, "text": {"content": [{"type": "image"}, {"type": "text", "text": " "}, {"type": "text", "text": "words"}]}}
+
+
+def looking(run):
+    "t3 threads, models and switch, and every way a call to T3 Code can fail."
+    own = run.config(run.t3 + "/t3.json", "http://127.0.0.1:1", "t3"); auth = run.t3 + "/t3-auth.json"; run("t3", "threads", code=1); run("t3", "models", "--config", run.home + "/none/t3.json", code=1)
+    with T3() as t3:
+        def tell(*args, **env): run("t3", *args, **env); run.note("asked", t3.asked())
+        signed_in(run, t3); os.chmod(auth, 0o640); tell("models"); os.chmod(auth, 0o600); t3.say.update(t3_project_list=PROJECTS, t3_thread_list=THREADS, orchestrator_capabilities=MODELS)
+        for args in ([], ["--json"], ["--running", "--limit", "3"], ["--limit", "0"], ["--limit=-1", "--running=false"], ["--project", " FIRST "], ["--project", "two"], ["--project", "one"], ["--project", "second"], ["--project", "p2", "--running"], ["--project", " "], ["--project", "."], ["--project", "no \"such\""]): tell("threads", *args)
+        for said in ({"threads": [], "items": THREADS["threads"]}, {"threads": []}, {"items": None}, {}, {"content": [{"type": "text", "text": "x"}, {"type": "text", "text": json.dumps(THREADS)}]}, {"structuredContent": None, "content": [{"type": "text", "text": json.dumps(THREADS)}]}): t3.say["t3_thread_list"] = said; tell("threads"); tell("threads", "--json")
+        for args in ([], ["--json"]): tell("models", *args)
+        for said in ({}, {"providers": []}, {"providers": [{"canRunChildTask": True}]}, {"runtimeMode": "x", "providers": [{"models": [{"id": "a", "options": []}], "canRunChildTask": True}]}): t3.say["orchestrator_capabilities"] = said; tell("models"); tell("models", "--json")
+        for name, said in BAD.items(): run.note(name); t3.say["orchestrator_capabilities"] = said; tell("models"); tell("switch", THREAD, "--model", "opus")
+        t3.say["orchestrator_capabilities"] = MODELS; tell("switch", "a b", "--model", "opus"); tell("switch", THREAD); tell("switch", THREAD, "--model", " ")
+        now = {"threadId": THREAD, "provider": "claudeAgent", "instanceId": "claude-home", "model": "claude-opus-5"}; t3.say["t3_thread_configure"] = now
+        for model in ("opus", "OPUS", "Claude Opus", "sonnet", "haiku", "codex", "astra", "sol", "neon", "flash", "quick", "gemini", "claude", "claudeAgent", "claude-code", "opencode", "antigravity", "claude-home", "odd", "off", "empty", "claude-opus-4", "x/OPUS-like", "deepseek", "mythos", "fable", "new-model"): tell("switch", THREAD, "--model", model)
+        for provider, model in (("claude", ""), ("claude-code", "haiku"), ("openai", ""), ("agy", "flash"), ("gemini", "nothing like it"), ("off", ""), ("off", "opus"), ("other", "opus"), ("odd", ""), ("empty", ""), ("empty", "m"), ("CODEX", " gpt-sol ")): tell("switch", THREAD, "--provider", provider, "--model", model)
+        for effort in ("low", "MAX", "xhigh", "med", "medium", "min", "minimal", "none"):
+            tell("switch", THREAD, "--effort", effort); tell("switch", THREAD, "--model", "astra", "--effort", effort); tell("switch", THREAD, "--model", "sol", "--effort", effort)
+        for said in ({**now, "modelSelection": {"provider": "codex", "model": "gpt-sol"}}, {**now, "modelSelection": {"instanceId": "agy", "provider": "codex", "model": ""}}, {"provider": "codex", "model": "gpt-sol"}, {"instanceId": "codex"}, {}, failed("thread not found")): t3.say["t3_thread_configure"] = said; tell("switch", THREAD, "--effort", "low"); tell("switch", THREAD, "--provider", "codex")
+        # Where the server is: named, in the sign-in, or running on this machine.
+        t3.say["orchestrator_capabilities"] = {}
+        for url in (t3.url + "/mcp/", "http://localhost:" + t3.url.split(":")[2], "http://example.com", "ftp://x", " "): tell("models", "--t3-url", url)
+        signed_in(run, t3, origin=""); tell("models"); os.makedirs(run.home + "/.t3/userdata"); os.makedirs(run.home + "/else/userdata"); here = run.home + "/.t3/userdata/server-runtime.json"
+        for said in ("{", {}, {"origin": "http://example.com"}, {"origin": t3.url + "/", "serverVersion": "1"}): run.write(here, said); tell("models")
+        shutil.move(here, run.home + "/else/userdata/server-runtime.json"); tell("models"); tell("models", "--t3-home", "~/else"); tell("models", T3CODE_HOME=run.home + "/else")
+        theirs = run.write(run.home + "/else/muse.json", {"relay": "http://127.0.0.1:1", "agent": "muse"}); signed_in(run, t3); tell("models", TINCAN_CONFIG=theirs)
+    run("t3", "models", code=1); run("t3", "threads", "--project", "x", code=1); run("t3", "switch", THREAD, "--model", "opus", code=1)
+
+
 def played(case, binary):
     "What a case noted with one binary, and what went wrong."
     run = Runner(binary)
@@ -212,10 +299,11 @@ def played(case, binary):
 
 bad = 0
 only = sys.argv[4:]
-cases = [case for case in [routes_cli, routes_mcp, together, watching] if not only or case.__name__ in only]
+cases = [case for case in [routes_cli, routes_mcp, together, watching, looking] if not only or case.__name__ in only]
 # Each has a home and a relay of its own, so they need not wait for each other.
 with concurrent.futures.ThreadPoolExecutor(6) as pool: ran = [(case, [pool.submit(played, case, binary) for binary in (go, other)]) for case in cases]
 for case, runs in ran:
+    if os.environ.get("T3_CONTRACT_SHOW"): print("\n".join(str(step) for step in runs[1].result()[0]))
     logs, broken = zip(*(r.result() for r in runs))
     broken = [why for why in broken if why]
     for why in broken:

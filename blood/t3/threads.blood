@@ -1,0 +1,84 @@
+namespace tincan.t3
+
+// T3 Code's threads and projects.
+
+/// Which threads to list. Without a project it is those of all.
+struct Search { project: str = "", statuses: Vec<str> = [], settled: Option<bool> = .None, limit: i64 = 0 }
+
+/// A list of T3 Code's, which can be missing.
+struct Threads { list: Vec<std.json.Value>, missing: bool }
+
+fn list_threads(s: Server, q: Search) -> Threads needs { Wire } fails { Trouble } {
+    let a = members()
+    if q.project != "" { a.always("projectId", q.project) } else { a.yes("allProjects", true) }
+    if !q.statuses.is_empty() { a.raw("statuses", std.json.encode(q.statuses)) }
+    if q.settled is .Some(b) { a.raw("settled", "$b") }
+    a.count("limit", if q.limit > 0 { q.limit } else { 15 })
+    let v = call_tool(s, "t3_thread_list", a)?
+    Threads { list: listed(v, ["threads", "items"]), missing: tincan.node(v, "items").is_null() }
+}
+
+fn projects(s: Server) -> Vec<std.json.Value> needs { Wire } fails { Trouble } {
+    let a = members()
+    a.count("limit", 100)
+    listed(call_tool(s, "t3_project_list", a)?, ["projects"])
+}
+
+/// The last part of a path, as Go's filepath.Base has it.
+fn last_part(path: str) -> str {
+    if path == "" { return "." }
+    let whole = strip_end(path, "/")
+    if whole == "/" { whole } else { tincan.base_name(whole) }
+}
+
+fn id_of(thread: std.json.Value) -> str {
+    let id = tincan.field(thread, "threadId")
+    if id == "" { tincan.field(thread, "id") } else { id }
+}
+
+fn threads_command(g: tincan.Given) -> str needs { Wire, std.sys.Env } fails { Trouble } {
+    let given = tincan.value(g, "project")
+    let q = Search { limit: tincan.whole(g, "limit", 20) ?? 0 }
+    if tincan.on(g, "running") { q.statuses = ["running", "starting", "queued", "preparing", "waiting"] }
+    let s = server_for(g)?
+    let got = try {
+        let want = std.text.lower(tincan.trim_space(given))
+        if want != "" {
+            for p in projects(s)? {
+                if q.project == "" && [std.text.lower(tincan.field(p, "id")), std.text.lower(tincan.field(p, "title")), std.text.lower(last_part(tincan.field(p, "workspaceRoot")))].to_vec().contains(want) { q.project = tincan.field(p, "id") }
+            }
+            if q.project == "" { fail plain("T3 project ${tincan.quote(given)} not found") }
+        }
+        list_threads(s, q)?
+    }
+    close_server(move s)
+    let found = got?
+    if tincan.on(g, "json") {
+        if found.list.is_empty() { return if found.missing { "null\n" } else { "[]\n" } }
+        return "${tincan.pretty(threads_text(found.list))}\n"
+    }
+    if found.list.is_empty() { return "No matching T3 threads.\n" }
+    let out = ""
+    for t in found.list {
+        let status = tincan.field(t, "status")
+        let link = tincan.field(t, "link")
+        out.push("- [${if status == "" { "idle" } else { status.clone() }}] ${title_of(t)} (${id_of(t)})${if link == "" { "" } else { " $link" }}\n")
+    }
+    out
+}
+
+fn title_of(thread: std.json.Value) -> str {
+    let title = tincan.trim_space(tincan.field(thread, "title"))
+    if title == "" { "(untitled)" } else { title }
+}
+
+fn threads_text(list: Vec<std.json.Value>) -> str {
+    let out: Vec<str> = []
+    for t in list {
+        let m = members()
+        for k in ["threadId", "id", "projectId", "projectTitle", "title", "link", "status", "branch", "model", "provider"] { m.always(k, tincan.field(t, k)) }
+        m.raw("settled", "${tincan.flag(t, "settled")}")
+        out.push(m.done())
+    }
+    "[${std.text.join(out, ",")}]"
+}

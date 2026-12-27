@@ -1,0 +1,256 @@
+namespace tincan.t3
+
+// Which provider and model a thread gets, from the words a teammate uses for
+// them and what T3 Code says it has.
+
+struct Offered { id: str, label: str, options: Vec<(str, Vec<std.json.Value>)> }
+
+struct Provider { id: str, driver: str, models: Vec<Offered> }
+
+/// What T3 Code calls a model, with the option that sets its effort.
+struct Model { provider: str = "", instance: str = "", model: str, effort: Option<(str, str)> = .None }
+
+fn model_text(m: Model) -> str {
+    let out = members()
+    out.text("provider", m.provider)
+    out.text("instanceId", m.instance)
+    out.always("model", m.model)
+    if m.effort is .Some(e) { out.raw("options", tincan.object([(e.0.clone(), std.json.encode(e.1))])) }
+    out.done()
+}
+
+/// The providers in `caps` that threads can be given to.
+fn providers_in(caps: std.json.Value) -> Vec<Provider> {
+    let out: Vec<Provider> = []
+    for p in listed(caps, ["providers"]) {
+        if !tincan.flag(p, "canRunChildTask") { continue }
+        let models: Vec<Offered> = []
+        for m in listed(p, ["models"]) {
+            let options: Vec<(str, Vec<std.json.Value>)> = []
+            for o in listed(m, ["options"]) { options.push((tincan.field(o, "id"), listed(o, ["values"]))) }
+            models.push(Offered { id: tincan.field(m, "id"), label: tincan.field(m, "label"), options })
+        }
+        out.push(Provider { id: tincan.field(p, "providerInstanceId"), driver: tincan.field(p, "driverKind"), models })
+    }
+    out
+}
+
+/// The provider and model meant by `provider`, `model` and `effort`, any of
+/// which can be "", or `.None` when T3 Code has nothing to choose.
+fn pick_model(all: Vec<Provider>, provider: str, model: str, effort: str) -> Option<Model> {
+    let want = tincan.trim_space(provider)
+    let name = tincan.trim_space(model)
+    let level = std.text.lower(tincan.trim_space(effort))
+    if want != "" {
+        let .Some(p) = named_provider(all, want) else { return if name == "" { .None } else { .Some(Model { provider: want, model: name }) } }
+        let found: Option<Offered> = if name != "" { named_model(p, name) } else if p.models.is_empty() { .None } else { .Some(p.models[0].clone()) }
+        if found is .Some(m) { return .Some(chosen(p, m, level)) }
+        return if name == "" { .None } else { .Some(Model { provider: p.driver.clone(), instance: p.id.clone(), model: name }) }
+    }
+    if name == "" {
+        for p in preferred(all) { if !p.models.is_empty() { return .Some(chosen(p, p.models[0], level)) } }
+        return .None
+    }
+    for p in all { for m in p.models { if std.text.eq_fold(m.id, name) { return .Some(chosen(p, m, level)) } } }
+    // The word can be a provider's too, as in "switch it to codex".
+    if provider_by_alias(all, name) is .Some(p) { if !p.models.is_empty() { return .Some(chosen(p, p.models[0], level)) } }
+    for p in preferred(all) { if named_model(p, name) is .Some(m) { return .Some(chosen(p, m, level)) } }
+    .Some(Model { model: name })
+}
+
+fn by_id(all: Vec<Provider>, id: str) -> Option<Provider> {
+    for p in all { if std.text.lower(p.id) == id { return .Some(p.clone()) } }
+    .None
+}
+
+fn named_provider(all: Vec<Provider>, name: str) -> Option<Provider> {
+    let q = std.text.lower(name)
+    if by_id(all, q) is .Some(p) { return .Some(p) }
+    let driver = match q {
+        "claude" | "claude-code" => "claudeagent",
+        "gemini" | "agy" => "antigravity",
+        "openai" => "codex",
+        _ => q.clone(),
+    }
+    for p in all { if std.text.lower(p.driver) == driver { return .Some(p.clone()) } }
+    .None
+}
+
+fn provider_by_alias(all: Vec<Provider>, name: str) -> Option<Provider> {
+    let q = std.text.lower(name)
+    match q {
+        "claude" | "claudeagent" | "codex" | "gemini" | "antigravity" | "opencode" => named_provider(all, q),
+        _ => by_id(all, q),
+    }
+}
+
+/// `all` with the drivers most teams use first.
+fn preferred(all: Vec<Provider>) -> Vec<Provider> {
+    let out: Vec<Provider> = []
+    let first = ["claudeAgent", "codex", "antigravity", "opencode"].to_vec()
+    for d in first { for p in all { if p.driver == d { out.push(p.clone()) } } }
+    for p in all { if !first.contains(p.driver) { out.push(p.clone()) } }
+    out
+}
+
+fn named_model(p: Provider, name: str) -> Option<Offered> {
+    let q = std.text.lower(name)
+    for m in p.models { if std.text.lower(m.id) == q || std.text.lower(m.label) == q { return .Some(m.clone()) } }
+    let part = match q {
+        "opus" | "sonnet" | "haiku" | "mythos" | "fable" => "claude-$q",
+        "neon" => "gemini-4-neon",
+        _ => q.clone(),
+    }
+    for m in p.models { if std.text.lower(m.id).contains(part) || std.text.lower(m.label).contains(part) { return .Some(m.clone()) } }
+    .None
+}
+
+fn chosen(p: Provider, m: Offered, level: str) -> Model {
+    Model { provider: p.driver.clone(), instance: p.id.clone(), model: m.id.clone(), effort: if level == "" { .None } else { effort_option(m, level) } }
+}
+
+/// The model's option for how hard it thinks, and the value nearest to `level`.
+fn effort_option(m: Offered, level: str) -> Option<(str, str)> {
+    let near: Vec<str> = match level {
+        "max" => ["max", "xhigh", "extra_high", "very_high", "high"],
+        "xhigh" => ["xhigh", "max", "high"],
+        "med" => ["med", "medium"],
+        "minimal" | "min" => [level.clone(), "low"],
+        _ => [level.clone()],
+    }
+    for (id, values) in m.options {
+        if !["effort", "reasoningeffort", "thought_level", "variant"].to_vec().contains(low(id)) { continue }
+        for n in near { for v in values { if v.as_str() is .Some(s) { if std.text.eq_fold(s, n) { return .Some((id.clone(), s.clone())) } } } }
+        // T3 Code did not say what it takes.
+        if values.is_empty() { return .Some((id.clone(), level.clone())) }
+    }
+    .None
+}
+
+fn capabilities(s: Server) -> std.json.Value needs { Wire } fails { Trouble } { call_tool(s, "orchestrator_capabilities", members())? }
+
+/// Reads how a thread is set up, or gives it `model`.
+fn configure(s: Server, thread: str, model: Option<Model>) -> std.json.Value needs { Wire } fails { Trouble } {
+    let a = members()
+    a.always("threadId", thread)
+    if model is .Some(m) { a.raw("modelSelection", model_text(m)) }
+    call_tool(s, "t3_thread_configure", a)?
+}
+
+/// `pick_model` for a thread there is. With only an effort it keeps the
+/// thread's own provider and model.
+fn model_for(s: Server, thread: str, provider: str, model: str, effort: str) -> Model needs { Wire } fails { Trouble } {
+    let want = tincan.trim_space(provider)
+    let name = tincan.trim_space(model)
+    let caps = capabilities(s) catch { e => fail plain("read T3 capabilities: ${e.text}") }
+    if want == "" && name == "" {
+        let now = configure(s, thread, .None) catch { e => fail plain("read current configuration of T3 thread $thread: ${e.text}") }
+        let set = tincan.node(now, "modelSelection")
+        for word in [tincan.field(set, "instanceId"), tincan.field(set, "provider"), tincan.field(now, "instanceId"), tincan.field(now, "provider")] { if want == "" { want = word.clone() } }
+        for word in [tincan.field(set, "model"), tincan.field(now, "model")] { if name == "" { name = word.clone() } }
+        if name == "" { fail plain("T3 thread $thread did not report its current model; pass provider/model explicitly with effort") }
+    }
+    if pick_model(providers_in(caps), want, name, effort) is .Some(m) { if m.model != "" { return m } }
+    fail plain("could not resolve model ${tincan.quote(name)} (provider ${tincan.quote(want)})")
+}
+
+fn models_command(g: tincan.Given) -> str needs { Wire, std.sys.Env } fails { Trouble } {
+    let s = server_for(g)?
+    let got = try capabilities(s)
+    close_server(move s)
+    let caps = got?
+    if tincan.on(g, "json") { return "${tincan.pretty(caps_text(caps))}\n" }
+    let out = ""
+    let mode = tincan.field(caps, "runtimeMode")
+    if mode != "" { out.push("Mode ceiling: $mode\n") }
+    for p in providers_in(caps) {
+        out.push("\n${p.id} (${p.driver}):\n")
+        for m in p.models {
+            out.push("  - ${m.id}")
+            if m.label != "" && m.label != m.id { out.push(" (${m.label})") }
+            for (id, values) in m.options {
+                let said: Vec<str> = []
+                for v in values { said.push(value_text(v)) }
+                if !said.is_empty() { out.push(" [$id: ${std.text.join(said, "/")}]") }
+            }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// A value of an option as Go prints one.
+fn value_text(v: std.json.Value) -> str {
+    if v.is_null() { return "<nil>" }
+    if v.as_str() is .Some(s) { return s.clone() }
+    let text = std.json.encode(v)
+    let .Some(n) = v.as_i64() else { return text }
+    // A whole number from a million on is written with an exponent.
+    if n > -1_000_000 && n < 1_000_000 { return text }
+    let digits = if n < 0 { text[1..].clone() } else { text.clone() }
+    let power = digits.len() - 1
+    let kept = strip_end(digits, "0")
+    "${if n < 0 { "-" } else { "" }}${kept[0..1]}${if kept.len() > 1 { ".${kept[1..]}" } else { "" }}e+${tincan.two(power.to_i64())}"
+}
+
+/// `s` without the bytes in `set` at its end.
+fn strip_end(s: str, set: str) -> str {
+    let to = s.len()
+    while to > 1 && std.bytes.count_byte(set, s.byte(to - 1)) > 0 { to -= 1 }
+    s[0..to].clone()
+}
+
+/// What T3 Code has, as Go prints it: what Go knows of it, in Go's order.
+fn caps_text(caps: std.json.Value) -> str {
+    let out = members()
+    for k in ["runtimeMode", "interactionMode", "inheritedProviderInstanceId", "inheritedModel"] { out.text(k, tincan.field(caps, k)) }
+    let list: Vec<str> = []
+    for p in listed(caps, ["providers"]) {
+        let q = members()
+        q.always("providerInstanceId", tincan.field(p, "providerInstanceId"))
+        q.always("driverKind", tincan.field(p, "driverKind"))
+        q.text("displayName", tincan.field(p, "displayName"))
+        let models: Vec<str> = []
+        for m in listed(p, ["models"]) {
+            let n = members()
+            n.always("id", tincan.field(m, "id"))
+            n.text("label", tincan.field(m, "label"))
+            let options: Vec<str> = []
+            for o in listed(m, ["options"]) {
+                let x = members()
+                x.always("id", tincan.field(o, "id"))
+                for (k, v) in tincan.pick(o, ["values", "default"]) { if v != "[]" { x.raw(k, v) } }
+                options.push(x.done())
+            }
+            if !options.is_empty() { n.raw("options", "[${std.text.join(options, ",")}]") }
+            models.push(n.done())
+        }
+        q.raw("models", list_or_null(p, "models", models))
+        if tincan.items(p, "runtimeModes") > 0 { q.raw("runtimeModes", std.json.encode(tincan.texts(p, "runtimeModes"))) }
+        q.raw("canRunChildTask", "${tincan.flag(p, "canRunChildTask")}")
+        list.push(q.done())
+    }
+    out.raw("providers", list_or_null(caps, "providers", list))
+    out.done()
+}
+
+/// A list as Go prints one it read under `key` of `v`: null when it was not
+/// there.
+fn list_or_null(v: std.json.Value, key: str, list: Vec<str>) -> str { if tincan.node(v, key).is_null() { "null" } else { "[${std.text.join(list, ",")}]" } }
+
+fn switch_command(g: tincan.Given) -> str needs { Wire, std.sys.Env } fails { Trouble } {
+    let id = named_thread(g)?
+    let provider = tincan.value(g, "provider")
+    let model = tincan.value(g, "model")
+    let effort = tincan.value(g, "effort")
+    if tincan.trim_space("$provider$model$effort") == "" { fail plain("pass at least one of --provider, --model, or --effort") }
+    let s = server_for(g)?
+    let got = try {
+        let m = model_for(s, id, provider, model, effort) catch { e => fail plain("${e.text} (run `tincan t3 models` to see available choices)") }
+        let _ = configure(s, id, .Some(m.clone()))?
+        m
+    }
+    close_server(move s)
+    let m = got?
+    "Switched T3 thread $id to ${if m.instance == "" { m.provider.clone() } else { m.instance.clone() }} / ${m.model}.\n"
+}

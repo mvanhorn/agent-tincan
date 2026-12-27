@@ -1,0 +1,161 @@
+namespace tincan.t3
+
+// Calls to T3 Code's /mcp: one JSON-RPC message a request, by POST. The
+// sign-in goes in a header, to the address it was made for and nowhere else,
+// so a redirect is never followed.
+
+const PROTOCOL: str = "2026-07-28"
+const CALL_MS: u64 = 30_000
+const LONGEST_ANSWER: u64 = 16_777_216
+
+/// What a call to T3 Code uses.
+bundle Wire = { http.Client, tincan.curl.Net }
+
+/// A T3 Code server and the sign-in for it, which can change while the bridge
+/// runs.
+linear struct Server { origin: str, token: std.sync.Mutex<str>, calls: std.sync.Atomic<i64> }
+
+fn open_server(origin: str, token: str) -> Server {
+    Server { origin: origin.clone(), token: std.sync.Mutex.new(token.clone()), calls: std.sync.Atomic.new(0) }
+}
+
+fn close_server(move s: Server) {
+    let Server { origin: _, token, calls: _ } = move s
+    let _ = std.sync.Mutex.into_inner(move token)
+}
+
+/// What came back from a web address.
+struct Heard { status: u16, kind: str, location: str, body: Vec<u8> }
+
+/// Sends one request to `url`, http only on this machine and https by curl. A
+/// failure is worded as Go's.
+fn send(method: str, url: str, headers: Vec<(str, str)>, body: str, limit_ms: u64, max: u64) -> Heard needs { Wire } fails { Trouble } {
+    let bytes: Vec<u8> = std.bytes.of_str(body)
+    send_bytes(method, url, headers, move bytes, limit_ms, max)?
+}
+
+fn send_bytes(method: str, url: str, headers: Vec<(str, str)>, move body: Vec<u8>, limit_ms: u64, max: u64) -> Heard needs { Wire } fails { Trouble } {
+    let heard = if low(url).starts_with("https://") {
+        let r = tincan.curl.send(tincan.curl.Request { method: method.clone(), url: url.clone(), headers: headers.clone(), body: move body, timeout_ms: limit_ms }, max) catch { e => fail unheard(method, url, e.message) }
+        Heard { status: r.status, kind: r.header("Content-Type"), location: r.header("Location"), body: r.body.clone() }
+    } else {
+        let req = request(method, url, headers, move body, http.ClientTimeout { connect_ms: limit_ms, headers_ms: limit_ms, total_ms: limit_ms, idle_ms: limit_ms })?.with_max_response_bytes(max)
+        let r = http.Client.execute(req) catch { e => fail unheard(method, url, why_unheard(url, e)) }
+        Heard { status: r.status, kind: r.header("Content-Type") ?? "", location: r.header("Location") ?? "", body: r.body.clone() }
+    }
+    if [301u16, 302, 303, 307, 308].to_vec().contains(heard.status) && heard.location != "" { fail unheard(method, heard.location, "redirects are not allowed on T3 MCP requests") }
+    heard
+}
+
+fn request(method: str, url: str, headers: Vec<(str, str)>, move body: Vec<u8>, timeout: http.ClientTimeout) -> http.ClientRequest fails { Trouble } {
+    let req = (if method == "GET" { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_bytes_body(move body) }).with_timeout(timeout)
+    for (k, v) in headers { req = req.with_header(k, v) catch { _ => fail unheard(method, url, "a header of the request cannot be sent") } }
+    req
+}
+
+fn unheard(method: str, url: str, why: str) -> Trouble {
+    plain("${if method == "GET" { "Get" } else { "Post" }} ${tincan.quote(url)}: $why")
+}
+
+/// Why the client on this machine got no answer from `url`.
+fn why_unheard(url: str, e: http.ClientError) -> str {
+    match e {
+        .Request { kind: .Connect { detail }, .. } => if tincan.refused(detail) { "dial tcp ${url.split("/")[2]}: connect: connection refused" } else { "the connection failed" },
+        .Request { kind: .Timeout { .. }, .. } => "context deadline exceeded",
+        .Response { kind: .BodyTooLarge { .. }, .. } => "the answer is too long",
+        _ => "the connection broke before the answer",
+    }
+}
+
+/// One JSON-RPC message for T3 Code. `params` is an object as JSON.
+fn message(s: Server, method: str, params: Members) -> str {
+    let p = Members { list: params.list.clone() }
+    p.raw("_meta", "{\"io.modelcontextprotocol/protocolVersion\":\"$PROTOCOL\",\"io.modelcontextprotocol/clientCapabilities\":{},\"io.modelcontextprotocol/clientInfo\":{\"name\":\"agent-tincan\",\"version\":${std.json.encode(tincan.VERSION)}}}")
+    "{\"jsonrpc\":\"2.0\",\"id\":${s.calls.fetch_add(1, .AcqRel) + 1},\"method\":\"$method\",\"params\":${p.done()}}"
+}
+
+fn call_headers(s: Server, method: str, name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [
+        ("Authorization", "Bearer ${s.token.with { mut t => t.clone() }}"), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream"),
+        ("MCP-Protocol-Version", PROTOCOL.clone()), ("MCP-Method", method.clone()),
+    ]
+    if name != "" { out.push(("MCP-Name", name.clone())) }
+    out
+}
+
+fn turned_away(status: u16) -> Trouble { Trouble { kind: .Auth, text: "T3 Code authentication rejected (HTTP $status)" } }
+
+/// The error in a JSON-RPC answer, if it has one.
+fn told_error(v: std.json.Value) -> Option<Trouble> {
+    let e = tincan.node(v, "error")
+    if e.is_null() { .None } else { .Some(plain("T3 MCP error ${tincan.num(e, "code")}: ${tincan.field(e, "message")}")) }
+}
+
+/// The result of one call. `name` is the tool or event it is about.
+fn rpc(s: Server, method: str, name: str, params: Members, limit_ms: u64) -> std.json.Value needs { Wire } fails { Trouble } {
+    let r = send("POST", "${s.origin}/mcp", call_headers(s, method, name), message(s, method, params), limit_ms, LONGEST_ANSWER) catch { e => fail plain("T3 MCP $method: ${e.text}") }
+    if r.status == 401 || r.status == 403 { fail turned_away(r.status) }
+    let good = r.status >= 200 && r.status < 300
+    let v = std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => fail plain(if good { "decode T3 MCP $method JSON-RPC: it is not valid JSON" } else { "T3 MCP $method returned HTTP ${r.status}" }) }
+    if told_error(v) is .Some(e) { fail e }
+    if !good { fail plain("T3 MCP $method returned HTTP ${r.status}") }
+    tincan.node(v, "result")
+}
+
+/// Calls a tool and does not look at what it returns.
+fn tell_tool(s: Server, name: str, args: Members) needs { Wire } fails { Trouble } { let _ = tool_result(s, name, args, CALL_MS)?; }
+
+fn tool_result(s: Server, name: str, args: Members, limit_ms: u64) -> std.json.Value needs { Wire } fails { Trouble } {
+    let p = members()
+    p.always("name", name)
+    p.raw("arguments", args.done())
+    let res = rpc(s, "tools/call", name, p, limit_ms)?
+    if tincan.flag(res, "isError") {
+        let first = tincan.node(res, "content").at(0) catch { std.NotFound => std.json.Value.Null }
+        let text = tincan.field(first, "text")
+        fail plain("T3 tool $name failed: ${if text == "" { "tool returned an error" } else { text }}")
+    }
+    res
+}
+
+/// The object a tool returns, as such or as text.
+fn call_tool(s: Server, name: str, args: Members) -> std.json.Value needs { Wire } fails { Trouble } { call_tool_within(s, name, args, CALL_MS)? }
+
+fn call_tool_within(s: Server, name: str, args: Members, limit_ms: u64) -> std.json.Value needs { Wire } fails { Trouble } {
+    let res = tool_result(s, name, args, limit_ms)?
+    let whole = tincan.node(res, "structuredContent")
+    if whole.is_object() { return whole }
+    for i in 0..tincan.items(res, "content") {
+        let block = tincan.node(res, "content").at(i) catch { std.NotFound => std.json.Value.Null }
+        if tincan.field(block, "type") != "text" { continue }
+        if (try std.json.Value.parse(tincan.field(block, "text"))) is .Ok(v) { if v.is_object() { return v } }
+    }
+    fail plain("T3 tool $name returned no decodable JSON payload")
+}
+
+/// The first of these lists in `v` that has anything in it.
+fn listed(v: std.json.Value, keys: [str]) -> Vec<std.json.Value> {
+    for k in 0..keys.len() {
+        let out: Vec<std.json.Value> = []
+        let list = tincan.node(v, keys[k])
+        for i in 0..tincan.items(v, keys[k]) { if list.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+        if !out.is_empty() { return out }
+    }
+    []
+}
+
+/// The sign-in and address of the server a command is about.
+fn server_for(g: tincan.Given) -> Server needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let path = beside(bridge_config(tincan.value(g, "config")).path, AUTH_FILE)
+    let auth = load_auth(path) catch { e => fail plain("load T3 auth ($path): ${e.text} (run tincan t3 auth first)") }
+    open_server(origin_for(tincan.value(g, "t3-url"), t3_home(tincan.value(g, "t3-home")), auth.origin)?, auth.token)
+}
+
+/// The server that is named, else the one the sign-in is for, so that its token
+/// never goes to another, else the one on this machine.
+fn origin_for(named: str, home: str, signed: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    if tincan.trim_space(named) != "" { return origin_of(named)? }
+    if signed != "" { return origin_of(signed)? }
+    let here = local_server(home) catch { Trouble { .. } => fail plain("could not discover T3 Code server in $home/userdata/server-runtime.json; start T3 Code or pass --t3-url") }
+    here.origin
+}
