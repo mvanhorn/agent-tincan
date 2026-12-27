@@ -819,7 +819,7 @@ def renewing(run):
         for said in ((400, {"error": "invalid_grant", "error_description": "secret-refresh secret-token"}, "application/json"), {"token_type": "x"}, (302, "", "text/plain", {"Location": "/else"}), "no"):
             t3.say["/token"] = said; signed_in(run, t3, **end); run.write(b.state, {}); b.begin("--notify-expiry", " grokbot ").ready(); logged("attempt failed"); b.inbox("grokbot"); run.note("asked to renew", len([c for c in t3.calls if c[1] == "/token"])); b.answered(b.ask("status idle")); tokens(); b.keeps(b.state, lambda d: d.get("last_expiry_alert_date")); b.end()
         # Without a new refresh token the old one stays.
-        t3.say["/token"] = {"access_token": "renewed-token", "expires_in": 2592000}; signed_in(run, t3, **end); run.write(b.state, {}); b.begin().ready(); logged("rotated"); b.end(); saved(run, auth)
+        t3.say["/token"] = {"access_token": "renewed-token", "expires_in": 2592000}; signed_in(run, t3, **end); b.begin().ready(); logged("rotated"); b.end(); saved(run, auth)
         # Told once a day, with the time that is left.
         signed_in(run, t3, expires_at=moment(3.51)); b.begin("--notify-expiry", "grokbot").ready(); time.sleep(1); b.notes(); b.end()
         for days in (3.51, -2, 6): signed_in(run, t3, expires_at=moment(days)); run.write(b.state, {}); b.begin("--notify-expiry", "grokbot").ready(); b.inbox("grokbot") if days < 5 else time.sleep(1); b.end()
