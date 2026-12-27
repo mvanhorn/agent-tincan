@@ -14,7 +14,10 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"regexp"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,6 +88,8 @@ func TestShared(t *testing.T) {
 			}
 		case "request":
 			reply = sent(t, job)
+		case "proxy":
+			reply = proxyFor(t, job.URL)
 		case "scenario":
 			reply = policyScenario(t, job)
 		default:
@@ -138,6 +143,45 @@ func sent(t *testing.T, job sharedJob) answer {
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	return answer{"status": resp.StatusCode, "body": hex.EncodeToString(raw)}
+}
+
+var (
+	proxyHost = regexp.MustCompile(`^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)$`)
+	proxyPort = map[string]string{"http": "80", "https": "443", "socks5": "1080", "socks5h": "1080"}
+)
+
+// proxyFor is the proxy Go's client takes for link by the variables this
+// program has, as the client then speaks to it.
+func proxyFor(t *testing.T, link string) any {
+	req, err := http.NewRequest("GET", link, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := http.ProxyFromEnvironment(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u == nil {
+		return "direct"
+	}
+	host, port := strings.TrimSuffix(u.Host, ":"+u.Port()), u.Port()
+	if port == "" {
+		host, port = strings.TrimSuffix(u.Host, ":"), proxyPort[u.Scheme]
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 || !proxyHost.MatchString(host) {
+		return "unusable"
+	}
+	scheme := map[string]string{"https": "https", "socks5": "socks5h", "socks5h": "socks5h"}[u.Scheme]
+	if scheme == "" {
+		scheme = "http"
+	}
+	user := ""
+	if u.User != nil && u.User.String() != "" {
+		password, _ := u.User.Password()
+		user = u.User.Username() + ":" + password
+	}
+	return answer{"scheme": scheme, "user": hex.EncodeToString([]byte(user)), "host": host, "port": n}
 }
 
 // sharedSide is what the jobs of one policy case share.

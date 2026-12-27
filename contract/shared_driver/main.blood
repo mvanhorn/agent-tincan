@@ -44,6 +44,7 @@ fn run(mut state: State, job: std.json.Value) -> str needs { Needs } {
         "request" => request(job)
         "callback" => callback(tincan.field(job, "url"))
         "public" => public(tincan.field(job, "text"))
+        "proxy" => proxy(tincan.field(job, "url"))
         "curl" => curl_version()
         _ => "{\"error\":\"no such job\"}"
     }

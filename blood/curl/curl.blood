@@ -2,7 +2,7 @@
 /// client has no TLS. The rules are the same for every request: https only
 /// (http too on the tailnet), no redirects, no curl startup files, no patterns
 /// in URLs, and nothing a caller passes in is seen by other users: curl gets the
-/// URL and headers on its standard input and the body in a private file. curl's
+/// URL, headers and proxy on its standard input and the body in a private file. curl's
 /// own words are never passed on, since they can hold parts of either.
 namespace tincan.curl
 
@@ -12,11 +12,11 @@ pub bundle Net = { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.
 @derive(std.Eq, Copy)
 pub enum Route {
     /// To a fixed service of the owner's choice, through the proxy that
-    /// HTTPS_PROXY names if there is one.
+    /// HTTPS_PROXY names, unless NO_PROXY names the host.
     Usual,
     /// To an address that somebody else gave. It must be public, and so must
-    /// every address its name has. The connection goes to the very address that
-    /// was checked, never through a proxy.
+    /// every address its name has. The connection goes to an address that was
+    /// checked, never through a proxy.
     Public,
     /// To a machine on the tailnet, by its address or its ts.net name, with the
     /// same checking. Never through a proxy.
@@ -78,11 +78,12 @@ pub fn Stream.header(s: Stream, name: str) -> str { header_of(s.headers, name) }
 pub enum Got { Data, Quiet, End }
 
 /// The oldest curl that knows every option used here.
-const OLDEST: (u64, u64) = (7, 54)
+const OLDEST: (u64, u64) = (7, 59)
 const LONGEST_VALUE: u64 = 65_536
 const LONGEST_HEAD: u64 = 262_144
 const LONGEST_CALLBACK: u64 = 2048
 const MILLI: u64 = 1_000_000
+const CHECKED: str = "checked.invalid"
 
 fn failed(kind: Kind, message: str) -> Failed { Failed { kind, message: message.clone() } }
 
@@ -97,7 +98,7 @@ fn header_of(headers: Vec<(str, str)>, name: str) -> str {
 pub fn version() -> str needs { std.sys.Env, std.sys.Process } fails { Failed } {
     let cmd = std.sys.command("curl")
     cmd.args = ["-q", "--version"]
-    cmd.env = .Some(surroundings(false))
+    cmd.env = .Some(surroundings())
     cmd.timeout_ns = 10_000 * MILLI
     let out = std.sys.Process.run_status(cmd) catch { _ => fail failed(.NoCurl, "curl is not installed") }
     let words = out.stdout.split(" ")
@@ -130,20 +131,7 @@ pub fn send(r: Request, limit: u64) -> Reply needs { Net } fails { Failed } {
 pub fn open(r: Request) -> Stream needs { Net } fails { Failed } {
     let to = target(r.url)?
     check_words(r)?
-    let pins = pins_for(r.route, to)?
-    let began = std.sys.Clock.now()
-    let last = failed(.Refused, "")
-    for pin in pins {
-        let spent = (std.sys.Clock.now() - began) / MILLI
-        if r.timeout_ms > 0 && spent >= r.timeout_ms { fail failed(.Timeout, "${to.host} did not answer in time") }
-        let got = try start(r, to, pin, if r.timeout_ms == 0 { 0 } else { r.timeout_ms - spent })
-        match move got {
-            .Ok(s) => return s,
-            // Nothing was sent yet, so the host's next address may be tried.
-            .Err(e) => { last = failed(e.kind, e.message); if e.kind != .Refused { fail last } }
-        }
-    }
-    fail last
+    start(r, to, way_to(r.route, to)?)?
 }
 
 /// Adds what came of the body to `into`, waiting at most `wait_ms` for it.
@@ -211,7 +199,7 @@ fn target(url: str) -> Target fails { Failed } {
     let mark = path.find("#") catch { NotFound => path.len() }
     for i in 0..path.len() {
         // As in Go, a % outside the query must begin an escaped byte.
-        if path.byte(i) == '%' && (i < asks || i > mark) && (i + 2 >= path.len() || !is_hex(path.byte(i + 1)) || !is_hex(path.byte(i + 2))) { fail bad }
+        if path.byte(i) == '%' && (i < asks || i > mark) && (i + 2 >= path.len() || !tincan.is_hex(path.byte(i + 1)) || !tincan.is_hex(path.byte(i + 2))) { fail bad }
     }
     path = path[0..path.find("#") catch { NotFound => path.len() }].clone()
     let query = path.find("?") catch { NotFound => path.len() }
@@ -226,8 +214,6 @@ fn target(url: str) -> Target fails { Failed } {
     Target { url: "${if tls { "https" } else { "http" }}://$shown:$port$slash${out.finish()}", host: host.clone(), port, tls }
 }
 
-fn is_hex(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' }
-
 /// Refuses what would change the meaning of the request on its way to curl.
 fn check_words(r: Request) fails { Failed } {
     if !["GET", "POST", "PUT", "PATCH", "DELETE"].to_vec().contains(r.method) { fail failed(.BadRequest, "the method ${tincan.quote(r.method)} is not supported") }
@@ -238,11 +224,24 @@ fn check_words(r: Request) fails { Failed } {
     }
 }
 
-/// The address and port curl must connect to, one for each address of the host,
-/// or "" to leave it to curl and its proxy.
-fn pins_for(route: Route, to: Target) -> Vec<str> needs { std.sys.Dns } fails { Failed } {
+/// How curl gets to a host.
+enum Way {
+    /// Curl looks the name up by itself.
+    Direct,
+    Through(Proxy),
+    /// To one of these addresses and no other. Curl shares its time among them,
+    /// so that one that does not answer leaves some for the next.
+    Checked(Vec<str>),
+}
+
+fn way_to(route: Route, to: Target) -> Way needs { std.sys.Dns, std.sys.Env } fails { Failed } {
     if !to.tls && route != .Tailnet { fail failed(.BadRequest, "only https is allowed") }
-    if route == .Usual { return [""] }
+    if route == .Usual { return proxy_way(to, env_either("HTTPS_PROXY", "https_proxy"), env_either("NO_PROXY", "no_proxy"))? }
+    .Checked(checked(route, to)?)
+}
+
+/// The addresses of a host that others chose, all of them allowed.
+fn checked(route: Route, to: Target) -> Vec<str> needs { std.sys.Dns } fails { Failed } {
     let name = if to.host.ends_with(".") { to.host[0..to.host.len() - 1].clone() } else { to.host.clone() }
     let literal = try std.sys.IpAddr.parse(name)
     if literal is .Err(_) {
@@ -258,7 +257,7 @@ fn pins_for(route: Route, to: Target) -> Vec<str> needs { std.sys.Dns } fails { 
         let ip = std.sys.IpAddr.parse(text) catch { _ => fail failed(.Blocked, "${to.host} has the address $text, which cannot be checked") }
         let fits = if route == .Public { is_public(ip) } else { is_tailnet(ip) }
         if !fits { fail failed(.Blocked, "${to.host} has the address $text, which is not ${if route == .Public { "public" } else { "on the tailnet" }}") }
-        out.push(match plain(ip) { .V4(v4) => "${std.sys.Ipv4Addr.text(v4)}:${to.port}", .V6(v6) => "[${std.sys.Ipv6Addr.text(v6)}]:${to.port}" })
+        out.push(match plain(ip) { .V4(v4) => std.sys.Ipv4Addr.text(v4), .V6(v6) => "[${std.sys.Ipv6Addr.text(v6)}]" })
     }
     out
 }
@@ -315,6 +314,10 @@ fn bytes_of(ip: std.sys.IpAddr) -> Vec<u8> { match ip { .V4(v4) => std.sys.Ipv4A
 /// Whether the first `bits` bits of `ip` are those of `base`.
 fn within(ip: std.sys.IpAddr, base: str, bits: u64) -> bool {
     let start = std.sys.IpAddr.parse(base) catch { _ => return false }
+    shares(ip, start, bits)
+}
+
+fn shares(ip: std.sys.IpAddr, start: std.sys.IpAddr, bits: u64) -> bool {
     let a = bytes_of(plain(ip))
     let b = bytes_of(start)
     if a.len() != b.len() { return false }
@@ -322,15 +325,11 @@ fn within(ip: std.sys.IpAddr, base: str, bits: u64) -> bool {
     true
 }
 
-/// The variables curl may see. A proxy is only for the usual route, and nothing
-/// may make curl write down its keys.
-fn surroundings(proxy: bool) -> Vec<str> needs { std.sys.Env } {
+/// The variables curl may see. It is told of a proxy apart from them, as that can
+/// have a password, and nothing may make it write down its keys.
+fn surroundings() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
-    let names = ["PATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"]
-    for i in 0..names.len() {
-        if i > 2 && !proxy { break }
-        if std.sys.Env.var(names[i]) is .Some(v) { if v != "" { out.push("${names[i]}=$v") } }
-    }
+    for name in ["PATH", "SSL_CERT_FILE", "SSL_CERT_DIR"] { if std.sys.Env.var(name) is .Some(v) { if v != "" { out.push("$name=$v") } } }
     out
 }
 
@@ -338,15 +337,22 @@ fn surroundings(proxy: bool) -> Vec<str> needs { std.sys.Env } {
 fn config_text(value: str) -> str { "\"${value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")}\"" }
 
 /// Everything curl is told, but for the body itself.
-fn config(r: Request, to: Target, pin: str, left_ms: u64, body: str) -> str {
+fn config(r: Request, to: Target, way: Way, body: str) -> str {
     let out = std.text.Builder.new()
     out.push_str("silent\nno-buffer\ndump-header = \"/dev/stderr\"\nsuppress-connect-headers\ngloboff\npath-as-is\ntlsv1.2\nconnect-timeout = 30\nuser-agent = \"tincan\"\n")
     out.push_str(if r.route == .Tailnet { "proto = \"=http,https\"\n" } else { "proto = \"=https\"\n" })
-    if left_ms > 0 {
-        let part = "${1000 + left_ms % 1000}"
-        out.push_str("max-time = ${left_ms / 1000}.${part[1..]}\n")
+    if r.timeout_ms > 0 {
+        let part = "${1000 + r.timeout_ms % 1000}"
+        out.push_str("max-time = ${r.timeout_ms / 1000}.${part[1..]}\n")
     }
-    if r.route != .Usual { out.push_str("noproxy = \"*\"\nconnect-to = ${config_text("::$pin")}\n") }
+    match way {
+        .Direct => out.push_str("noproxy = \"*\"\n"),
+        .Through(p) => out.push_str("proxy = ${config_text(p.url())}\n"),
+        // By a name that no name server has, so that curl can only go to these.
+        .Checked(found) => {
+            out.push_str("noproxy = \"*\"\nconnect-to = \"::$CHECKED:${to.port}\"\nresolve = \"$CHECKED:${to.port}:${std.text.join(found, ",")}\"\n")
+        },
+    }
     out.push_str("request = ${config_text(r.method)}\nurl = ${config_text(to.url)}\n")
     // curl adds these on its own.
     out.push_str("header = \"Expect:\"\n")
@@ -382,20 +388,20 @@ fn forget(folder: str) needs { std.sys.Fs } {
     std.sys.Fs.remove_tree(folder) catch { std.sys.IoError { .. } => {} }
 }
 
-fn start(r: Request, to: Target, pin: str, left_ms: u64) -> Stream needs { Net } fails { Failed } {
+fn start(r: Request, to: Target, way: Way) -> Stream needs { Net } fails { Failed } {
     let folder = if r.body.len() > 0 { keep_body(r.body)? } else { "" }
     let cmd = std.sys.command("curl")
     // Other users can read a program's arguments, so these say nothing.
     cmd.args = ["-q", "--config", "-"]
-    cmd.env = .Some(surroundings(r.route == .Usual))
+    cmd.env = .Some(surroundings())
     let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, opts) catch { e => {
         forget(folder)
         fail if e.kind == .NotFound { failed(.NoCurl, "curl is not installed") } else { failed(.NoCurl, "curl cannot be started") }
     } }
-    let until = if left_ms == 0 { 0 } else { std.sys.Clock.now() + (left_ms + 2000) * MILLI }
+    let until = if r.timeout_ms == 0 { 0 } else { std.sys.Clock.now() + (r.timeout_ms + 2000) * MILLI }
     let s = Stream { status: 0, headers: [], child, host: to.host.clone(), folder: folder.clone(), until }
-    let text = config(r, to, pin, left_ms, if folder == "" { "" } else { "$folder/body" })
+    let text = config(r, to, way, if folder == "" { "" } else { "$folder/body" })
     // curl can only stop reading by ending, and then its status says why.
     std.sys.IoChild.write_all(mut s.child, std.bytes.of_str(text)) catch { _ => {} }
     std.sys.IoChild.close_stdin(mut s.child)

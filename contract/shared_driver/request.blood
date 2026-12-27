@@ -63,3 +63,13 @@ fn curl_version() -> str needs { Needs } {
     let got = try { tincan.curl.version()? }
     match got { .Ok(v) => "{\"version\":${js(v)}}", .Err(e) => failure(e) }
 }
+
+/// How a request to `url` goes, by the variables this program has.
+fn proxy(url: str) -> str needs { Needs } {
+    let got = try { tincan.curl.way_to(.Usual, tincan.curl.target(url)?)? }
+    match got {
+        .Ok(.Through(p)) => "{\"scheme\":${js(p.scheme)},\"user\":\"${std.enc.hex_str(tincan.unescaped(p.user) ?? [])}\",\"host\":${js(p.host)},\"port\":${p.port}}",
+        .Ok(_) => "\"direct\"",
+        .Err(_) => "\"unusable\"",
+    }
+}
