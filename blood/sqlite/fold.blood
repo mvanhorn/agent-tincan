@@ -1,0 +1,50 @@
+namespace tincan.sqlite
+
+/// Go's fold in internal/notes/bear.go: every character in its simple lowercase
+/// form, and U+FFFD for each byte that is not part of valid UTF-8.
+pub fn fold(text: [u8]) -> str {
+    let out = ""
+    let from: u64 = 0
+    while from < text.len {
+        let bad = valid_until(text, from)
+        out.push(std.text.lower(std.text.from_utf8_lossy(text[from..bad])))
+        if bad < text.len { out.push("\u{FFFD}") }
+        from = bad + 1
+    }
+    out
+}
+
+/// Where the valid UTF-8 that starts at `from` ends.
+fn valid_until(text: [u8], from: u64) -> u64 {
+    let end = text.len
+    // A failure names the byte that broke a character, which can be up to three
+    // after the one that started it.
+    loop {
+        let at = try { std.bytes.validate_utf8(text[from..end])?; return end } catch { std.Malformed { at } => from + at }
+        end = if at < end { at } else { end - 1 }
+    }
+}
+
+/// The SQL function tincan_fold. Text ends at its first zero byte, as in Go,
+/// and a value that is neither text nor a blob gives "".
+@c_fn("tincan_sqlite_fold")
+fn fold_sql(context: u64, count: i32, args: std.ffi.Ptr<u64>) -> () {
+    provide { Sys, std.Unsafe } {
+        let value = args.read()
+        let kind = Sys.value_type(value)
+        let bytes: Vec<u8> = []
+        if kind == TEXT {
+            let at = Sys.value_text(value)
+            bytes = copied(at, Sys.value_size(value))
+            bytes.truncate(std.bytes.find_byte(bytes, 0, bytes.len(), 0))
+        } else if kind == BLOB {
+            let at = Sys.value_blob(value)
+            bytes = copied(at, Sys.value_size(value))
+        }
+        let out = fold(bytes)
+        // A zero after the text keeps the pointer real when the text is empty.
+        let size = out.len()
+        out.push("\0")
+        Sys.result_text(context, out, size, COPY, UTF8)
+    }
+}

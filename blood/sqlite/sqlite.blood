@@ -1,0 +1,240 @@
+/// SQLite files, through the official C library that `make blood-sqlite` builds.
+/// This folder is the only code that links it.
+namespace tincan.sqlite
+
+const ROW: i32 = 100
+const DONE: i32 = 101
+const MISUSE: i32 = 21
+const MISMATCH: i32 = 20
+const CANTOPEN: i32 = 14
+const INTEGER: i32 = 1
+const REAL: i32 = 2
+const TEXT: i32 = 3
+const BLOB: i32 = 4
+const UTF8: u8 = 1
+const OPEN_READONLY: i32 = 1
+const OPEN_READWRITE: i32 = 2
+const OPEN_CREATE: i32 = 4
+const OPEN_URI: i32 = 64
+const DETERMINISTIC: i32 = 2048
+/// SQLITE_TRANSIENT: SQLite copies the bytes before the call returns.
+const COPY: u64 = 18446744073709551615
+
+/// What SQLite refused: its extended result code and its message.
+@derive(Eq, Show)
+pub struct Failed { code: i32, message: str }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Integer, Real, Text, Blob, Null }
+
+/// An open database. One thread uses it at a time.
+pub linear struct Db { priv raw: u64 }
+
+/// One SQL statement, with its values and its current row.
+pub linear struct Stmt { priv raw: u64, priv db: u64 }
+
+/// Opens a database that exists, for reading and writing.
+pub fn open(path: str) -> Db needs { Sys } fails { Failed } { open_with(path, OPEN_READWRITE, .None)? }
+
+/// Opens a database for reading and writing, starting an empty one if there is
+/// no file.
+pub fn open_or_create(path: str) -> Db needs { Sys } fails { Failed } { open_with(path, OPEN_READWRITE | OPEN_CREATE, .None)? }
+
+/// Opens a database that may belong to a running app, and changes no byte of
+/// it or of the files beside it. In WAL mode that needs the app's own -shm
+/// file, so one that no app has open is refused: copy it, then open the copy.
+pub fn open_readonly(path: str) -> Db needs { Sys } fails { Failed } {
+    if path == "" { fail no_path() }
+    let uri = "file:"
+    for b in std.bytes.of_str(path) {
+        if b == '/' || b == '-' || b == '.' || b == '_' || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+            std.text.push_byte(mut uri, b)
+        } else {
+            uri.push("%")
+            std.enc.push_hex(mut uri, [b], 1)
+        }
+    }
+    uri.push("?readonly_shm=1")
+    open_with(uri, OPEN_READONLY | OPEN_URI, .Some(Sys.readonly_files()))?
+}
+
+fn no_path() -> Failed { Failed { code: CANTOPEN, message: "no database path" } }
+
+fn open_with(path: str, flags: i32, files: Option<std.ffi.CStr>) -> Db needs { Sys } fails { Failed } {
+    // SQLite takes an empty path to mean a new temporary database.
+    if path == "" { fail no_path() }
+    let raw: u64 = 0
+    let code = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail Failed { code: CANTOPEN, message: "the database path has a zero byte" } }
+        Sys.open(name, mut raw, flags, files)
+    }
+    let db = Db { raw }
+    if code != 0 {
+        let why = failure(raw, code)
+        close(move db)
+        fail why
+    }
+    Sys.extended_codes(raw, 1)
+    db
+}
+
+pub fn close(move db: Db) -> () needs { Sys } {
+    let Db { raw } = move db
+    let _ = Sys.close(raw)
+}
+
+/// What the last call on `db` that gave `code` has to say.
+fn failure(db: u64, code: i32) -> Failed needs { Sys } {
+    let said = if db == 0 { Sys.code_text(code) } else { Sys.message(db) }
+    let message = said.to_str() catch { std.Malformed { .. } => "SQLite error" }
+    Failed { code: if db == 0 { code } else { Sys.extended_code(db) }, message }
+}
+
+fn checked(db: u64, code: i32) -> () needs { Sys } fails { Failed } {
+    if code != 0 { fail failure(db, code) }
+}
+
+/// Runs statements that take no values, and drops any rows they give.
+pub fn Db.exec(db: Db, sql: str) -> () needs { Sys } fails { Failed } {
+    let code = provide { std.mem.Arena } {
+        let text = c_sql(sql)?
+        Sys.exec(db.raw, text, 0, 0, 0)
+    }
+    checked(db.raw, code)?
+}
+
+fn c_sql(sql: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Failed } {
+    std.ffi.CStr.from_str(sql) catch { std.Malformed { .. } => fail Failed { code: MISUSE, message: "the SQL has a zero byte" } }
+}
+
+/// Starts a transaction, as Go's Begin does: it takes the write lock at its
+/// first write.
+pub fn Db.begin(db: Db) -> () needs { Sys } fails { Failed } { db.exec("BEGIN")? }
+
+pub fn Db.commit(db: Db) -> () needs { Sys } fails { Failed } { db.exec("COMMIT")? }
+
+/// Undoes the open transaction. Without one it does nothing, so it can follow
+/// any failure: SQLite ends the transaction itself after some of them.
+pub fn Db.rollback(db: Db) -> () needs { Sys } fails { Failed } {
+    if Sys.autocommit(db.raw) == 0 { db.exec("ROLLBACK")? }
+}
+
+/// How many rows the last insert, update or delete changed.
+pub fn Db.changes(db: Db) -> i64 needs { Sys } { Sys.changes(db.raw) }
+
+/// Adds the SQL function tincan_fold, which Bear searches use.
+pub fn Db.add_fold(db: Db) -> () needs { Sys } fails { Failed } {
+    checked(db.raw, Sys.create_function(db.raw, c"tincan_fold", 1, UTF8.to_i32() | DETERMINISTIC, 0, Sys.fold_call(), 0, 0, 0))?
+}
+
+/// Copies the whole database, as it is at one moment, over the one at `path`.
+pub fn Db.backup(db: Db, path: str) -> () needs { Sys } fails { Failed } {
+    let to = open_or_create(path)?
+    defer close(move to)
+    let copy = Sys.backup_start(to.raw, c"main", db.raw, c"main")
+    if copy == 0 { fail failure(to.raw, MISUSE) }
+    let step = Sys.backup_step(copy, -1)
+    let end = Sys.backup_end(copy)
+    if step != DONE { fail Failed { code: step, message: Sys.code_text(step).to_str() ?? "SQLite error" } }
+    checked(to.raw, end)?
+}
+
+/// Prepares the one statement in `sql`.
+pub fn Db.prepare(db: Db, sql: str) -> Stmt needs { Sys } fails { Failed } {
+    let raw: u64 = 0
+    let used: u64 = 0
+    let code = provide { std.mem.Arena } {
+        let text = c_sql(sql)?
+        let rest: u64 = 0
+        let code = Sys.prepare(db.raw, text, -1, mut raw, mut rest)
+        if code == 0 { used = rest - text.as_ptr() }
+        code
+    }
+    checked(db.raw, code)?
+    if raw == 0 || sql[used..].trim() != "" {
+        Sys.finalize(raw)
+        fail Failed { code: MISUSE, message: "expected one SQL statement" }
+    }
+    Stmt { raw, db: db.raw }
+}
+
+pub fn finish(move stmt: Stmt) -> () needs { Sys } {
+    let Stmt { raw, .. } = move stmt
+    let _ = Sys.finalize(raw)
+}
+
+/// Sets the `n`th value, counting from 1.
+pub fn Stmt.bind_null(stmt: Stmt, n: i32) -> () needs { Sys } fails { Failed } { checked(stmt.db, Sys.bind_null(stmt.raw, n))? }
+
+pub fn Stmt.bind_int(stmt: Stmt, n: i32, value: i64) -> () needs { Sys } fails { Failed } { checked(stmt.db, Sys.bind_int(stmt.raw, n, value))? }
+
+pub fn Stmt.bind_real(stmt: Stmt, n: i32, value: f64) -> () needs { Sys } fails { Failed } { checked(stmt.db, Sys.bind_real(stmt.raw, n, value))? }
+
+/// The bytes are stored as they are, zero bytes and invalid UTF-8 included.
+pub fn Stmt.bind_text(stmt: Stmt, n: i32, value: [u8]) -> () needs { Sys } fails { Failed } {
+    // An empty slice may be a null pointer, which SQLite would store as NULL.
+    let code = if value.len == 0 { Sys.bind_text(stmt.raw, n, b"\0", 0, COPY, UTF8) } else { Sys.bind_text(stmt.raw, n, value, value.len, COPY, UTF8) }
+    checked(stmt.db, code)?
+}
+
+pub fn Stmt.bind_blob(stmt: Stmt, n: i32, value: [u8]) -> () needs { Sys } fails { Failed } {
+    let code = if value.len == 0 { Sys.bind_zeros(stmt.raw, n, 0) } else { Sys.bind_blob(stmt.raw, n, value, value.len, COPY) }
+    checked(stmt.db, code)?
+}
+
+/// Moves to the next row; false when there are no more.
+pub fn Stmt.step(stmt: Stmt) -> bool needs { Sys } fails { Failed } {
+    let code = Sys.step(stmt.raw)
+    if code != ROW && code != DONE { fail failure(stmt.db, code) }
+    code == ROW
+}
+
+/// Makes the statement ready to run again. It keeps its values.
+pub fn Stmt.reset(stmt: Stmt) -> () needs { Sys } { let _ = Sys.reset(stmt.raw) }
+
+/// How many columns each row has.
+pub fn Stmt.columns(stmt: Stmt) -> i32 needs { Sys } { Sys.column_count(stmt.raw) }
+
+/// What column `n` of the row, counting from 0, holds.
+pub fn Stmt.kind(stmt: Stmt, n: i32) -> Kind needs { Sys } {
+    let kind = Sys.column_type(stmt.raw, n)
+    if kind == INTEGER { .Integer } else if kind == REAL { .Real } else if kind == TEXT { .Text } else if kind == BLOB { .Blob } else { .Null }
+}
+
+fn mismatch(n: i32, want: str) -> Failed { Failed { code: MISMATCH, message: "column $n is not $want" } }
+
+pub fn Stmt.int(stmt: Stmt, n: i32) -> i64 needs { Sys } fails { Failed } {
+    if Sys.column_type(stmt.raw, n) != INTEGER { fail mismatch(n, "an integer") }
+    Sys.column_int(stmt.raw, n)
+}
+
+pub fn Stmt.real(stmt: Stmt, n: i32) -> f64 needs { Sys } fails { Failed } {
+    let kind = Sys.column_type(stmt.raw, n)
+    if kind != REAL && kind != INTEGER { fail mismatch(n, "a number") }
+    Sys.column_real(stmt.raw, n)
+}
+
+/// Text or a blob, byte for byte.
+pub fn Stmt.bytes(stmt: Stmt, n: i32) -> Vec<u8> needs { Sys } fails { Failed } {
+    let kind = Sys.column_type(stmt.raw, n)
+    if kind != TEXT && kind != BLOB { fail mismatch(n, "text or a blob") }
+    let at = if kind == TEXT { Sys.column_text(stmt.raw, n) } else { Sys.column_blob(stmt.raw, n) }
+    // A blob of no bytes is a null pointer. Text never is, unless memory ran out.
+    if at == 0 && kind == TEXT { fail failure(stmt.db, MISMATCH) }
+    copied(at, Sys.column_size(stmt.raw, n))
+}
+
+/// Text as a string. Invalid UTF-8 fails; `bytes` reads that.
+pub fn Stmt.text(stmt: Stmt, n: i32) -> str needs { Sys } fails { Failed } {
+    let raw = stmt.bytes(n)?
+    std.text.from_utf8(raw) catch { std.Malformed { .. } => fail mismatch(n, "valid UTF-8") }
+}
+
+/// The `size` bytes at `at`, which SQLite owns only until the next call.
+fn copied(at: u64, size: i32) -> Vec<u8> needs { Sys } {
+    if at == 0 || size <= 0 { return [] }
+    let count = size.to_u64()
+    let out = std.bytes.Bytes.zeroed(count)
+    Sys.copy(mut out.slice_mut(0, count), at, std.ffi.CSize.from_u64(count))
+    out.into_vec()
+}

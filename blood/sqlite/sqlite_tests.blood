@@ -1,0 +1,107 @@
+namespace tincan.sqlite
+
+/// The first column of the first row of `sql`.
+fn first(db: Db, sql: str) -> Vec<u8> needs { Sys } fails { Failed } {
+    let stmt = db.prepare(sql)?
+    defer finish(move stmt)
+    if stmt.step()? { stmt.bytes(0)? } else { [] }
+}
+
+fn why(result: Result<(), Failed>) -> i32 {
+    match result { .Ok(_) => 0, .Err(e) => e.code }
+}
+
+test "values come back as they were stored" {
+    provide { Sys } {
+        let db = open_or_create(":memory:")?
+        defer close(move db)
+        db.exec("CREATE TABLE t(a, b, c, d, e, f, g); CREATE TABLE u(x)")?
+        let add = db.prepare("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?, ?)")?
+        defer finish(move add)
+        add.bind_int(1, -9223372036854775807)?
+        add.bind_real(2, 0.1)?
+        add.bind_text(3, b"a\0b\xff")?
+        add.bind_text(4, "")?
+        add.bind_blob(5, b"\0\xfe")?
+        add.bind_blob(6, "")?
+        add.bind_null(7)?
+        assert !add.step()?
+        assert db.changes() == 1
+        let get = db.prepare("SELECT *, typeof(d), typeof(f) FROM t")?
+        defer finish(move get)
+        assert get.step()?
+        assert get.int(0)? == -9223372036854775807
+        assert get.real(1)? == 0.1
+        assert get.bytes(2)? == b"a\0b\xff"
+        assert get.text(3)? == ""
+        assert get.bytes(4)? == b"\0\xfe"
+        assert get.bytes(5)?.len() == 0
+        assert get.kind(6) == .Null
+        assert get.text(7)? == "text"
+        assert get.text(8)? == "blob"
+        assert !get.step()?
+    }
+}
+
+test "a value of another type is an error, not zero or empty" {
+    provide { Sys } {
+        let db = open_or_create(":memory:")?
+        defer close(move db)
+        let get = db.prepare("SELECT 'x', NULL, 1.5, x'ff'")?
+        defer finish(move get)
+        assert get.step()?
+        assert why(try { let _ = get.int(0)? }) == MISMATCH
+        assert why(try { let _ = get.int(1)? }) == MISMATCH
+        assert why(try { let _ = get.bytes(1)? }) == MISMATCH
+        assert why(try { let _ = get.int(2)? }) == MISMATCH
+        assert why(try { let _ = get.text(3)? }) == MISMATCH
+        assert why(try { let _ = get.bytes(4)? }) == MISMATCH
+    }
+}
+
+test "prepare takes exactly one statement" {
+    provide { Sys } {
+        let db = open_or_create(":memory:")?
+        defer close(move db)
+        for sql in ["", "SELECT 1; SELECT 2", "SELECT 1\0"] {
+            assert why(try { finish(db.prepare(sql)?) }) == MISUSE
+        }
+        finish(db.prepare("SELECT 1; \n")?)
+        assert why(try { db.exec("SELEC 1")? }) == 1
+    }
+}
+
+test "a rolled back transaction leaves nothing, and rollback needs none" {
+    provide { Sys } {
+        let db = open_or_create(":memory:")?
+        defer close(move db)
+        db.exec("CREATE TABLE t(a TEXT)")?
+        db.begin()?
+        db.exec("INSERT INTO t VALUES ('gone')")?
+        db.rollback()?
+        db.rollback()?
+        db.begin()?
+        db.exec("INSERT INTO t VALUES ('kept')")?
+        db.commit()?
+        assert first(db, "SELECT group_concat(a) FROM t")? == b"kept"
+    }
+}
+
+test "no path is refused" {
+    provide { Sys } {
+        assert why(try { close(open("")?) }) == CANTOPEN
+        assert why(try { close(open_readonly("")?) }) == CANTOPEN
+        assert why(try { close(open("a\0b")?) }) == CANTOPEN
+    }
+}
+
+test "tincan_fold runs inside a statement" {
+    provide { Sys } {
+        let db = open_or_create(":memory:")?
+        defer close(move db)
+        db.add_fold()?
+        assert first(db, "SELECT tincan_fold('ÀÉÎ STRASSE ẞ ΣΑΣ İ')")? == std.bytes.of_str("àéî strasse ß σασ i")
+        assert first(db, "SELECT tincan_fold(x'41ff42e282')")? == std.bytes.of_str("a\u{FFFD}b\u{FFFD}\u{FFFD}")
+        assert first(db, "SELECT tincan_fold(NULL) || typeof(tincan_fold(7))")? == b"text"
+    }
+}

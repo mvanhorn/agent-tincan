@@ -27,7 +27,7 @@
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null | sed 's/^v//')
 LDFLAGS := -X main.Version=$(VERSION)
 
-.PHONY: build test vet lint contract blood blood-linux spike extension extension-test store dist checksums sign-mac notarize-mac release-mac release mac-app macapp-zip-check
+.PHONY: build test vet lint contract blood blood-sqlite blood-sqlite-source sqlite-contract blood-linux spike extension extension-test store dist checksums sign-mac notarize-mac release-mac release mac-app macapp-zip-check
 
 build:
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o tincan ./cmd/tincan
@@ -98,11 +98,63 @@ dist: extension
 BLOOD ?= blood
 BLOOD_PLATFORM = $(shell go env GOOS)_$(shell go env GOARCH)
 
-blood:
+blood: blood-sqlite
 	mkdir -p dist
 	@set -e; cp blood/build.blood dist/.build.blood; trap 'mv dist/.build.blood blood/build.blood' EXIT; \
 	printf 'namespace tincan\n\nconst VERSION: str = "%s"\nconst PLATFORM: str = "%s"\n' "$(VERSION)" "$(BLOOD_PLATFORM)" > blood/build.blood; \
 	(cd blood && BLOOD_CPU=generic $(BLOOD) build -o ../dist/tincan-blood_$(BLOOD_PLATFORM))
+
+# blood-sqlite builds the official SQLite library, with blood/sqlite/readonly.c
+# beside it, which every build and test in blood/ links. It is the version the Go program uses (modernc.org/sqlite in
+# go.mod), and SQLite's release page lists the SHA3-256 of its sqlite3.c.
+# LIKE_DOESNT_MATCH_BLOBS is there because Go's build has it.
+SQLITE_YEAR := 2026
+SQLITE_VERSION := 3530400
+SQLITE_SHA256 := 0e9483900e92cd5de8fd48d16bf9200145a61f7fd5be542a5ac81d8a9516eb9c
+SQLITE_NAME := sqlite-autoconf-$(SQLITE_VERSION)
+SQLITE_SOURCE := dist/sqlite/$(SQLITE_NAME)/sqlite3.c
+SQLITE_FLAGS := -O2 -fPIC -DSQLITE_ENABLE_FTS5 -DSQLITE_LIKE_DOESNT_MATCH_BLOBS -DSQLITE_OMIT_LOAD_EXTENSION
+ifeq ($(shell uname -s),Darwin)
+SQLITE_FLAGS += -mmacosx-version-min=15.0
+endif
+# One for each system, so a Linux container and its Mac can share a checkout.
+SQLITE_LIB := dist/sqlite/$(shell uname -s)-$(shell uname -m)-$(SQLITE_VERSION).a
+
+$(SQLITE_SOURCE):
+	mkdir -p dist/sqlite
+	curl -fsSL -o dist/sqlite/$(SQLITE_NAME).tar.gz https://sqlite.org/$(SQLITE_YEAR)/$(SQLITE_NAME).tar.gz
+	echo "$(SQLITE_SHA256)  dist/sqlite/$(SQLITE_NAME).tar.gz" | shasum -a 256 -c -
+	tar -xzmf dist/sqlite/$(SQLITE_NAME).tar.gz -C dist/sqlite
+
+$(SQLITE_LIB:.a=.o): $(SQLITE_SOURCE) Makefile
+	clang $(SQLITE_FLAGS) -c -o $@ $(SQLITE_SOURCE)
+
+$(SQLITE_LIB): $(SQLITE_LIB:.a=.o) blood/sqlite/readonly.c
+	clang $(SQLITE_FLAGS) -Wall -Wextra -Wno-unused-parameter -I$(dir $(SQLITE_SOURCE)) -c -o $(@:.a=-readonly.o) blood/sqlite/readonly.c
+	rm -f $@
+	ar rcs $@ $(@:.a=.o) $(@:.a=-readonly.o)
+
+blood-sqlite-source: $(SQLITE_SOURCE)
+
+blood-sqlite: $(SQLITE_LIB)
+	mkdir -p blood/sqlite/build
+	cp $(SQLITE_LIB) blood/sqlite/build/libtincansqlite.a
+
+# sqlite-contract compares Blood's SQLite adapter with the Go program's. Blood
+# gives C access only to a package's own main, so the test program is a package
+# of its own with a copy of the adapter.
+SQLITE_DRIVER := dist/sqlite/driver
+
+$(SQLITE_DRIVER)/driver: blood-sqlite
+	rm -rf $(SQLITE_DRIVER)
+	mkdir -p $(SQLITE_DRIVER)
+	cp contract/sqlite_driver/*.blood $(SQLITE_DRIVER)/
+	cp -R blood/sqlite $(SQLITE_DRIVER)/sqlite
+	cd $(SQLITE_DRIVER) && BLOOD_CPU=generic $(BLOOD) build -o driver
+
+sqlite-contract: $(SQLITE_DRIVER)/driver
+	CGO_ENABLED=0 go test -c -o dist/sqlite/go.test ./contract
+	python3 contract/sqlite_contract.py dist/sqlite/go.test $(SQLITE_DRIVER)/driver
 
 # blood-linux puts the Linux Blood clients of VERSION in dist/, and the Mac one
 # when this machine cannot build it. They are built

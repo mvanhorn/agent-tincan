@@ -1,0 +1,9 @@
+Package {
+    name: "driver"
+    entry: "driver.main"
+    ffi: Ffi {
+        symbols: ["memcpy", "sqlite3_*", "tincan_sqlite_*"]
+        common: Link { lib_dirs: ["sqlite/build"], libs: ["tincansqlite"] }
+        linux: Link { libs: ["m", "pthread"] }
+    }
+}
