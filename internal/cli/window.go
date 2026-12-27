@@ -17,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -212,9 +213,12 @@ func openLocalWindow(ctx context.Context, term windowTerminal, w windowLaunch, t
 //
 // A task that starts with "-" would be a claude startup option when a shell
 // starts it, "!" runs a shell command in Claude Code's input box without a
-// model, and "#" saves a memory, so those go in a file instead.
+// model, and "#" saves a memory, so those go in a file instead. So does a
+// task with a backslash or a control character: cmux send presses Enter for
+// the two characters \n, and what follows would be a line of its own.
 func typable(task string) bool {
-	return task != "" && len(task) <= maxTypedTask && !strings.ContainsAny(task, "\r\n") && !strings.ContainsAny(task[:1], "-!#")
+	return task != "" && len(task) <= maxTypedTask && !strings.Contains(task, `\`) &&
+		!strings.ContainsFunc(task, unicode.IsControl) && !strings.ContainsAny(task[:1], "-!#")
 }
 
 // windowName is the workspace title: "tincan: " and the start of the task.

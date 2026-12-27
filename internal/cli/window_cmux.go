@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // windowTerminal opens and watches the terminal windows tincan window starts
@@ -117,6 +118,11 @@ func (c cmuxTerminal) screen(ctx context.Context, ws string) (string, error) {
 func (c cmuxTerminal) typeLine(ctx context.Context, ws, line string) error {
 	if strings.ContainsAny(line, "\r\n") {
 		return errors.New("a typed line cannot hold a newline: the terminal would press Enter early")
+	}
+	// cmux send reads \n, \r and \t as keys. A backslash before a quote,
+	// which shellQuote writes, stays as it is.
+	if strings.Contains(line, `\n`) || strings.Contains(line, `\r`) || strings.Contains(line, `\t`) || strings.ContainsFunc(line, unicode.IsControl) {
+		return errors.New("a typed line cannot hold an escape sequence or a control character: the terminal would press keys for it")
 	}
 	// cmux refuses to send while Claude Code's input box still holds text,
 	// such as a message that has not been submitted yet, so wait for it to
