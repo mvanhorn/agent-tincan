@@ -188,6 +188,7 @@
       "owner": "local-agents",
       "flags": [
         "all",
+        "archived",
         "days",
         "id",
         "images-dir",
@@ -195,6 +196,7 @@
         "latest",
         "list",
         "max",
+        "offset",
         "search"
       ]
     },

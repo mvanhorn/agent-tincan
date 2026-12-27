@@ -22,6 +22,14 @@ host is never typed into: Google's `/sorry/` page is `blocked`, any other host
 All page selectors are in the `SELECTORS` table in `send.js`; see
 docs/adapters/web-agents.md.
 
+## ChatGPT list
+
+`chatgpt.list {count, offset?, archived?}`: `GET /backend-api/conversations?offset=N&limit=N&order=updated`,
+one page of at most 100, newest first. `offset` (0 to 1,000,000, default 0)
+skips that many conversations, and `archived: true` adds `is_archived=true`,
+which lists the archived ones instead. Both came with version 0.9.0; earlier
+versions refuse them with `bad_request`.
+
 ## Grok (grok.com)
 
 The `grok.*` operations, all in the service worker with the owner's cookies

@@ -193,6 +193,8 @@ func TestHistoryBadArgs(t *testing.T) {
 		{"history", "codex", "--max", "201"},
 		{"history", "codex", "--days", "0"},
 		{"history", "codex", "--days", "3651"},
+		{"history", "codex", "--list", "5", "--offset", "5"},
+		{"history", "claude-ai", "--list", "5", "--archived"},
 	}
 	for _, args := range cases {
 		if out, err := run(t, Root(), args...); err == nil {
@@ -313,8 +315,10 @@ func TestLimitNote(t *testing.T) {
 			prefix + "only the last 100 conversations were read (ChatGPT, claude.ai, Grok, Gemini and Copilot read at most 100)."},
 		{"local source past the list cap", count(history.MaxListCount), history.SourceCodex, false,
 			prefix + "only the last 100 conversations were read (use --max to widen it)."},
-		{"listing", count(history.MaxListCount), history.SourceChatGPT, true,
+		{"listing", count(history.MaxListCount), history.SourceClaudeAI, true,
 			prefix + "only the newest 100 conversations could be listed."},
+		{"chatgpt listing", count(history.MaxListCount), history.SourceChatGPT, true,
+			prefix + "at most 100 conversations are listed at a time (use --offset for older ones)."},
 		{"age", history.Page{Limited: history.LimitAge, Window: history.Window{Max: 50, MaxAge: 30 * day}}, history.SourceCodex, false,
 			prefix + "only conversations from the last 30 days were read (use --days to widen it)."},
 		{"one day", history.Page{Limited: history.LimitAge, Window: history.Window{Max: 50, MaxAge: day}}, history.SourceChatGPT, true,
@@ -379,6 +383,27 @@ func TestHistoryInstallWritesManifest(t *testing.T) {
 	}
 	if _, err := run(t, Root(), "history", "install", "--extension-id", "NOT-AN-ID"); err == nil {
 		t.Fatal("bad extension id accepted")
+	}
+}
+
+func TestHistoryChatGPTListPage(t *testing.T) {
+	historyEnv(t)
+	t.Setenv("TINCAN_HISTORY_NATIVE_DIR", t.TempDir())
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--list", "100", "--offset", "100", "--archived"}, "source unavailable: chatgpt: "},
+		{[]string{"--offset", "100"}, "work only with chatgpt --list"},
+		{[]string{"--archived"}, "work only with chatgpt --list"},
+		{[]string{"--list", "100", "--offset", "-1"}, "--offset must be between"},
+		{[]string{"--list", "101", "--offset", "101"}, "--list must be between 1 and 100"},
+		{[]string{"--list", "101", "--archived"}, "--list must be between 1 and 100"},
+	} {
+		out, err := run(t, Root(), append([]string{"history", "chatgpt"}, tc.args...)...)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: want %q, got %v\n%s", tc.args, tc.want, err, out)
+		}
 	}
 }
 

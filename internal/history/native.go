@@ -91,6 +91,9 @@ const (
 	maxServiceRequest = 256 << 10
 	// MaxListCount caps a list operation, matching the extension.
 	MaxListCount = 100
+	// MaxListOffset caps where a ChatGPT list may start, matching the
+	// extension.
+	MaxListOffset = 1_000_000
 	// MaxSendMessage caps a send operation's message in UTF-8 bytes,
 	// matching the extension.
 	MaxSendMessage = 32 << 10
@@ -218,6 +221,8 @@ const (
 // extension treats as text only.
 type OpArgs struct {
 	Count          int    `json:"count,omitempty"`
+	Offset         int    `json:"offset,omitempty"`
+	Archived       bool   `json:"archived,omitempty"`
 	ID             string `json:"id,omitempty"`
 	FileID         string `json:"file_id,omitempty"`
 	ConversationID string `json:"conversation_id,omitempty"`
@@ -253,7 +258,7 @@ func ValidateOp(op Op, a OpArgs) error {
 		return nil
 	case opSend:
 		switch {
-		case a.Count != 0 || a.ID != "" || a.FileID != "":
+		case a.Count != 0 || a.Offset != 0 || a.Archived || a.ID != "" || a.FileID != "":
 			return fmt.Errorf("%s: unexpected argument", op)
 		case strings.TrimSpace(a.Message) == "":
 			return fmt.Errorf("%s: empty message", op)
@@ -277,6 +282,12 @@ func ValidateOp(op Op, a OpArgs) error {
 	}
 	if a.Message != "" || a.NewChat {
 		return fmt.Errorf("%s: unexpected argument", op)
+	}
+	if op != OpChatGPTList && (a.Offset != 0 || a.Archived) {
+		return fmt.Errorf("%s: unexpected argument", op)
+	}
+	if a.Offset < 0 || a.Offset > MaxListOffset {
+		return fmt.Errorf("%s: offset must be between 0 and %d", op, MaxListOffset)
 	}
 	needCount, needID, needFile, allowConv := false, false, false, false
 	switch kind {
