@@ -622,16 +622,16 @@ func (p *replayer) checkVAPID(value string, to *url.URL) error {
 	if given != base64.RawURLEncoding.EncodeToString(public) {
 		return fmt.Errorf("signed for another push key: %q", value)
 	}
-	i := strings.LastIndex(token, ".")
-	if i < 0 {
+	before, after, ok := strings.CutLast(token, ".")
+	if !ok {
 		return fmt.Errorf("no push token in %q", value)
 	}
-	sig, err := base64.RawURLEncoding.Strict().DecodeString(token[i+1:])
-	sum := sha256.Sum256([]byte(token[:i]))
+	sig, err := base64.RawURLEncoding.Strict().DecodeString(after)
+	sum := sha256.Sum256([]byte(before))
 	if err != nil || len(sig) != 64 || !ecdsa.Verify(&key.PublicKey, sum[:], new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:])) {
 		return fmt.Errorf("the push token's signature is wrong: %q", token)
 	}
-	_, claims, _ := strings.Cut(token[:i], ".")
+	_, claims, _ := strings.Cut(before, ".")
 	var c struct {
 		Aud string
 		Exp int64
@@ -1354,9 +1354,7 @@ func (m *idMap) headers(rec, got http.Header, hidden int) []string {
 				continue
 			}
 		}
-		for _, d := range m.compare(k, r, g) {
-			out = append(out, d)
-		}
+		out = append(out, m.compare(k, r, g)...)
 	}
 	return out
 }

@@ -239,7 +239,7 @@ func TestDifferences(t *testing.T) {
 		if !ok {
 			t.Errorf("%s lists no difference", path)
 		}
-		for _, entry := range strings.Split(list, "\n- ") {
+		for entry := range strings.SplitSeq(list, "\n- ") {
 			entry = strings.Join(strings.Fields(entry), " ")
 			if other, ok := owner[entry]; ok {
 				t.Errorf("%q is listed by %s and %s", entry, other, area)

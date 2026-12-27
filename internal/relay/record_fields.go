@@ -58,7 +58,7 @@ func (l fieldList) rule(name string) (string, bool) {
 
 func listFields(plain string, special map[string]string) fieldList {
 	l := fieldList{}
-	for _, n := range strings.Fields(plain) {
+	for n := range strings.FieldsSeq(plain) {
 		l[strings.ToLower(n)] = rulePlain
 	}
 	for n, r := range special {

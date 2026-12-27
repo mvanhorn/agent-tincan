@@ -1094,7 +1094,7 @@ func (m *message) text(s string) string {
 // out there.
 func (m *message) standIn(kind, s string) string {
 	b := m.r.secrets
-	guest := m.surface == "gateway" && !(m.answering && kind == kindToken)
+	guest := m.surface == "gateway" && (!m.answering || kind != kindToken)
 	if (guest || shortLived[kind]) && len(s) > maxGuestSecret {
 		m.leave(s)
 		return "tincan-test-" + kind + "-too-long"

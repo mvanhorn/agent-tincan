@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -214,9 +215,7 @@ func TestRecordingHoldsNoPlantedSecret(t *testing.T) {
 		w := httptest.NewRecorder()
 		r.Handler(surface, "", http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			io.Copy(io.Discard, req.Body)
-			for k, v := range answerHeaders {
-				w.Header()[k] = v
-			}
+			maps.Copy(w.Header(), answerHeaders)
 			w.Header().Set("Content-Type", answerType)
 			io.WriteString(w, answer)
 		})).ServeHTTP(w, req)

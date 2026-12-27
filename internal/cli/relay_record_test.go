@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -385,9 +386,7 @@ func (r *recordedRelay) signIn(name string, secrets map[string]string) (access, 
 	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
 	form := url.Values{"client_id": {reg.ClientID}, "redirect_uri": {redirect}, "code_challenge": {challenge}, "state": {state}}
 	page := url.Values{"response_type": {"code"}, "code_challenge_method": {"S256"}}
-	for k, v := range form {
-		page[k] = v
-	}
+	maps.Copy(page, form)
 	resp, err = http.Get(r.gateway + "/authorize?" + page.Encode())
 	r.must(err)
 	resp.Body.Close()
@@ -743,7 +742,7 @@ func TestRecordingReplays(t *testing.T) {
 	requests := bytes.Count(raw, []byte(`{"type":"request"`))
 	t.Logf("%d lines, %d requests, %d bytes: %d bytes per request with everything around it", bytes.Count(raw, []byte("\n")), requests, len(raw), len(raw)/requests)
 	// Every name this traffic uses is the relay's own, so none is left out.
-	for _, l := range bytes.Split(raw, []byte("\n")) {
+	for l := range bytes.SplitSeq(raw, []byte("\n")) {
 		if bytes.Contains(l, []byte("tincan_unlisted_")) {
 			t.Errorf("a line has a field the recorder does not know: %s", l)
 		}
