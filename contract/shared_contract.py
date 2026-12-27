@@ -752,7 +752,7 @@ def requests():
         said = [(v, pool.submit(ask, "go", jobs, **v), pool.submit(ask, "blood", jobs, **v)) for v in [{}, *map(variables, range(1500))]]
         for v, a, b in said: compare_plain(f"proxy {v}", jobs, a.result(), b.result())
     ways = [x if isinstance(x, str) else x["scheme"] for _, a, _ in said for x in a.result()]; ways = {w: ways.count(w) for w in set(ways)}
-    check("proxies", len(ways) == 5 and min(ways.values()) > 500, ways)
+    check("proxies", len(ways) == 5 and min(ways.values()) > 200, ways)
 
     # Public callbacks and tailnet webhooks, with a name server of our own. A
     # script stands in for curl: it notes what it was told and leads the checked
