@@ -98,15 +98,19 @@ func sessionFilter(q string, scope ReplyScope) (string, []any) {
 // UnseenRepliesFor is UnseenReplies as scope sees them: replies to
 // requests from other live sessions are left out.
 func (s *Store) UnseenRepliesFor(ctx context.Context, agent string, scope ReplyScope) ([]envelope.Result, error) {
+	return s.UnseenReplyPage(ctx, agent, scope, 0)
+}
+
+func (s *Store) UnseenReplyPage(ctx context.Context, agent string, scope ReplyScope, offset int) ([]envelope.Result, error) {
 	where, sargs := sessionFilter("q.", scope)
 	args := append([]any{ParentPreviewChars, agent}, replyStatuses...)
-	args = append(append(args, sargs...), MaxUnseenReplies)
+	args = append(append(args, sargs...), MaxUnseenReplies, offset)
 	rows, err := s.db.QueryContext(ctx, `SELECT `+prefixed("q.", requestCols)+`, p.from_agent, p.status, p.body, p.created_at, p.attachments, q.reply_generation,
 		COALESCE(par.id, ''), COALESCE(par.from_agent, ''), CASE WHEN par.was_held = 1 AND par.approved = 0 AND par.from_agent != q.from_agent THEN 'waiting for the owner''s approval' ELSE COALESCE(substr(par.body, 1, ?), '') END, COALESCE(par.status, ''), COALESCE(par.room_post_id, 0)
 		FROM requests q JOIN replies p ON p.request_id = q.id
 		LEFT JOIN requests par ON q.parent_id != '' AND par.id = q.parent_id AND par.to_agent = q.from_agent
 		WHERE q.from_agent = ? AND q.reply_seen_at = 0 AND q.`+replyStatusIn+where+`
-		ORDER BY p.created_at, q.id LIMIT ?`, args...)
+		ORDER BY p.created_at, q.id LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, err
 	}

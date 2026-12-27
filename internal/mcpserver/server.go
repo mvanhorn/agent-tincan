@@ -119,6 +119,7 @@ type options struct {
 	// workerRequest is the one request a per-request window works on, ""
 	// for an ordinary server. Such a server takes no other requests.
 	workerRequest string
+	exactClaims   bool
 	// onAskResult is called after ask/askThen/askAttached/group ask returns,
 	// so hosts like T3 Code can route late replies back to the originating thread.
 	onAskResult func(client.Result)
@@ -146,6 +147,11 @@ func ExtraInstructions(text string) Option {
 // worker's session, which files them under id's chain.
 func WorkerRequest(id string) Option {
 	return func(o *options) { o.workerRequest = id }
+}
+
+// ExactClaims leaves the inbox to a host that routes each request to a chat.
+func ExactClaims() Option {
+	return func(o *options) { o.exactClaims = true }
 }
 
 // workerInboxText is check_inbox's answer in a window working on one request.
@@ -689,6 +695,9 @@ func NewWithOptions(b Backend, version string, opts *mcp.ServerOptions, more ...
 			if f.workerRequest != "" {
 				return text(workerInboxText(f.workerRequest))
 			}
+			if f.exactClaims {
+				return text("This host routes requests by ID. Run the tincan orca claim command in the request notice, or call get_reply for a reply named in the notice.")
+			}
 			inbox, err := b.Poll(ctx, clamp(in.WaitSeconds))
 			if err != nil {
 				return fail(err)
@@ -726,6 +735,9 @@ func NewWithOptions(b Backend, version string, opts *mcp.ServerOptions, more ...
 		func(ctx context.Context, _ *mcp.CallToolRequest, in idIn) (*mcp.CallToolResult, any, error) {
 			if f.workerRequest != "" && in.RequestID != f.workerRequest {
 				return fail(fmt.Errorf("this window works on request %s alone and cannot claim another", f.workerRequest))
+			}
+			if f.exactClaims {
+				return fail(errors.New("use the tincan orca claim command from the notice so Orca can verify the calling chat"))
 			}
 			req, err := b.Claim(ctx, in.RequestID)
 			if err != nil {
