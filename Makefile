@@ -98,7 +98,8 @@ dist: extension
 BLOOD ?= blood
 BLOOD_PLATFORM = $(shell go env GOOS)_$(shell go env GOARCH)
 
-blood: blood-sqlite
+blood:
+	$(MAKE) blood-sqlite
 	mkdir -p dist
 	@set -e; cp blood/build.blood dist/.build.blood; trap 'mv dist/.build.blood blood/build.blood' EXIT; \
 	printf 'namespace tincan\n\nconst VERSION: str = "%s"\nconst PLATFORM: str = "%s"\n' "$(VERSION)" "$(BLOOD_PLATFORM)" > blood/build.blood; \
