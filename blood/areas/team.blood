@@ -1,0 +1,35 @@
+namespace tincan.team
+
+// The commands for what a team shares. ../cli.blood runs them.
+
+fn shape(name: str) -> Option<tincan.Shape> {
+    match name {
+        "schedules" => .Some(tincan.Shape { switches: "json" }),
+        "unschedule" => .Some(tincan.Shape { least: 1, most: 1, admin: true }),
+        "search" => .Some(tincan.Shape { takes: "relay limit", switches: "json", least: 1, most: tincan.MANY, admin: true }),
+        "trace" => .Some(tincan.Shape { takes: "relay limit format", switches: "pings", most: 1, admin: true }),
+        "room post" => .Some(tincan.Shape { least: 2, most: tincan.MANY }),
+        "room read" => .Some(tincan.Shape { takes: "after limit", least: 1, most: 1 }),
+        "room list" => .Some(tincan.Shape {}),
+        "lease acquire" => .Some(tincan.Shape { takes: "ttl note", least: 1, most: 1 }),
+        "lease release" => .Some(tincan.Shape { least: 1, most: 1 }),
+        "lease list" => .Some(tincan.Shape {}),
+        "tasks" => .Some(tincan.Shape { switches: "closed all json host" }),
+        "tasks add" => .Some(tincan.Shape { takes: "due detail to key source every", switches: "detail-stdin mine json", least: 1, most: tincan.MANY }),
+        "tasks show" => .Some(tincan.Shape { switches: "json host", least: 1, most: 1 }),
+        "tasks comment" => .Some(tincan.Shape { least: 2, most: tincan.MANY }),
+        "tasks drop" => .Some(tincan.Shape { takes: "note", least: 1, most: 1 }),
+        "tasks due" => .Some(tincan.Shape { switches: "json", least: 2, most: tincan.MANY }),
+        "tasks decide" => .Some(tincan.Shape { takes: "relay to words reason result", least: 2, most: tincan.MANY }),
+        "tasks told" => .Some(tincan.Shape { least: 1, most: 100 }),
+        _ => .None,
+    }
+}
+
+fn run(name: str, g: tincan.Given, mut h: tincan.Handover) -> Option<u8> needs { tincan.Main } {
+    let names_held = match name {
+        "schedules" | "unschedule" | "search" | "trace" | "tasks told" | "room list" => false,
+        _ => true,
+    }
+    tincan.with_relay(g, tincan.Calls { names_held }, mut h) { c => try tincan.team_command(c, name, g) }
+}

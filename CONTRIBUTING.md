@@ -37,7 +37,7 @@ go test ./internal/wake/ -run TestOnlineSkip -v
 go test -cover ./internal/relay/
 ```
 
-`make contract` runs the suites in `contract/`, which hold another tincan program to the behavior of the Go one. A new command, flag, MCP tool, relay route or background task also needs an entry in `contract/inventory.json`: run `UPDATE_INVENTORY=1 go test ./contract`, then fill in the empty owner.
+`make contract` runs the suites in `contract/`, which hold another tincan program to the behavior of the Go one. `AREA=client make contract` runs those of one area, a file in `contract/suites/`. A new command, flag, MCP tool, relay route, background task or timer also needs an entry in the file of the area that owns it in `contract/inventory/`: run `UPDATE_INVENTORY=1 go test ./contract`, then move what is in `contract/inventory/new.json` to that file. Where another program differs from Go on purpose, say so in the area's file in `contract/differences/`.
 
 ## Security
 

@@ -1,0 +1,11 @@
+{
+  "background": {
+    "cli.answerChannelPings": 1,
+    "cli.answerPendingPings": 1,
+    "cli.startTitleSharing": 1
+  },
+  "timed": {
+    "cli.startHostStatus every hostStatusCheck": 1,
+    "cli.startTitleSharing every every": 1
+  }
+}

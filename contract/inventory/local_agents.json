@@ -1,0 +1,132 @@
+{
+  "commands": {
+    "council": [
+      "attach",
+      "chairman",
+      "json",
+      "members",
+      "to"
+    ],
+    "council doctor": [
+      "config",
+      "dir",
+      "json"
+    ],
+    "council install": [
+      "binary"
+    ],
+    "council leaderboard": [
+      "card",
+      "category",
+      "to"
+    ],
+    "council serve": [
+      "config",
+      "dir"
+    ],
+    "history": [
+      "all",
+      "days",
+      "id",
+      "images-dir",
+      "json",
+      "latest",
+      "list",
+      "max",
+      "search"
+    ],
+    "history install": [
+      "binary",
+      "extension-dir",
+      "extension-id",
+      "no-service"
+    ],
+    "history native-host": [],
+    "history serve": [
+      "allowlist",
+      "codex",
+      "config",
+      "window-file"
+    ],
+    "notes": [],
+    "notes doctor": [
+      "app-support",
+      "backend",
+      "config",
+      "helper",
+      "json",
+      "spool-dir"
+    ],
+    "notes install": [
+      "backend",
+      "binary",
+      "helper",
+      "library-root"
+    ],
+    "notes serve": [
+      "add-allowlist",
+      "app-support",
+      "backend",
+      "codex-scratch",
+      "config",
+      "helper",
+      "library-root",
+      "read-allowlist",
+      "spool-dir"
+    ],
+    "pass": [
+      "id",
+      "to",
+      "wait"
+    ],
+    "pass install": [
+      "binary"
+    ],
+    "pass serve": [
+      "allowlist",
+      "config",
+      "history-allowlist",
+      "window-file"
+    ],
+    "web": [],
+    "web install": [
+      "binary",
+      "config",
+      "name",
+      "profile",
+      "site",
+      "thread"
+    ],
+    "web serve": [
+      "allowlist",
+      "config",
+      "name",
+      "profile",
+      "site",
+      "state",
+      "teach",
+      "thread"
+    ]
+  },
+  "background": {
+    "council.Engine.gather": 1,
+    "council.Service.Run": 2,
+    "history.NativeHost.Run": 2,
+    "history.NativeHost.serve": 1,
+    "history.NativeHost.serveInput": 1,
+    "history.NativeHost.serveSocket": 2,
+    "history.PollAndHandle": 1,
+    "history.WebAgent.Run": 2,
+    "history.WebAgent.runWebStatus": 1,
+    "notes.Service.Run": 1
+  },
+  "timed": {
+    "cli.waitForProfileHost every webProfileRecheck": 1,
+    "cli.waitForSiteGrant every webGrantRecheck": 1,
+    "council.Service.renewLoop every s.renewEvery": 1,
+    "history.NativeHost.recheck every every": 1,
+    "history.NativeHost.serveSocket every h.socketRecheck()": 1,
+    "notes.Service.Run every s.retryEvery": 1,
+    "notes.Service.Run every s.tick": 1
+  }
+}

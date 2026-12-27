@@ -1,13 +1,11 @@
 # Where the Blood client differs from Go on purpose
 
-The suites in this folder hold everything else equal.
+The suites in contract/ hold everything else equal.
 
 - When a call may have reached the relay but no answer came, Blood says so and
   names the request when there is one. Go prints its HTTP library's error.
 - A received file that cannot be saved, or one to send that cannot be read, is
   reported with the system's reason in Blood's words.
-- `search` passes on each result as the relay sent it. Go drops fields it does
-  not know, so a newer relay shows more here.
 - `--json` output passes on what the relay sent, so a newer relay's fields show
   there too.
 - On a terminal every command leaves out characters that could drive it. Go
@@ -53,4 +51,3 @@ The suites in this folder hold everything else equal.
   read takes nothing.
 - A command that began in Blood and goes to Go keeps its agent, relay and time
   limit, whatever the config says by then.
-- A wake notice names only senders whose name could be an agent's.
