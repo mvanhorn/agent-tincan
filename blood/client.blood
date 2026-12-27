@@ -36,6 +36,8 @@ struct Caller {
     tried: std.sync.Atomic<bool>,
     /// Set once the relay has said it has rooms.
     rooms: std.sync.Atomic<bool>,
+    /// The T3 Code thread this runs in, whose asks are filed for late replies.
+    asker: tincan.t3.Asker,
 }
 
 /// How a relay call failed.
@@ -283,11 +285,12 @@ fn new_caller(config: Config, session: str, project: str, until: u64) -> Caller 
         config: config.clone(), session: session.clone(), project: project.clone(), go: go_path(), env: helper_env(session, config.path), hint: "",
         base: std.sync.Mutex.new(config.relay.clone()), key: std.sync.Mutex.new(if config.fixed { "" } else { config.key.clone() }), looked: std.sync.Mutex.new(.None), probed: std.sync.Mutex.new(.None), waking: std.sync.Atomic.new(false),
         sent: std.sync.Mutex.new(Set.new<str>()), shown: std.sync.Mutex.new(Map.new<str, u64>()), groups: std.sync.Mutex.new([]), held: std.sync.Mutex.new(""), until: std.sync.Atomic.new(until), tried: std.sync.Atomic.new(false), rooms: std.sync.Atomic.new(false),
+        asker: tincan.t3.asker(config),
     }
 }
 
 fn close_caller(move c: Caller) {
-    let Caller { config: _, session: _, project: _, go: _, env: _, hint: _, base, key, looked, probed, waking: _, sent, shown, groups, held, until: _, tried: _, rooms: _ } = move c
+    let Caller { config: _, session: _, project: _, go: _, env: _, hint: _, base, key, looked, probed, waking: _, sent, shown, groups, held, until: _, tried: _, rooms: _, asker: _ } = move c
     let _ = std.sync.Mutex.into_inner(move base)
     let _ = std.sync.Mutex.into_inner(move key)
     let _ = std.sync.Mutex.into_inner(move shown)

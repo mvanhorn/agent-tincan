@@ -1,0 +1,94 @@
+namespace tincan.t3
+
+// tincan t3 watch and unwatch, which only change the bridge's state file.
+
+const SETTLED: str = "thread.run_settled"
+const NEEDS_INPUT: str = "thread.needs_input"
+const INPUT_RESOLVED: str = "thread.input_resolved"
+const PR_WAKE: str = "pr.watch_wake"
+
+/// The events a list such as "settled,pr" names, all of them when it names none.
+fn watched_events(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in list.split(",") {
+        match low(tincan.trim_space(part)) {
+            "settled" | "thread.run_settled" => out.push(SETTLED.clone()),
+            "needs_input" | "input" | "thread.needs_input" => out.push(NEEDS_INPUT.clone()),
+            "pr_watch" | "pr" | "pr.watch_wake" => out.push(PR_WAKE.clone()),
+            _ => {},
+        }
+    }
+    if out.is_empty() { [SETTLED.clone(), NEEDS_INPUT.clone(), PR_WAKE.clone()] } else { out }
+}
+
+fn named_thread(g: tincan.Given) -> str fails { Trouble } {
+    let id = thread_id(g.pos[0])
+    if id == "" { fail plain("invalid T3 thread id or URL ${tincan.quote(g.pos[0])}") }
+    id
+}
+
+fn watch_command(g: tincan.Given) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc } fails { Trouble } {
+    let id = named_thread(g)?
+    let notify = tincan.trim_space(tincan.value(g, "notify"))
+    if notify == "" { fail plain("--notify <agent> is required (for example --notify grokbot)") }
+    let events = watched_events(tincan.value(g, "events"))
+    let w = Watch { id: "cli-${std.sys.Clock.wall().ns}", thread: id.clone(), notify: notify.clone(), once: tincan.on(g, "once"), note: tincan.trim_space(tincan.value(g, "note")), events: events.clone(), created: tincan.now_text() }
+    update_state(beside(bridge_config(tincan.value(g, "config")).path, STATE_FILE)) { mut s => add_watch(mut s, w) }?
+    "Watching T3 thread $id -> notify $notify on ${std.text.join(events, ", ")}.\n"
+}
+
+fn add_watch(mut s: State, w: Watch) {
+    for i in 0..s.watches.len() { if s.watches[i].0 == w.thread { s.watches[i].1.push(w.clone()); return } }
+    s.watches.push((w.thread.clone(), [w.clone()]))
+}
+
+/// Takes off the watches on `thread` that `gone` picks, and says how many.
+fn drop_watches(mut s: State, thread: str, gone: Watch -> bool) -> u64 {
+    let n: u64 = 0
+    let kept: Vec<(str, Vec<Watch>)> = []
+    for (k, list) in s.watches {
+        let left: Vec<Watch> = []
+        for w in list { if k == thread && gone(w) { n += 1 } else { left.push(w.clone()) } }
+        if k != thread || !left.is_empty() { kept.push((k.clone(), left)) }
+    }
+    s.watches = kept
+    n
+}
+
+fn unwatch_command(g: tincan.Given) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc } fails { Trouble } {
+    let id = named_thread(g)?
+    let notify = tincan.value(g, "notify")
+    let n: u64 = 0
+    update_state(beside(bridge_config(tincan.value(g, "config")).path, STATE_FILE)) { mut s => n = drop_watches(mut s, id) { w => notify == "" || w.notify == notify } }?
+    "Removed $n watch(es) on T3 thread $id.\n"
+}
+
+/// The bridge's config, and what to say when it is not the one the environment
+/// names.
+struct Chosen { path: str, note: str }
+
+fn bridge_config(given: str) -> Chosen needs { std.sys.Env, std.sys.Fs } {
+    if tincan.trim_space(given) != "" { return Chosen { path: from_home(given), note: "" } }
+    let usual = default_config()
+    let named = tincan.trim_space(tincan.env_or("TINCAN_CONFIG"))
+    if named == "" { return Chosen { path: usual, note: "" } }
+    let path = from_home(named)
+    let agent = config_agent(path)
+    if agent != "" && !for_bridge(path, agent) && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(usual))) is .Ok(_) {
+        return Chosen { path: usual.clone(), note: "Note: TINCAN_CONFIG points to non-t3 teammate ${tincan.quote(agent)} ($path); using $usual instead (pass --config to override)." }
+    }
+    Chosen { path, note: "" }
+}
+
+fn from_home(p: str) -> str needs { std.sys.Env } { tincan.expand_home(p) catch { tincan.NeedsGo { .. } => p.clone() } }
+
+/// The agent a config names, "" when it cannot be read.
+fn config_agent(path: str) -> str needs { std.sys.Fs } {
+    let v = read_object(path) catch { Trouble { .. } => return "" }
+    tincan.field(v, "agent")
+}
+
+fn for_bridge(path: str, agent: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let base = low(tincan.base_name(path))
+    low(tincan.trim_space(agent)).starts_with("t3") || base == "t3.json" || base.starts_with("t3-") || is_bridged(path, agent)
+}

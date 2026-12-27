@@ -1,0 +1,342 @@
+namespace tincan.t3
+
+// The two files the bridge keeps beside its config: t3-state.json, with the
+// asks it works on, and t3-routes.json, with the asks sent from T3 Code
+// threads. Go programs read and write both too, so the lock, the order of the
+// members and the way a file is replaced are Go's.
+
+/// How long a finished ask or an unchanged route stays.
+const KEEP_NS: i64 = 7 * 24 * tincan.HOUR
+
+/// How Go writes a time that was never set.
+const NO_TIME: str = "0001-01-01T00:00:00Z"
+
+/// Makes `path` and what is missing above it, for the owner only.
+fn private_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path == "/" || path == "." || std.sys.Fs.exists(path)? { return }
+    private_folder(tincan.parent_dir(path))?
+    std.sys.Fs.create_dir_mode(path, 0o700) catch { e => if e.kind != .Exists { fail e } }
+}
+
+/// Takes the lock of the file at `path`, waiting as long as another process or
+/// thread has it. Closing what this returns gives it back, and so does the end
+/// of the process.
+fn lock_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Trouble } {
+    let lock = "$path.lock"
+    private_folder(tincan.parent_dir(path)) catch { e => fail file_trouble("mkdir", tincan.parent_dir(path), e) }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock), .ReadWriteCreate, 0o600) catch { e => fail file_trouble("open", lock, e) }
+    let got = try std.sys.Fs.lock(fd, .Exclusive)
+    if got is .Err(e) {
+        let why = file_trouble("lock", lock, e)
+        std.sys.Fs.close_quiet(move fd)
+        fail why
+    }
+    fd
+}
+
+/// Replaces a file only the owner may read, in a folder only the owner may
+/// open.
+fn write_private(path: str, text: str) needs { std.sys.Fs, std.os.Libc } fails { Trouble } {
+    let dir = tincan.parent_dir(path)
+    private_folder(dir) catch { e => fail file_trouble("mkdir", dir, e) }
+    let open = std.sys.Fs.open(dir, .Read) catch { e => fail file_trouble("open", dir, e) }
+    let bits = try std.os.fchmod(std.os.Fd.borrow(open).raw_fd(), 0o700)
+    std.sys.Fs.close_quiet(move open)
+    if bits is .Err(_) { fail plain("chmod $dir: operation not permitted") }
+    tincan.replace_file(path, std.bytes.of_str(text), 0o600) catch { e => fail file_trouble("write", path, e) }
+}
+
+/// The JSON object in the file at `path`, an empty one when there is none.
+fn read_object(path: str) -> std.json.Value needs { std.sys.Fs } fails { Trouble } {
+    let raw = std.sys.Fs.read(path) catch { e => if e.kind == .NotFound { return tincan.json_value("{}") } else { fail file_trouble("open", path, e) } }
+    if raw.is_empty() { return tincan.json_value("{}") }
+    let v = std.json.Value.parse_bytes(raw) catch { std.json.Bad { .. } => fail plain("$path is not valid JSON") }
+    // A file that means something else must not be replaced by an empty one.
+    if v.is_null() { tincan.json_value("{}") } else if v.is_object() { v } else { fail plain("$path does not hold a JSON object") }
+}
+
+/// An object's members under `key`, refused when it is something else.
+fn entries(v: std.json.Value, key: str) -> Vec<(str, std.json.Value)> fails { Trouble } {
+    let out: Vec<(str, std.json.Value)> = []
+    match tincan.node(v, key) {
+        .Null => {},
+        .Object { keys, values } => { for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) } },
+        _ => fail plain("$key does not hold a JSON object"),
+    }
+    out
+}
+
+/// Builds an object the way Go prints a struct: members in the order given,
+/// empty ones left out.
+struct Members { list: Vec<(str, str)> }
+
+fn members() -> Members { Members { list: [] } }
+fn Members.text(mut m: Members, key: str, value: str) { if value != "" { m.list.push((key.clone(), std.json.encode(value))) } }
+fn Members.always(mut m: Members, key: str, value: str) { m.list.push((key.clone(), std.json.encode(value))) }
+fn Members.yes(mut m: Members, key: str, value: bool) { if value { m.list.push((key.clone(), "true")) } }
+fn Members.count(mut m: Members, key: str, value: i64) { if value != 0 { m.list.push((key.clone(), "$value")) } }
+fn Members.time(mut m: Members, key: str, value: str) { m.always(key, if value == "" { NO_TIME } else { value.clone() }) }
+fn Members.raw(mut m: Members, key: str, json: str) { m.list.push((key.clone(), json.clone())) }
+fn Members.done(m: Members) -> str { tincan.object(m.list) }
+
+/// A map as Go prints one, by key.
+fn sorted_object(list: Vec<(str, str)>) -> str {
+    let by_key: Vec<(str, str)> = list.clone()
+    by_key.sort_by({ a, b => std.text.cmp(a.0, b.0) })
+    tincan.object(by_key)
+}
+
+/// Whether `text`, a time, was more than `KEEP_NS` before `now`. One that was
+/// never set is not.
+fn long_past(text: str, now: i64) -> bool {
+    if text == "" || text.starts_with("0001-") { return false }
+    if tincan.moment(text) is .Some(at) { now - at > KEEP_NS } else { false }
+}
+
+/// An ask sent from a T3 Code thread, and what came of its reply.
+struct Route {
+    id: str, thread: str = "", to: str = "",
+    /// The agent and config that sent it, when that is not the bridge's own.
+    from: str = "", config: str = "",
+    snippet: str = "",
+    /// The last reply handed to the thread, by its generation.
+    delivered: i64 = 0,
+    /// The thread has read the answer, or needs none.
+    done: bool = false,
+    /// A notification of the bridge's own, whose replies nobody waits for.
+    notice: bool = false,
+    /// T3 Code refuses this thread for good, and why. `forward` is on until
+    /// the reply has gone to the asker's inbox instead.
+    undeliverable: bool = false, reason: str = "", forward: bool = false,
+    created: str = "", updated: str = "",
+}
+
+fn read_route(v: std.json.Value) -> Route {
+    Route {
+        id: tincan.field(v, "request_id"), thread: tincan.field(v, "thread_id"), to: tincan.field(v, "to_agent"), from: tincan.field(v, "from_agent"), config: tincan.field(v, "from_config"),
+        snippet: tincan.field(v, "prompt_snippet"), delivered: tincan.num(v, "delivered_gen"), done: tincan.flag(v, "inline_done"), notice: tincan.flag(v, "notice"),
+        undeliverable: tincan.flag(v, "undeliverable"), reason: tincan.field(v, "undeliverable_reason"), forward: tincan.flag(v, "forward_pending"),
+        created: tincan.field(v, "created_at"), updated: tincan.field(v, "updated_at"),
+    }
+}
+
+fn route_text(r: Route) -> str {
+    let m = members()
+    m.always("request_id", r.id)
+    m.text("thread_id", r.thread)
+    m.text("to_agent", r.to)
+    m.text("from_agent", r.from)
+    m.text("from_config", r.config)
+    m.text("prompt_snippet", r.snippet)
+    m.count("delivered_gen", r.delivered)
+    m.yes("inline_done", r.done)
+    m.yes("notice", r.notice)
+    m.yes("undeliverable", r.undeliverable)
+    m.text("undeliverable_reason", r.reason)
+    m.yes("forward_pending", r.forward)
+    m.time("created_at", r.created)
+    m.time("updated_at", r.updated)
+    m.done()
+}
+
+fn read_routes(path: str) -> Vec<(str, Route)> needs { std.sys.Fs } fails { Trouble } {
+    let out: Vec<(str, Route)> = []
+    for (id, v) in entries(read_object(path)?, "routes")? { out.push((id.clone(), read_route(v))) }
+    out
+}
+
+fn routes_now(path: str) -> Vec<(str, Route)> needs { std.sys.Fs } fails { Trouble } {
+    let lock = lock_file(path)?
+    defer std.sys.Fs.close_quiet(move lock)
+    read_routes(path)?
+}
+
+/// Changes the routes at `path` with nobody else in between, and drops those
+/// nothing has happened to for a week.
+fn update_routes(path: str, change: (mut Vec<(str, Route)>) -> ()) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Trouble } {
+    let lock = lock_file(path)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let all = read_routes(path)?
+    change(mut all)
+    let now = std.sys.Clock.wall().ns
+    let kept: Vec<(str, str)> = []
+    for (id, r) in all {
+        let at = if r.updated == "" || r.updated.starts_with("0001-") { r.created.clone() } else { r.updated.clone() }
+        if !long_past(at, now) { kept.push((id.clone(), route_text(r))) }
+    }
+    write_private(path, "${tincan.pretty(if kept.is_empty() { "{}" } else { "{\"routes\":${sorted_object(kept)}}" })}\n")?
+}
+
+/// Files a route as new, in place of one with its id.
+fn add_route(path: str, r: Route) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Trouble } {
+    if r.id == "" || r.thread == "" && !r.notice { return }
+    let now = tincan.now_text()
+    update_routes(path) { mut all =>
+        let fresh = r.clone()
+        fresh.created = now.clone()
+        fresh.updated = now.clone()
+        let at = all.len()
+        for i in 0..all.len() { if all[i].0 == r.id { at = i } }
+        if at < all.len() { all[at] = (r.id.clone(), fresh) } else { all.push((r.id.clone(), fresh)) }
+    }?
+}
+
+/// Changes the route of `id`, if there is one.
+fn change_route(path: str, id: str, change: (mut Route) -> ()) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Trouble } {
+    if id == "" { return }
+    let now = tincan.now_text()
+    update_routes(path) { mut all =>
+        for i in 0..all.len() {
+            if all[i].0 == id { change(mut all[i].1); all[i].1.updated = now.clone() }
+        }
+    }?
+}
+
+fn find_route(path: str, id: str) -> Option<Route> needs { std.sys.Fs } fails { Trouble } {
+    for (key, r) in routes_now(path)? { if key == id { return .Some(r.clone()) } }
+    .None
+}
+
+/// The routes of asks that other agents' configs sent and that still wait for
+/// an answer or to be forwarded.
+fn waiting_routes(path: str, own: str) -> Vec<Route> needs { std.sys.Fs } fails { Trouble } {
+    let out: Vec<Route> = []
+    for (_, r) in routes_now(path)? {
+        if r.notice || r.done || r.undeliverable && !r.forward || r.thread == "" || r.config == "" || own != "" && r.from == own { continue }
+        out.push(r.clone())
+    }
+    out
+}
+
+/// An ask from a teammate that a T3 Code thread works on.
+struct Task {
+    id: str, from: str = "", thread: str = "", link: str = "",
+    /// The run that was over before the ask came, whose end is no answer to it.
+    ignore: str = "",
+    /// The message to the thread and how it is to be sent, kept from before the
+    /// send until T3 Code has it.
+    sending: bool = false, body: str = "", mode: str = "",
+    /// The question the thread waits on, and how many were answered.
+    question: str = "", answers: i64 = 0,
+    /// The teammate knows that only the owner can allow what the thread asks.
+    told: bool = false,
+    done: bool = false, created: str = "", updated: str = "",
+}
+
+fn read_task(v: std.json.Value) -> Task {
+    Task {
+        id: tincan.field(v, "request_id"), from: tincan.field(v, "from"), thread: tincan.field(v, "thread_id"), link: tincan.field(v, "link"), ignore: tincan.field(v, "ignore_run_id"),
+        sending: tincan.flag(v, "sending"), body: tincan.field(v, "pending_send_body"), mode: tincan.field(v, "pending_send_mode"), question: tincan.field(v, "pending_request_id"),
+        answers: tincan.num(v, "answered_count"), told: tincan.flag(v, "permission_noted"), done: tincan.flag(v, "done"), created: tincan.field(v, "created_at"), updated: tincan.field(v, "updated_at"),
+    }
+}
+
+fn task_text(t: Task) -> str {
+    let m = members()
+    m.always("request_id", t.id)
+    m.always("from", t.from)
+    m.always("thread_id", t.thread)
+    m.text("link", t.link)
+    m.text("ignore_run_id", t.ignore)
+    m.yes("sending", t.sending)
+    m.text("pending_send_body", t.body)
+    m.text("pending_send_mode", t.mode)
+    m.text("pending_request_id", t.question)
+    m.count("answered_count", t.answers)
+    m.yes("permission_noted", t.told)
+    m.yes("done", t.done)
+    m.time("created_at", t.created)
+    m.time("updated_at", t.updated)
+    m.done()
+}
+
+/// A teammate's wish to hear of what happens in a thread.
+struct Watch {
+    id: str = "", thread: str, notify: str,
+    /// The ask that is answered with what happens, "" to send a notification.
+    ask: str = "",
+    once: bool = false, note: str = "",
+    /// The events it is about, none for all.
+    events: Vec<str> = [],
+    created: str = "",
+}
+
+fn read_watch(v: std.json.Value) -> Watch {
+    Watch {
+        id: tincan.field(v, "id"), thread: tincan.field(v, "thread_id"), notify: tincan.field(v, "notify_agent"), ask: tincan.field(v, "request_id"), once: tincan.flag(v, "one_shot"),
+        note: tincan.field(v, "note"), events: tincan.texts(v, "events"), created: tincan.field(v, "created_at"),
+    }
+}
+
+fn watch_text(w: Watch) -> str {
+    let m = members()
+    m.text("id", w.id)
+    m.always("thread_id", w.thread)
+    m.always("notify_agent", w.notify)
+    m.text("request_id", w.ask)
+    m.yes("one_shot", w.once)
+    m.text("note", w.note)
+    if !w.events.is_empty() { m.raw("events", std.json.encode(w.events)) }
+    m.time("created_at", w.created)
+    m.done()
+}
+
+/// What tells a watch from the others, so that one is taken off without
+/// undoing what another process did in between.
+fn watch_key(w: Watch) -> str {
+    if w.id != "" { return "id:${w.id}" }
+    if w.ask != "" { return "req:${w.ask}" }
+    "${w.thread}|${w.notify}|${w.created}|${w.note}"
+}
+
+/// What t3-state.json holds.
+struct State {
+    cursors: Vec<(str, str)>, tasks: Vec<(str, Task)>, watches: Vec<(str, Vec<Watch>)>,
+    /// The day the owner was last told that the sign-in ends soon.
+    alerted: str,
+}
+
+fn read_state(path: str) -> State needs { std.sys.Fs } fails { Trouble } {
+    let v = read_object(path)?
+    let s = State { cursors: [], tasks: [], watches: [], alerted: tincan.field(v, "last_expiry_alert_date") }
+    for (k, x) in entries(v, "cursors")? { s.cursors.push((k.clone(), x.as_str() ?? "")) }
+    for (k, x) in entries(v, "asks")? { s.tasks.push((k.clone(), read_task(x))) }
+    for (k, x) in entries(v, "watches")? {
+        let list: Vec<Watch> = []
+        for i in 0..(if x.is_array() { x.len() } else { 0 }) { if x.at_view(i) is .Some(w) { list.push(read_watch(w)) } }
+        s.watches.push((k.clone(), list))
+    }
+    s
+}
+
+fn state_now(path: str) -> State needs { std.sys.Fs } fails { Trouble } {
+    let lock = lock_file(path)?
+    defer std.sys.Fs.close_quiet(move lock)
+    read_state(path)?
+}
+
+/// Changes the state at `path` with nobody else in between, and drops asks that
+/// ended more than a week ago.
+fn update_state(path: str, change: (mut State) -> ()) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Trouble } {
+    let lock = lock_file(path)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let s = read_state(path)?
+    change(mut s)
+    let now = std.sys.Clock.wall().ns
+    let cursors: Vec<(str, str)> = []
+    for (k, c) in s.cursors { cursors.push((k.clone(), std.json.encode(c))) }
+    let tasks: Vec<(str, str)> = []
+    for (k, t) in s.tasks { if !(t.done && long_past(t.updated, now)) { tasks.push((k.clone(), task_text(t))) } }
+    let watches: Vec<(str, str)> = []
+    for (k, list) in s.watches {
+        let out: Vec<str> = []
+        for w in list { out.push(watch_text(w)) }
+        watches.push((k.clone(), "[${std.text.join(out, ",")}]"))
+    }
+    let m = members()
+    if !cursors.is_empty() { m.raw("cursors", sorted_object(cursors)) }
+    if !tasks.is_empty() { m.raw("asks", sorted_object(tasks)) }
+    if !watches.is_empty() { m.raw("watches", sorted_object(watches)) }
+    m.text("last_expiry_alert_date", s.alerted)
+    write_private(path, "${tincan.pretty(m.done())}\n")?
+}

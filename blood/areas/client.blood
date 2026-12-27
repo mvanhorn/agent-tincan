@@ -22,8 +22,6 @@ fn shape(name: str) -> Option<tincan.Shape> {
 }
 
 fn run(name: str, g: tincan.Given, mut h: tincan.Handover) -> Option<u8> needs { tincan.Main } {
-    // Go files a T3 Code thread's ask, so its late reply finds the thread.
-    if name == "ask" && tincan.env_or("T3CODE_THREAD_ID").trim() != "" { return .None }
     let hook = name == "hook claude-code"
     let until: u64 = 0
     if hook { until = std.sys.Clock.now() + tincan.HOOK_TIMEOUT_MS * 1_000_000 }

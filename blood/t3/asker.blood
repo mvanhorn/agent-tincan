@@ -1,0 +1,106 @@
+namespace tincan.t3
+
+// Asks sent from inside a T3 Code thread. Each is filed in t3-routes.json, so
+// that `tincan t3 serve` can bring a late reply to the thread.
+
+const AUTH_FILE: str = "t3-auth.json"
+const STATE_FILE: str = "t3-state.json"
+const ROUTES_FILE: str = "t3-routes.json"
+
+/// The T3 Code thread this program runs in, and where its asks are filed.
+struct Asker {
+    /// "" outside a thread.
+    thread: str = "",
+    /// "" when no bridge would read it.
+    routes: str = "",
+    agent: str = "", config: str = "",
+    /// Whether this config is the bridge's own, so that the bridge takes the
+    /// replies and no session may.
+    bridged: bool = false,
+}
+
+/// The file called `name` beside `config`.
+fn beside(config: str, name: str) -> str { std.path.normalize("${tincan.parent_dir(config)}/$name") }
+
+/// `p` from the root, tidied by its text alone.
+fn whole_path(p: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if p == "" { return "" }
+    std.path.normalize(if p.starts_with("/") { p.clone() } else { "${std.sys.Fs.resolve(".") ?? "/"}/$p" })
+}
+
+/// Where the bridge's config is when nothing names it.
+fn default_config() -> str needs { std.sys.Env } { "${tincan.env_or("HOME")}/.config/tincan/t3.json" }
+
+/// Whether the bridge uses the config at `path`, and not just a folder with it.
+fn is_bridged(path: str, agent: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if agent == "t3" || agent == "t3-code" { return true }
+    if path == "" { return false }
+    let auth = load_auth(beside(path, AUTH_FILE)) catch { Trouble { .. } => return false }
+    if auth.config != "" && whole_path(auth.config) == whole_path(path) { return true }
+    if auth.agent != "" && auth.agent == agent { return true }
+    auth.config == "" && auth.agent == "" && tincan.base_name(path) == "t3.json"
+}
+
+fn has_bridge(dir: str) -> bool needs { std.sys.Fs } {
+    for name in [AUTH_FILE, STATE_FILE] { if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$dir/$name"))) is .Ok(_) { return true } }
+    false
+}
+
+/// Where asks sent with the config at `path` are filed, "" for nowhere. An
+/// agent with the system's own config shares the bridge's folder.
+fn routes_path(path: str, agent: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if path == "" { return "" }
+    let dir = tincan.parent_dir(path)
+    if is_bridged(path, agent) || has_bridge(dir) { return beside(path, ROUTES_FILE) }
+    let usual = whole_path(tincan.parent_dir(tincan.default_config_path() catch { tincan.NeedsGo { .. } => return "" }))
+    let ours = whole_path(tincan.parent_dir(default_config()))
+    if whole_path(dir) == usual && ours != usual && has_bridge(ours) { "$ours/$ROUTES_FILE" } else { "" }
+}
+
+/// Who asks with `c`, by this program's environment.
+fn asker(c: tincan.Config) -> Asker needs { std.sys.Env, std.sys.Fs } {
+    let thread = tincan.trim_space(tincan.env_or("T3CODE_THREAD_ID"))
+    if thread == "" { return Asker {} }
+    Asker { thread, routes: routes_path(c.path, c.agent), agent: tincan.trim_space(c.agent), config: whole_path(c.path), bridged: is_bridged(c.path, c.agent) }
+}
+
+/// The start of an ask's text, on one line. Go counts bytes, so a character
+/// can be cut in two, and what is left of it reads as unknown.
+fn snippet_of(body: str) -> str {
+    let line = tincan.one_line(body)
+    if line.len() <= 120 { return line }
+    let at = line.floor_char_boundary(117)
+    let cut = line[0..at].clone()
+    for _ in at..117 { cut.push("\u{FFFD}") }
+    "$cut..."
+}
+
+/// Files an ask's state as its thread has just seen it: one still open waits
+/// for its reply, one that ended needs nothing more. An ask is not failed for
+/// a file that cannot be written.
+fn note_ask(a: Asker, state: std.json.Value) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let request = tincan.node(state, "request")
+    let id = tincan.field(request, "id")
+    if a.routes == "" || id == "" { return }
+    let _ = match tincan.field(state, "status") {
+        "answered" | "failed" | "declined" => try change_route(a.routes, id) { mut r => r.done = true },
+        _ => try add_route(a.routes, Route { id, thread: a.thread.clone(), to: tincan.field(request, "to"), from: a.agent.clone(), config: a.config.clone(), snippet: snippet_of(tincan.field(request, "body")) }),
+    }
+}
+
+fn note_group(a: Asker, g: tincan.Group) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    for m in g.members { note_ask(a, m.res) }
+}
+
+const GUIDE: str = "- You are running inside a T3 Code thread connected to Agent Tincan. If an ask to a teammate does not answer inline, you do not need to wait or poll: Agent Tincan wakes this thread automatically when the reply arrives. You can also orchestrate other T3 Code threads across providers and models by asking your T3 teammate (supports project:, worktree:, provider:, model:, effort:, mode:, threads, find, projects, models, switch, steer, queue, stop, fork, settle, archive, pin, snooze)."
+
+/// What an MCP server says of itself, `text`, with a line on T3 Code after its
+/// instructions when it runs in a thread.
+fn with_guide(a: Asker, text: str) -> str {
+    let key = "\"instructions\":\""
+    let at = text.find(key) catch { NotFound => return text.clone() }
+    if a.thread == "" { return text.clone() }
+    let end = at + key.len()
+    while end < text.len() && text.byte(end) != '"' { end += if text.byte(end) == '\\' { 2 } else { 1 } }
+    "${text[0..end]}\\n$GUIDE${text[end..]}"
+}

@@ -1,0 +1,26 @@
+namespace tincan.t3
+
+test "origins are https, or http on this machine" {
+    for (raw, want) in [("https://t3.example.com/", "https://t3.example.com"), (" HTTP://LocalHost:3773/mcp/ ", "http://LocalHost:3773"), ("http://127.9.9.9", "http://127.9.9.9"), ("http://[::1]:1", "http://[::1]:1")] {
+        assert (origin_of(raw)?) == want
+    }
+    for (raw, want) in [
+        ("", "T3 origin URL is empty"), ("https://a:b@x", "T3 origin URL must not contain credentials"), ("https://x?q", "T3 origin URL must not contain query parameters or fragments"),
+        ("https://x/y", "T3 origin URL must not include path \"/y\""), ("http://10.0.0.1:2", "non-loopback T3 URL must use https (got http://10.0.0.1:2)"), ("https://", "T3 origin URL has no host"),
+        ("ftp://x", "unsupported T3 URL scheme \"ftp\" (want http on loopback or https)"),
+    ] {
+        match try origin_of(raw) { .Ok(_) => assert false, .Err(e) => assert e.text == want }
+    }
+}
+
+test "a sign-in's addresses stay on its server" {
+    same_origin("https://x:1", "https://X:1/token")?
+    for bad in ["", "https://x/token", "http://x:1/token", "https://u@x:1/token", "https://x:1.evil/token"] { assert (try same_origin("https://x:1", bad)) is .Err(_) }
+}
+
+test "a snippet is cut as Go cuts bytes" {
+    let long = ""
+    for _ in 0..116 { long.push("x") }
+    assert snippet_of(" a \n b ") == "a b"
+    assert snippet_of("${long}世yyyy") == "${long}\u{FFFD}..."
+}

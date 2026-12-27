@@ -1,14 +1,23 @@
 namespace tincan.t3
 
 // The commands of the T3 Code bridge. ../cli.blood runs them.
-// None is here yet, so Go has them all.
 
 fn shape(name: str) -> Option<tincan.Shape> {
     match name {
+        "t3 watch" => .Some(tincan.Shape { takes: "notify events note", switches: "once", least: 1, most: 1 }),
+        "t3 unwatch" => .Some(tincan.Shape { takes: "notify", least: 1, most: 1 }),
         _ => .None,
     }
 }
 
 fn run(name: str, g: tincan.Given, mut h: tincan.Handover) -> Option<u8> needs { tincan.Main } {
-    .None
+    let done = match name {
+        "t3 watch" => try watch_command(g),
+        "t3 unwatch" => try unwatch_command(g),
+        _ => return .None,
+    }
+    match done {
+        .Ok(text) => { tincan.say(text); .Some(0) },
+        .Err(e) => { tincan.complain("tincan: ${e.text}"); .Some(1) },
+    }
 }

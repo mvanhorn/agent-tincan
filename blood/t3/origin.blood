@@ -1,0 +1,101 @@
+namespace tincan.t3
+
+// Addresses, as Go's net/url takes them apart.
+
+struct Link { scheme: str, user: bool, host: str, path: str, query: str, fragment: str }
+
+/// The parts of `raw`, or why Go cannot read it.
+fn read_link(raw: str) -> Link fails { Trouble } {
+    for b in std.bytes.of_str(raw) { if b < 32 || b == 127 { fail unread(raw, "net/url: invalid control character in URL") } }
+    let mark = raw.find("#") catch { NotFound => raw.len() }
+    let rest: str = raw[0..mark].clone()
+    let l = Link { scheme: "", user: false, host: "", path: "", query: "", fragment: if mark < raw.len() { raw[mark + 1..].clone() } else { "" } }
+    let colon = scheme_end(rest)
+    if colon == 0 && rest.starts_with(":") { fail unread(raw, "missing protocol scheme") }
+    if colon > 0 { let head = rest[0..colon].clone(); l.scheme = std.text.ascii_lower_str(head).clone(); rest = rest[colon + 1..].clone() }
+    let asks = rest.find("?") catch { NotFound => rest.len() }
+    if asks < rest.len() { l.query = rest[asks + 1..].clone(); rest = rest[0..asks].clone() }
+    if !rest.starts_with("/") && l.scheme != "" { return l }
+    if !rest.starts_with("/") {
+        let first = rest.split("/")[0].clone()
+        if first.contains(":") { fail unread(raw, "first path segment in URL cannot contain colon") }
+    }
+    if rest.starts_with("//") {
+        let end = rest.find_from("/", 2) catch { NotFound => rest.len() }
+        let host = rest[2..end].clone()
+        rest = rest[end..].clone()
+        let at = host.rfind("@") catch { NotFound => host.len() }
+        if at < host.len() {
+            if !tincan.valid_userinfo(host[0..at]) { fail plain("parse URL: net/url: invalid userinfo") }
+            l.user = true
+            host = host[at + 1..].clone()
+        }
+        if !tincan.valid_host(host) { fail unread(raw, "invalid host ${tincan.quote(host)}") }
+        l.host = host
+    }
+    let path = tincan.unescaped(rest)
+    let .Some(bytes) = path else { fail unread(raw, "invalid URL escape") }
+    l.path = std.text.from_utf8(bytes) catch { std.Malformed { .. } => rest.clone() }
+    l
+}
+
+fn unread(raw: str, why: str) -> Trouble { plain("parse ${tincan.quote(raw)}: $why") }
+
+/// How many bytes before the colon of `s` are a scheme.
+fn scheme_end(s: str) -> u64 {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if tincan.is_letter(c) { continue }
+        if c == ':' { return i }
+        if i == 0 || !(tincan.is_digit(c) || c == '+' || c == '-' || c == '.') { return 0 }
+    }
+    0
+}
+
+/// The host of `host` without its port or brackets.
+fn host_name(host: str) -> str {
+    if host.starts_with("[") { return host[1..host.find("]") catch { NotFound => host.len() }].clone() }
+    host[0..host.find(":") catch { NotFound => host.len() }].clone()
+}
+
+fn is_loopback(host: str) -> bool {
+    if low(host) == "localhost" { return true }
+    match try std.sys.IpAddr.parse(host) {
+        .Ok(.V4(ip)) => std.sys.Ipv4Addr.octets(ip)[0] == 127,
+        .Ok(.V6(ip)) => {
+            let text = std.sys.Ipv6Addr.text(ip)
+            text == "::1" || text.starts_with("::ffff:127.")
+        },
+        .Err(_) => false,
+    }
+}
+
+/// `raw` as the origin of a T3 Code server: https, or http on this machine,
+/// and nothing after the host but /mcp.
+fn origin_of(raw: str) -> str fails { Trouble } {
+    let text = tincan.trim_space(raw)
+    if text == "" { fail plain("T3 origin URL is empty") }
+    let l = read_link(text) catch { e => fail plain("invalid T3 origin URL: ${e.text}") }
+    if l.user { fail plain("T3 origin URL must not contain credentials") }
+    if l.query != "" || l.fragment != "" { fail plain("T3 origin URL must not contain query parameters or fragments") }
+    let path = tincan.trim_slashes(l.path)
+    if path != "" && path != "/mcp" { fail plain("T3 origin URL must not include path ${tincan.quote(l.path)}") }
+    let name = host_name(l.host)
+    if name == "" { fail plain("T3 origin URL has no host") }
+    if l.scheme == "http" {
+        if !is_loopback(name) { fail plain("non-loopback T3 URL must use https (got http://${l.host})") }
+    } else if l.scheme != "https" {
+        fail plain("unsupported T3 URL scheme ${tincan.quote(l.scheme)} (want http on loopback or https)")
+    }
+    "${l.scheme}://${l.host}"
+}
+
+/// Refuses an address a server named for signing in that is not its own, so
+/// that no secret goes elsewhere.
+fn same_origin(base: str, endpoint: str) fails { Trouble } {
+    if tincan.trim_space(endpoint) == "" { fail plain("endpoint URL is empty") }
+    let b = read_link(base)?
+    let e = read_link(endpoint)?
+    if e.user { fail plain("endpoint must not contain credentials") }
+    if b.scheme != e.scheme || low(b.host) != low(e.host) { fail plain("endpoint origin ${e.scheme}://${e.host} does not match server origin $base") }
+}

@@ -31,6 +31,8 @@ struct Session {
     /// other can take over, and how many that did were lost.
     events: bool,
     lost: u64,
+    /// The T3 Code thread this session is in.
+    thread: tincan.t3.Asker,
 }
 
 /// Something for the host to read. `own` is what this program itself says.
@@ -536,7 +538,7 @@ fn handle_line(mut s: Session, pool: Pool, line: [u8]) -> Step needs { std.sys.S
         }
         if s.hello == "" { s.hello = std.bytes.to_str(line) ?? "" }
         s.modern = true
-        answer(pool, id, "$DISCOVER_A$VERSION$DISCOVER_B$VERSION$DISCOVER_C")
+        answer(pool, id, tincan.t3.with_guide(s.thread, "$DISCOVER_A$VERSION$DISCOVER_B$VERSION$DISCOVER_C"))
         return .Done
     }
     if method == "initialize" && s.hello == "" {
@@ -546,7 +548,7 @@ fn handle_line(mut s: Session, pool: Pool, line: [u8]) -> Step needs { std.sys.S
             return .Helper
         }
         s.hello = std.bytes.to_str(line) ?? ""
-        answer(pool, id, "$INIT_A$version$INIT_B$VERSION$INIT_C")
+        answer(pool, id, tincan.t3.with_guide(s.thread, "$INIT_A$version$INIT_B$VERSION$INIT_C"))
         return .Done
     }
     if s.hello == "" {
@@ -945,16 +947,18 @@ fn wake_target(on: bool, own: ClaudeEnv) -> Option<Target> needs { std.sys.Fs, s
     }
 }
 
-/// `tincan mcp`, or `.None` when Go must run the whole session: one whose
-/// status and replies only Go routes so far, or a relay only Go reaches.
+/// `tincan mcp`, or `.None` when Go must run the whole session: one in a window
+/// of its own for a request, or a relay only Go reaches.
 fn mcp(flags: McpFlags) -> Option<u8> needs { Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Env, std.sys.FsSys, std.sys.Net, std.os.Libc, ParentSys, std.tasks.Tasks } {
-    for name in ["T3CODE_THREAD_ID", "TINCAN_WORKER_REQUEST"] {
-        if env_or(name) != "" { return .None }
-    }
+    if env_or("TINCAN_WORKER_REQUEST") != "" { return .None }
     if !(std.sys.Fs.exists(go_path()) ?? false) { return .None }
     let config = load_config() catch { NeedsGo { .. } => return .None }
+    let thread = tincan.t3.asker(config)
     let id = env_or("TINCAN_SESSION")
-    if id == "" {
+    // The T3 Code bridge takes a thread's late replies, which a session of its
+    // own would keep for itself.
+    let bridged = thread.bridged
+    if id == "" && !bridged {
         let raw = std.sys.Random.bytes(8) catch { e => return .None }
         id = "mcp-${std.enc.hex_str(raw)}"
     }
@@ -969,7 +973,7 @@ fn mcp(flags: McpFlags) -> Option<u8> needs { Net, std.sys.Poll, std.sys.Process
     }
     let cwd = working_dir()
     let launch = launch_start(config.path, cwd)
-    let s = Session { config, id, project: project_label(repo_name(cwd)), inbox: std.bytes.Bytes.new(), eof: false, hello: "", launch, pinned: false, modern: false, listens: [], stopped: false, owed: [], streams: [], events: false, lost: 0 }
+    let s = Session { config, id, project: project_label(repo_name(cwd)), inbox: std.bytes.Bytes.new(), eof: false, hello: "", launch, pinned: false, modern: false, listens: [], stopped: false, owed: [], streams: [], events: false, lost: 0, thread }
     let code: u8 = 0
     let caller = new_caller(s.config, s.id, s.project, 0)
     caller.hint = "<relay url>"
@@ -982,7 +986,7 @@ fn mcp(flags: McpFlags) -> Option<u8> needs { Net, std.sys.Poll, std.sys.Process
     // Only a Claude Code process has a registry file, so no other app gets a
     // thread that reads one.
     let claude = std.sys.Fs.exists(registry) ?? false
-    let target = wake_target(flags.wake, own)
+    let target = wake_target(flags.wake && !bridged, own)
     let woken = target is .Some(_)
     let stop = std.sync.WaitFlag.new()
     let status_done = std.sync.WaitFlag.new()
@@ -999,7 +1003,7 @@ fn mcp(flags: McpFlags) -> Option<u8> needs { Net, std.sys.Poll, std.sys.Process
         if flags.title { tasks.push_linear(fork { share_title(caller, own, registry, ppid.to_i64(), up, stop, title_done) }) }
         if woken { tasks.push_linear(fork { socket_wake(caller, pool, own, target, stop) }) }
         // A session woken by its socket is kept live by that.
-        else { tasks.push_linear(fork { keep_session(caller, stop) }) }
+        else if !bridged { tasks.push_linear(fork { keep_session(caller, stop) }) }
         serve(mut s, caller, pool, mut poller) catch { std.sys.IoError { path, kind } => { complain("tincan mcp: $path: $kind"); code = 1 } }
         if pool.unread.load(.Acquire) > MAX_UNREAD { complain("tincan mcp: the app does not read its answers; stopping") }
         // However it ended, nothing more is sent for calls nobody waits for.

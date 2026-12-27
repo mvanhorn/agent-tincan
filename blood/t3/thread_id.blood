@@ -1,0 +1,41 @@
+namespace tincan.t3
+
+/// The T3 Code thread `raw` names: by its id, a link to it, or a Markdown link.
+/// "" when it names none.
+fn thread_id(raw: str) -> str {
+    let s = tincan.trim_space(raw)
+    if s.starts_with("[") && s.ends_with(")") {
+        let at = s.rfind("](") catch { NotFound => s.len() }
+        if at < s.len() { s = s[at + 2..s.len() - 1].clone() }
+    }
+    s = strip(s, "<>\"'.,;")
+    if !s.contains("://") { return safe_thread(s) }
+    let l = read_link(s) catch { Trouble { .. } => return "" }
+    if l.scheme != "https" && l.scheme != "http" && l.scheme != "t3-thread" { return "" }
+    // Split before its escapes are read, as an id can hold an escaped slash.
+    let path = s[s.find("://") ?? 0..].clone()
+    path = path[3..path.len()].clone()
+    path = path[path.find("/") catch { NotFound => path.len() }..].clone()
+    for stop in ["#", "?"] { path = path[0..path.find(stop) catch { NotFound => path.len() }].clone() }
+    let parts = strip(path, "/").split("/")
+    let last = parts[parts.len() - 1].clone()
+    if last == "" || last == "threads" { return "" }
+    let .Some(bytes) = tincan.unescaped(last) else { return "" }
+    safe_thread(std.text.from_utf8(bytes) catch { std.Malformed { .. } => return "" })
+}
+
+/// `s` without the bytes in `set` at its ends.
+fn strip(s: str, set: str) -> str {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && std.bytes.count_byte(set, s.byte(from)) > 0 { from += 1 }
+    while to > from && std.bytes.count_byte(set, s.byte(to - 1)) > 0 { to -= 1 }
+    s[from..to].clone()
+}
+
+fn safe_thread(id: str) -> str {
+    let s = tincan.trim_space(id)
+    if s.len() > 256 { return "" }
+    for b in std.bytes.of_str(s) { if b <= 32 || b == 127 || b == '/' || b == '\\' { return "" } }
+    s
+}
