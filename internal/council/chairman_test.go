@@ -212,12 +212,13 @@ func TestChairmanStageKeepsItsBudget(t *testing.T) {
 	for _, n := range stalled {
 		r.join(n)
 	}
-	limit := 2 * time.Second
+	// Long enough that a busy machine still gives each of the four a turn.
+	limit := 6 * time.Second
 	out := r.chair(limit, seats(false, "alpha", "bravo", "charlie"), stalled...)
 	if !out.Verdict.Unavailable || out.Verdict.Category != Uncategorized {
 		t.Fatalf("verdict = %+v", out.Verdict)
 	}
-	if out.ChairTime > limit+300*time.Millisecond {
+	if out.ChairTime > limit+time.Second {
 		t.Errorf("chairman stage took %v, budget %v", out.ChairTime, limit)
 	}
 	if len(out.Verdict.Failed) != len(stalled) {

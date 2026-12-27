@@ -399,8 +399,10 @@ func TestCmuxTerminalCallsTheCLI(t *testing.T) {
 	if err := c.typeLine(t.Context(), ws, "do it"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.typeLine(t.Context(), ws, "a\nb"); err == nil {
-		t.Error("a multi-line typed line: want an error")
+	for _, line := range []string{"a\nb", `a\nb`, `a\rb`, `a\tb`, "a\x03b"} {
+		if err := c.typeLine(t.Context(), ws, line); err == nil {
+			t.Errorf("typeLine(%q): want an error", line)
+		}
 	}
 	if _, err := c.screen(t.Context(), ws); !errors.Is(err, errWindowGone) {
 		t.Errorf("screen of a gone workspace = %v, want errWindowGone", err)
@@ -613,6 +615,10 @@ func TestTypableKeepsOptionsAndShellEscapesOutOfThePrompt(t *testing.T) {
 		"-p hi":                          false,
 		"!rm -rf ~":                      false,
 		"# remember this":                false,
+		`/help\n!touch x\n`:              false,
+		`fix C:\temp`:                    false,
+		"stop\x03":                       false,
+		"tab\there":                      false,
 		"":                               false,
 	} {
 		if got := typable(task); got != want {

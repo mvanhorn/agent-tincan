@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -808,12 +809,14 @@ func TestRequestFollowUpRespectsHourlyCap(t *testing.T) {
 	})
 	queued(w, "instinct", 1)
 	waitCalls(t, &rc, 1)
+	// Another skip follows every WakeGrace, so a slow machine may see several.
 	deadline := time.Now().Add(5 * time.Second)
-	for strings.Join(events(t, st), ",") != "woke,wake_skipped" && time.Now().Before(deadline) {
+	for len(events(t, st)) < 2 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if got := strings.Join(events(t, st), ","); got != "woke,wake_skipped" {
-		t.Fatalf("audit = %s", got)
+	got := events(t, st)
+	if len(got) < 2 || got[0] != "woke" || slices.ContainsFunc(got[1:], func(e string) bool { return e != "wake_skipped" }) {
+		t.Fatalf("audit = %s", strings.Join(got, ","))
 	}
 	if rc.count() != 1 {
 		t.Fatalf("webhook calls = %d, want 1 under a cap of 1", rc.count())
