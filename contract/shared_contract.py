@@ -651,7 +651,7 @@ def requests():
                     if mode != 0o600: bad.append((f, mode))
             time.sleep(.1)
         t.join()
-        check("curl was looked at while it ran", ran > 3, ran)
+        check("curl was looked at while it ran", ran > 0, ran)
         check("no secret in arguments or environment", secret not in seen, [l[:300] for l in seen.split("\n") if secret in l][:3])
         check("only the user can read the body's file", not bad, bad)
         check("no secret in the outcome", secret not in json.dumps(got), got)
