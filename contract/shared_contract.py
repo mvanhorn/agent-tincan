@@ -7,7 +7,7 @@ GO_FOLDER holds go.test (TestShared in shared_test.go), services.test
 shared_driver/ here. The tests and the driver answer the same JSON jobs, one a
 line. No job reaches a service manager, a relay or the network outside loopback.
 """
-import atexit, concurrent.futures, json, os, plistlib, random, re, shutil, subprocess, sys, tempfile
+import atexit, concurrent.futures, http.server, json, os, plistlib, random, re, shutil, socket, ssl, stat, subprocess, sys, tempfile, threading, time
 
 tempfile.tempdir = os.environ["TMPDIR"] = os.path.realpath(tempfile.mkdtemp(prefix="tincan-contract-"))
 atexit.register(shutil.rmtree, tempfile.tempdir, ignore_errors=True)
@@ -401,7 +401,7 @@ def installs():
     for f in ["both/tincan", "both/tincan-go", "alone/tincan-go", "folder/tincan-go", "folder/tincan/x", "linked/tincan-go", "dangling/tincan-go"]:
         os.makedirs(os.path.dirname(f"{d}/{f}"), exist_ok=True); open(f"{d}/{f}", "w").close()
     os.symlink("../both/tincan", f"{d}/linked/tincan"); os.symlink("none", f"{d}/dangling/tincan"); os.symlink("both/tincan-go", f"{d}/tincan"); os.symlink("both/tincan", f"{d}/tincan-go")
-    jobs = [{"op": "public", "path": f"{d}/{f}"} for f in ["both/tincan", "both/tincan-go", "alone/tincan-go", "folder/tincan-go", "linked/tincan-go", "dangling/tincan-go", "tincan", "tincan-go", "none"]]
+    jobs = [{"op": "own program", "path": f"{d}/{f}"} for f in ["both/tincan", "both/tincan-go", "alone/tincan-go", "folder/tincan-go", "linked/tincan-go", "dangling/tincan-go", "tincan", "tincan-go", "none"]]
     a, b = ask("go", jobs), ask("blood", jobs)
     for j, x, y in zip(jobs, a, b): check("own program", x == y, (j, x, y))
     check("own program", b[1] == b[6] == os.path.realpath(d) + "/both/tincan", b)
@@ -516,7 +516,239 @@ def starts():
     print(f"starts: {count} services started")
 
 
-for case in sys.argv[3:] or ["policies", "rules", "passes", "flags", "installs", "refreshes", "starts"]:
+# Requests through curl, to an https server of our own on loopback.
+
+class Site(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    seen, closed = [], []
+
+    def log_message(self, *_): pass
+
+    def give(self, body, status=200, **headers):
+        self.send_response(status)
+        for k, v in headers.items(): self.send_header(k.replace("_", "-"), v)
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+
+    def answer(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        Site.seen.append(self.path)
+        what = self.path.split("?")[0]
+        if "slow" in what: time.sleep(2.5)
+        if what.startswith("/redirect"): return self.give(b"moved", 302, Location="/stolen")
+        if what == "/slow": return self.give(b"late")
+        if what.startswith("/status/"): return self.give(b"no", int(what[8:]), Retry_After="7")
+        if what == "/big": return self.give(b"z" * 300_000)
+        if what == "/early":
+            self.wfile.write(b"HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\n"); return self.give(b"after", X_Real="yes")
+        if what.startswith("/broken"):
+            self.send_response(200); self.send_header("Content-Length", "100"); self.end_headers(); self.wfile.write(b"half"); self.close_connection = True; return
+        if what == "/trailer":
+            self.send_response(200); self.send_header("Transfer-Encoding", "chunked"); self.send_header("Trailer", "X-Sum"); self.end_headers()
+            self.wfile.write(b"2\r\nok\r\n0\r\nX-Sum: 1\r\n\r\n"); return
+        if what == "/stream":
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            try:
+                for i in range(100): self.wfile.write(b"data: %d\n\n" % i); self.wfile.flush(); time.sleep(.35)
+            except OSError: Site.closed.append(self.path)
+            self.close_connection = True; return
+        self.give(json.dumps({"method": self.command, "path": self.path, "headers": [[k, v] for k, v in self.headers.items()], "body": body.hex()}).encode())
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = answer
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    def handle_error(self, *_): pass
+
+
+def certificates():
+    "A certificate authority of our own and a server certificate from it."
+    d = os.path.join(tempfile.tempdir, "certs"); os.mkdir(d)
+    def openssl(*args): subprocess.run(["openssl", *args], cwd=d, check=True, capture_output=True)
+    with open(f"{d}/ca.cnf", "w") as f: f.write("[req]\ndistinguished_name=n\nx509_extensions=v\nprompt=no\n[n]\nCN=Test CA\n[v]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\nsubjectKeyIdentifier=hash\n")
+    with open(f"{d}/site.cnf", "w") as f: f.write("[req]\ndistinguished_name=n\nprompt=no\n[n]\nCN=localhost\n")
+    with open(f"{d}/site.ext", "w") as f: f.write("subjectAltName=DNS:localhost,DNS:hooks.example.com,DNS:mac.example.ts.net,IP:127.0.0.1\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n")
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2", "-config", "ca.cnf")
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "other.key", "-out", "other.pem", "-days", "2", "-config", "site.cnf")
+    openssl("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "site.key", "-out", "site.csr", "-config", "site.cnf")
+    openssl("x509", "-req", "-in", "site.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-set_serial", "7", "-out", "site.pem", "-days", "2", "-sha256", "-extfile", "site.ext")
+    return d
+
+
+def visible():
+    "What any user, and more, can see of every process: arguments and environment."
+    if sys.platform == "darwin": return subprocess.run(["/bin/ps", "-axwwE", "-o", "command"], capture_output=True).stdout.decode(errors="replace")
+    out = ""
+    for p in os.listdir("/proc"):
+        for f in ["cmdline", "environ"]:
+            try:
+                with open(f"/proc/{p}/{f}", "rb") as g: out += g.read().decode(errors="replace").replace("\0", " ") + "\n"
+            except OSError: pass
+    return out
+
+
+def requests():
+    d = certificates(); ca = f"{d}/ca.pem"
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); context.load_cert_chain(f"{d}/site.pem", f"{d}/site.key")
+    site = Server(("127.0.0.1", 0), Site); site.socket = context.wrap_socket(site.socket, server_side=True, do_handshake_on_connect=False)
+    port = site.server_address[1]; threading.Thread(target=site.serve_forever, daemon=True).start()
+    clear = Server(("127.0.0.1", 0), Site); threading.Thread(target=clear.serve_forever, daemon=True).start()
+    tmp = os.path.join(tempfile.tempdir, "t mp\""); os.mkdir(tmp)
+    # Startup files that would send everything elsewhere, and a place for keys.
+    for f in [".curlrc", ".netrc"]:
+        with open(os.path.join(HOME, f), "w") as g: g.write('proxy = "http://127.0.0.1:1"\noutput = "%s/stolen"\nverbose\ntrace-ascii = "%s/trace"\n' % (tmp, tmp))
+    base = {"SSL_CERT_FILE": ca, "TMPDIR": tmp, "CURL_HOME": HOME, "XDG_CONFIG_HOME": HOME, "SSLKEYLOGFILE": f"{tmp}/keys", "http_proxy": "http://127.0.0.1:1", "ALL_PROXY": "http://127.0.0.1:1"}
+    url = f"https://localhost:{port}"
+    def send(where, method="GET", env={}, **more): return ask("blood", [{"op": "request", "url": where if ":" in where else url + where, "method": method, **more}], **{**base, **env})[0]
+    def kind(name, want, got, *secrets):
+        check(name, got.get("kind") == want, (want, got))
+        for s in secrets: check(f"{name}: no secret in the failure", s not in json.dumps(got), got)
+    def tidy(name): check(f"{name}: nothing is left behind", os.listdir(tmp) == [], os.listdir(tmp))
+
+    check("curl is there", re.match(r"\d+\.\d+", ask("blood", [{"op": "curl"}])[0].get("version", "")), "no version")
+
+    # The server gets what Go's client would send it.
+    odd = 'q"uo\\te\' $HOME %41 é = # @/etc/passwd'
+    jobs = [{"op": "request", "ca": ca, "method": m, "url": url + p, "headers": h, "body": b.hex()} for m, p, h, b in [
+        ("GET", "", [], b""), ("GET", "/a?b=[1-3]&c={x,y}#frag", [], b""), ("GET", "?only=query", [], b""), ("GET", "/a/../b/./c//d", [], b""), ("GET", "/sp ace/é\"<>?q={|}^\\", [], b""), ("GET", "/%41%2f?%zz", [], b""),
+        ("POST", "/hook", ["Authorization", "Bearer " + odd, "X-Empty", "", "content-type", "application/json"], b'{"a":"\x00\xff@\\"}\r\n'), ("POST", "/none", [], b""), ("PUT", "/put", ["Content-Type", "text/plain"], b"@/etc/passwd"),
+        ("PATCH", "/p", [], b"x"), ("DELETE", "/d", ["Mcp-Session", "s"], b""), ("POST", "/large", ["Expect", ""], bytes(range(256)) * 12_000)]]
+    def heard(a):
+        got = json.loads(bytes.fromhex(a["body"])) if "body" in a else a
+        # Each client has headers of its own.
+        if "headers" in got: got["headers"] = sorted([k.lower(), v] for k, v in got["headers"] if k.lower() not in ("user-agent", "accept", "accept-encoding", "expect"))
+        return got
+    for j, x, y in zip(jobs, ask("go", jobs), ask("blood", jobs, **base)):
+        x, y = heard(x), heard(y)
+        check("request", x == y, f"{str(j)[:300]}\n  go    {str(x)[:600]}\n  blood {str(y)[:600]}")
+    tidy("requests")
+
+    # Nobody sees a secret while a request runs, or afterwards.
+    secret = "s3cr3t-" + os.urandom(8).hex()
+    for path, more in [("/slow", {}), ("/slow", {"timeout": 1800}), ("/redirect-slow", {}), ("/broken-slow", {})]:
+        got = {}
+        t = threading.Thread(target=lambda: got.update(send(f"{path}?key={secret}-url", "POST", headers=["Authorization", f"Bearer {secret}-header", "X-Q", f'"\\{secret}'], body=f"{secret}-body".encode().hex(), **more)))
+        t.start(); seen, ran, bad = "", 0, []
+        while t.is_alive():
+            now = visible(); seen += now; ran += "--config -" in now
+            for folder, dirs, files in os.walk(tmp):
+                if folder != tmp and stat.S_IMODE(os.lstat(folder).st_mode) != 0o700: bad.append(folder)
+                for f in files:
+                    try: mode = stat.S_IMODE(os.lstat(f"{folder}/{f}").st_mode)
+                    except FileNotFoundError: continue
+                    if mode != 0o600: bad.append((f, mode))
+            time.sleep(.1)
+        t.join()
+        check("curl was looked at while it ran", ran > 3, ran)
+        check("no secret in arguments or environment", secret not in seen, [l[:300] for l in seen.split("\n") if secret in l][:3])
+        check("only the user can read the body's file", not bad, bad)
+        check("no secret in the outcome", secret not in json.dumps(got), got)
+        tidy("a slow request")
+
+    # Redirects are answers and are not followed.
+    got = send(f"/redirect?{secret}", "POST", headers=["Authorization", secret], body="00")
+    check("redirect", got.get("status") == 302 and bytes.fromhex(got["body"]) == b"moved" and ["Location", "/stolen"] in got["headers"] and "/stolen" not in Site.seen, got)
+
+    # A value cannot become another option for curl.
+    for h in [["X", 'a\nurl = "https://127.0.0.1/"'], ["X", "a\rb"], ["X", "a\0b"], ["X\nurl", "a"], ["@/etc/passwd", ""], ["", "x"], ["X:", "x"], ["X Y", "z"]]: kind("header", "BadRequest", send("/", headers=h))
+    for u in [f"{url}/\nproxy = x", f"{url}/\0", f"{url}/\x7f", "file:///etc/passwd", f"http://127.0.0.1:{clear.server_address[1]}/", f"ftp://localhost:{port}/", f"https://u:{secret}@localhost:{port}/", "https://", "https:///x", f"https://local\nhost:{port}/", "https://[::1/", "https://[x]/", "https://a%62c/", "https://é.example/", "https://localhost:0/", "https://localhost:99999/", "https://localhost:+1/", "https://a:b:c/", "", "localhost"]:
+        kind("url", "BadRequest", ask("blood", [{"op": "request", "url": u, "method": "GET"}], **base)[0], secret)
+    for m in ["", "get", "HEAD", "GET\nx", "CONNECT"]: kind("method", "BadRequest", send("/", m))
+
+    # Failures say what kind they are and name only the host.
+    s = f"?{secret}"
+    with socket.socket() as dead: dead.bind(("127.0.0.1", 0)); closed = dead.getsockname()[1]
+    kind("refused", "Refused", send(f"https://localhost:{closed}/{s}"), secret)
+    kind("timeout", "Timeout", send("/slow" + s, timeout=700), secret)
+    kind("name", "NotFound", send(f"https://nowhere.invalid/{s}"), secret)
+    kind("unknown authority", "Tls", send("/" + s, env={"SSL_CERT_FILE": f"{d}/other.pem"}), secret)
+    kind("not https", "Tls", send(f"https://localhost:{clear.server_address[1]}/{s}"), secret)
+    kind("cut short", "Other", send("/broken" + s), secret)
+    kind("no curl", "NoCurl", send("/" + s, "POST", body="00", env={"PATH": "/nowhere"}), secret)
+    kind("no curl", "NoCurl", ask("blood", [{"op": "curl"}], PATH="/nowhere")[0])
+    kind("no folder for the body", "Other", send("/" + s, "POST", body="00", env={"TMPDIR": "/nowhere"}), secret)
+    tidy("failures")
+
+    # Answers.
+    got = send("/status/429"); check("status", got.get("status") == 429 and ["Retry-After", "7"] in got["headers"], got)
+    got = send("/early"); check("early hints", got.get("status") == 200 and ["X-Real", "yes"] in got["headers"] and bytes.fromhex(got["body"]) == b"after", got)
+    got = send("/trailer"); check("trailer", bytes.fromhex(got.get("body", "")) == b"ok", got)
+    for limit, size, cut in [(1000, 1000, True), (300_000, 300_000, False), (299_999, 299_999, True), (0, 0, True)]:
+        got = send("/big", limit=limit); check("limit", len(got.get("body", "")) == 2 * size and got.get("cut") == cut, (limit, got.get("cut"), len(got.get("body", ""))))
+    got = ask("blood", [{"op": "request", "url": url + "/stream", "method": "POST", "body": "00", "do": "stream", "timeout": 0}], **base)[0]
+    check("stream", got.get("pieces") == [f"data: {i}\n\n" for i in range(3)] and got["quiet"] >= 3 and not got["ended"], got)
+    time.sleep(1); check("a closed stream ends", Site.closed == ["/stream"], Site.closed)
+    got = ask("blood", [{"op": "request", "url": url + "/status/200", "method": "GET", "do": "stream"}], **base)[0]
+    check("stream", got.get("ended") and got["pieces"] == ["no"], got)
+    tidy("answers")
+
+    # Where a proxy counts.
+    asked = []
+    class Proxy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_): pass
+        def do_CONNECT(self): asked.append(self.path); self.send_error(403)
+    proxy = Server(("127.0.0.1", 0), Proxy); threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    through = {"HTTPS_PROXY": f"http://127.0.0.1:{proxy.server_address[1]}"}
+    got = send("https://api.example.com/" + s, env=through); check("proxy", asked == ["api.example.com:443"] and "kind" in got and secret not in json.dumps(got), (asked, got))
+    send("/", env={**through, "NO_PROXY": "localhost"}); check("no proxy", len(asked) == 1, asked)
+
+    # Public callbacks and tailnet webhooks, with a name server of our own. A
+    # script stands in for curl: it notes what it was told and leads the checked
+    # address to our server.
+    stand = os.path.join(tempfile.tempdir, "stand"); os.mkdir(stand); told = os.path.join(stand, "told")
+    with open(f"{stand}/curl", "w") as f: f.write(f"""#!/bin/sh
+echo "$@" >>'{told}'; cat >'{told}.now'; cat '{told}.now' >>'{told}'
+sed -e 's/^connect-to = .*[:]\\(9999\\)"$/connect-to = "::127.0.0.1:{closed}"/' -e 't' -e 's/^connect-to = .*/connect-to = "::127.0.0.1:{port}"/' '{told}.now' | PATH=/usr/bin:/bin curl "$@"
+""")
+    os.chmod(f"{stand}/curl", 0o755)
+    def led(where, route, addresses, name="hooks.example.com", **more):
+        for f in [told, told + ".now"]:
+            if os.path.exists(f): os.unlink(f)
+        got = send(where, "POST", route=route, dns={name: addresses, "other.example": ["93.184.215.14"]}, body="00", env={**through, "PATH": f"{stand}:/usr/bin:/bin"}, **more)
+        return got, re.findall(r'^connect-to = "(.*)"$', open(told).read(), re.M) if os.path.exists(told) else []
+    v4, v6 = "93.184.215.14", "2606:2800:21f:cb07:6820:80da:af6b:8b2c"
+    for addresses, pins in [([v4], [f"::{v4}:443"]), ([v6, v4], [f"::[{v6}]:443"]), ([f"::ffff:{v4}"], [f"::{v4}:443"])]:
+        got, to = led("https://hooks.example.com/x", "public", addresses); check("public", got.get("status") == 200 and to == pins, (got, to))
+    got, to = led("https://Hooks.Example.com.:8443/x", "public", [v4]); check("public port", to == [f"::{v4}:8443"], (got, to))
+    got, to = led("https://hooks.example.com:9999/x", "public", [v4, v6]); check("the next address after a refusal", got.get("kind") == "Refused" and to == [f"::{v4}:9999", f"::[{v6}]:9999"], (got, to))
+    check("public goes by no proxy", len(asked) == 1, asked)
+    for bad in [[v4, "10.0.0.1"], ["127.0.0.1", v4], ["100.100.1.1"], ["fd7a:115c:a1e0::5"], [v6, "::1"], ["::ffff:192.168.1.1"], ["169.254.169.254"], ["64:ff9b::a00:1"]]:
+        got, to = led("https://hooks.example.com/x" + s, "public", bad); kind("mixed answers", "Blocked", got, secret); check("mixed answers: curl is not run", to == [] and not os.path.exists(told), to)
+    for u in ["https://127.0.0.1/", "https://[::1]/", "https://localhost/", "https://a.localhost./", "https://[::ffff:10.0.0.1]/", "https://169.254.169.254/latest"]:
+        got, to = led(u, "public", [v4]); kind("public", "Blocked", got); check("public: curl is not run", not os.path.exists(told), to)
+    got, to = led("https://hooks.example.com/x", "public", []); kind("no address", "NotFound", got)
+    got, to = led("http://hooks.example.com/x", "public", [v4]); kind("public http", "BadRequest", got)
+    tail = "mac.example.ts.net"
+    for u, a, pin in [(f"https://{tail}/x", ["100.101.1.2"], "::100.101.1.2:443"), (f"https://{tail}./x", ["fd7a:115c:a1e0::5"], "::[fd7a:115c:a1e0::5]:443")]:
+        got, to = led(u, "tailnet", a, tail); check("tailnet", got.get("status") == 200 and to == [pin], (got, to))
+    got, to = led(f"http://100.101.1.2:8644/x", "tailnet", [], tail); check("tailnet by http", to == ["::100.101.1.2:8644"] and 'proto = "=http,https"' in open(told).read(), (got, to))
+    for u, a in [(f"https://{tail}/", ["100.101.1.2", v4]), (f"https://{tail}/", ["127.0.0.1"]), ("https://hooks.example.com/", ["100.101.1.2"]), ("http://127.0.0.1/", []), (f"https://{v4}/", []), ("https://evilts.net/", ["100.101.1.2"])]:
+        got, to = led(u, "tailnet", a, u.split("/")[2] or tail); kind("not the tailnet", "Blocked", got); check("not the tailnet: curl is not run", not os.path.exists(told), to)
+    # The name in the certificate counts, not the address.
+    got, to = led("https://hooks.example.net/x", "public", [v4], "hooks.example.net"); kind("wrong name", "Tls", got)
+    with open(f"{stand}/curl", "w") as f: f.write("#!/bin/sh\necho 'curl 7.29.0 (x) libcurl/7.29.0'\necho 'Protocols: http https'\n")
+    kind("old curl", "NoCurl", ask("blood", [{"op": "curl"}], PATH=f"{stand}:/usr/bin:/bin")[0])
+    tidy("routes")
+
+    # Which addresses and callback URLs are public, as Go decides it.
+    r = random.Random(3)
+    ips = ["1.1.1.1", "0.0.0.0", "::", "::1", "::ffff:8.8.8.8", "::8.8.8.8", "fe80::1", "febf::1", "fec0::1", "ff02::1", "2002:a00:1::", "2001:db8:1::", "2001:db9::", "192.0.1.0", "192.0.0.255", "172.15.0.1", "172.31.255.255", "172.32.0.1", "198.17.255.255", "198.19.255.255", "100.63.255.255", "100.127.255.255", "100.128.0.0", "223.255.255.255", "239.0.0.1", "240.0.0.0"]
+    ips += [".".join(str(r.choice([0, 1, 10, 100, 127, 169, 172, 192, 198, 203, 224, r.randrange(256)]) if i < 2 else r.choice([0, 2, 100, 113, 254, r.randrange(256)])) for i in range(4)) for _ in range(3000)]
+    ips += [":".join(f"{r.choice([0, 0x64, 0xff9b, 0x100, 0x2001, 0xdb8, 0xfc00, 0xfd7a, 0xfe80, 0xfec0, 0xff00, 1, r.randrange(65536)]) if i < 3 else r.choice([0, 0, 1, 0xffff]):x}" for i in range(8)) for _ in range(3000)]
+    jobs = [{"op": "public", "text": i} for i in ips]; a = ask("go", jobs)
+    check("public address", 1000 < sum(x is True for x in a) < 5500, sum(x is True for x in a)); compare_plain("public address", jobs, a, ask("blood", jobs))
+    parts = ["https", "HTTPS", "http", ""], ["://", ":/", ":"], ["", "", "", "u@", "u:p@"], ["hooks.example.com", "Localhost", "a.localhost.", "localhost.", "127.0.0.1", "8.8.8.8", "8.8.8.8.", "10.1.1.1.", "[::1]", "[2606:4700::1]", "[::ffff:10.0.0.1]", "[fe80::1", "", ".", "x_y", "a b"], ["", "", ":443", ":", ":x"], ["", "/", "/a?b#c", "?x", "/%zz", "/%aé", "/%é", "/%4", "/é", "/\n", "/" + "a" * 2000]
+    jobs = [{"op": "callback", "url": "".join(r.choice(p[:1] * 6 + p) for p in parts)} for _ in range(3000)]; a = ask("go", jobs)
+    check("callback", min(a.count(x) for x in ["", "blocked", "invalid"]) > 200, {x: a.count(x) for x in set(a)}); compare_plain("callback", jobs, a, ask("blood", jobs))
+    site.shutdown(); clear.shutdown(); proxy.shutdown()
+    print(f"requests: {len(Site.seen)} reached the server")
+
+
+def compare_plain(name, jobs, a, b):
+    for j, x, y in zip(jobs, a, b): check(name, x == y, f"{j}\n  go    {x!r}\n  blood {y!r}")
+
+
+for case in sys.argv[3:] or ["policies", "rules", "passes", "flags", "installs", "refreshes", "starts", "requests"]:
     globals()[case]()
 print(f"shared: {checks} checks, {failures} failed")
 sys.exit(failures > 0)

@@ -73,12 +73,12 @@ jobs:
           make blood-sqlite-source
           docker build -q -t blood-focal - < blood/focal.Dockerfile
           docker run --rm -v "$PWD:$PWD" -v "$RUNNER_TEMP/blood:/opt/blood:ro" -w "$PWD" -e BLOOD_PKG_CACHE \
-            blood-focal make blood blood-test sqlite-driver BLOOD=/opt/blood/blood VERSION=${{ steps.version.outputs.version }} BLOOD_PLATFORM=${{ matrix.platform }}
+            blood-focal make blood blood-test sqlite-driver shared-driver BLOOD=/opt/blood/blood VERSION=${{ steps.version.outputs.version }} BLOOD_PLATFORM=${{ matrix.platform }}
           sudo chown -R "$(id -u)" dist blood
           git diff --exit-code
       - name: build
         if: runner.os == 'macOS'
-        run: make blood blood-test sqlite-driver VERSION=${{ steps.version.outputs.version }}
+        run: make blood blood-test sqlite-driver shared-driver VERSION=${{ steps.version.outputs.version }}
       - name: runs on the oldest systems it supports
         if: runner.os == 'Linux'
         run: |
@@ -93,6 +93,12 @@ jobs:
         run: |
           CGO_ENABLED=0 go test -c -o dist/sqlite/go.test ./contract
           python3 contract/sqlite_contract.py dist/sqlite/go.test dist/sqlite/driver/driver
+      - name: compare the shared helpers with Go
+        run: |
+          CGO_ENABLED=0 go test -c -o dist/shared/go.test ./contract
+          CGO_ENABLED=0 go test -c -o dist/shared/services.test ./internal/cli
+          CGO_ENABLED=0 go build -o dist/shared/tincan ./cmd/tincan
+          python3 contract/shared_contract.py dist/shared dist/shared/driver/driver
       - uses: actions/upload-artifact@v4
         with:
           name: tincan-blood_${{ matrix.platform }}-${{ steps.version.outputs.version }}

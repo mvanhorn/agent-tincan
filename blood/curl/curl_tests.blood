@@ -1,0 +1,26 @@
+namespace tincan.curl
+
+test "a value stays one value in what curl reads" {
+    let r = Request { method: "POST", url: "https://a.example/x?[1-3]#top", headers: [("Authorization", "Bearer \"\\\turl = x"), ("X-Empty", "")], route: .Public, timeout_ms: 1500 }
+    let lines = config(r, target(r.url)?, "[2606:4700::1]:443", 1500, "/tmp/f/body").split("\n")
+    for want in ["url = \"https://a.example:443/x?[1-3]\"", "header = \"Authorization: Bearer \\\"\\\\\\turl = x\"", "header = \"X-Empty;\"", "data-binary = \"@/tmp/f/body\"", "connect-to = \"::[2606:4700::1]:443\"", "proto = \"=https\"", "globoff", "max-time = 1.500"] {
+        assert lines.contains(want)
+    }
+}
+
+test "tailnet machines are known by address and by name" {
+    for host in ["100.64.0.1", "100.127.255.255", "::ffff:100.100.1.1", "fd7a:115c:a1e0::1", "Mac.example.TS.net", "mac.example.ts.net."] { assert is_tailnet_host(host) }
+    for host in ["100.128.0.1", "10.0.0.1", "fd7a:115c:a1e1::1", "ts.net", "evilts.net", "mac.ts.net.example.com", ""] { assert !is_tailnet_host(host) }
+}
+
+test "a name that has one address on the wrong side is refused before curl runs" {
+    provide { std.sys.Dns.Memory } {
+        let to = target("https://hooks.example.com/")?
+        std.sys.DnsTable.set("hooks.example.com", ["93.184.215.14"])
+        assert pins_for(.Public, to)? == ["93.184.215.14:443"]
+        std.sys.DnsTable.set("hooks.example.com", ["93.184.215.14", "192.168.1.1"])
+        let got = try { pins_for(.Public, to)? }
+        let .Err(e) = got else { assert false; return }
+        assert e.kind == .Blocked
+    }
+}

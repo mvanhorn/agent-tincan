@@ -40,7 +40,11 @@ fn run(mut state: State, job: std.json.Value) -> str needs { Needs } {
         "flagtable" => flag_table(tincan.field(job, "text") == "install")
         "install" => install(job)
         "refresh" => refresh(job)
-        "public" => js(tincan.service.public_program(tincan.field(job, "path")))
+        "own program" => js(tincan.service.public_program(tincan.field(job, "path")))
+        "request" => request(job)
+        "callback" => callback(tincan.field(job, "url"))
+        "public" => public(tincan.field(job, "text"))
+        "curl" => curl_version()
         _ => "{\"error\":\"no such job\"}"
     }
 }

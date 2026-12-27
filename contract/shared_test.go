@@ -2,11 +2,17 @@ package contract
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
+	"net/http"
+	"net/netip"
 	"os"
 	"slices"
 	"testing"
@@ -14,6 +20,7 @@ import (
 
 	"github.com/mvanhorn/agent-tincan/internal/council"
 	"github.com/mvanhorn/agent-tincan/internal/envelope"
+	"github.com/mvanhorn/agent-tincan/internal/gateway"
 	"github.com/mvanhorn/agent-tincan/internal/history"
 	"github.com/mvanhorn/agent-tincan/internal/identity"
 	"github.com/mvanhorn/agent-tincan/internal/notes"
@@ -58,10 +65,26 @@ func TestShared(t *testing.T) {
 		case "install":
 			reply = installed(history.InstallServiceDef(history.ServiceOptions{GOOS: job.OS, Home: job.Home, Binary: job.Binary, Launcher: job.Launcher, ToolDirs: job.ToolDirs},
 				history.ServiceDef{Label: job.Label, Unit: job.Unit, Launchd: job.Launchd, Systemd: job.Systemd, Vars: job.Vars, Args: job.Args, Unsupported: job.Unsupported, Mode: job.Mode}))
-		case "public":
+		case "own program":
 			reply = selfexe.PublicOf(job.Path)
 		case "own services":
 			reply = ownServices(job)
+		case "callback":
+			_, err := gateway.ValidateCallbackURL(job.URL)
+			switch {
+			case errors.Is(err, gateway.ErrBlockedCallbackIP):
+				reply = "blocked"
+			case err != nil:
+				reply = "invalid"
+			default:
+				reply = ""
+			}
+		case "public":
+			if ip, err := netip.ParseAddr(job.Text); err == nil {
+				reply = gateway.IsPublicIP(ip)
+			}
+		case "request":
+			reply = sent(t, job)
 		case "scenario":
 			reply = policyScenario(t, job)
 		default:
@@ -86,6 +109,35 @@ type sharedJob struct {
 	Label, Unit, Launchd, Systemd, Unsupported, OS, Home, Binary, Launcher string
 	Vars, Args, ToolDirs                                                   []string
 	Mode                                                                   os.FileMode
+
+	URL, Method, Body, CA string
+	Headers               []string
+}
+
+// sent makes job's request with Go's HTTP client, trusting the certificate in
+// job.CA, and gives the answer's body.
+func sent(t *testing.T, job sharedJob) answer {
+	pem, err := os.ReadFile(job.CA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(pem)
+	body, _ := hex.DecodeString(job.Body)
+	req, err := http.NewRequest(job.Method, job.URL, bytes.NewReader(body))
+	if err != nil {
+		return answer{"problem": err.Error()}
+	}
+	for i := 0; i+1 < len(job.Headers); i += 2 {
+		req.Header.Set(job.Headers[i], job.Headers[i+1])
+	}
+	resp, err := (&http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}).Do(req)
+	if err != nil {
+		return answer{"problem": err.Error()}
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return answer{"status": resp.StatusCode, "body": hex.EncodeToString(raw)}
 }
 
 // sharedSide is what the jobs of one policy case share.
