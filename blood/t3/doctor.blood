@@ -123,8 +123,7 @@ fn auth_check(a: Signin, path: str) -> Check needs { std.sys.Clock } {
     let .Some(ends) = set_time(a.expires) else { return check("t3 auth", "ok", "$detail)", "") }
     let left = ends - std.sys.Clock.wall().ns
     if left <= 0 { return check("t3 auth", "fail", "T3 OAuth token in $file expired at ${whole_second(a.expires)}", "Run `tincan t3 auth --config $path` to re-authorize.") }
-    let hours = (left + tincan.HOUR / 2) / tincan.HOUR
-    detail.push(", expires in ${if hours == 0 { "0s" } else { "${hours}h0m0s" }})")
+    detail.push(", expires in ${hours_text(left)})")
     if left < 72 * tincan.HOUR { return check("t3 auth", "warn", detail, "Run `tincan t3 auth --config $path` before it expires.") }
     check("t3 auth", "ok", detail, "")
 }
@@ -136,6 +135,9 @@ fn whole_second(text: str) -> str {
     while end < text.len() && tincan.is_digit(text.byte(end)) { end += 1 }
     "${text[0..at]}${text[end..]}"
 }
+
+/// `ns` to the hour, as Go prints it.
+fn hours_text(ns: i64) -> str { tincan.go_seconds((ns + tincan.HOUR / 2) / tincan.HOUR * 3600) }
 
 fn events_check(s: Server) -> Check needs { Stay } {
     let seen = rpc(s, "events/list", "", members(), LOOK_MS) catch { e => return check("t3 events", "fail", "events/list at ${s.origin} failed: ${e.text}", "Confirm T3 Code Nightly is running with MCP Events enabled and re-run `tincan t3 auth` if 401.") }

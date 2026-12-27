@@ -13,7 +13,7 @@ bundle Wire = { http.Client, tincan.curl.Net }
 
 /// A T3 Code server and the sign-in for it, which can change while the bridge
 /// runs.
-linear struct Server { origin: str, token: std.sync.Mutex<str>, calls: std.sync.Atomic<i64> }
+struct Server { origin: str, token: std.sync.Mutex<str>, calls: std.sync.Atomic<i64> }
 
 fn open_server(origin: str, token: str) -> Server {
     Server { origin: origin.clone(), token: std.sync.Mutex.new(token.clone()), calls: std.sync.Atomic.new(0) }

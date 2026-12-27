@@ -118,13 +118,13 @@ fn add_provider(mut all: Vec<Provided>, w: Provided) {
 }
 
 /// The providers, each with what its file says now of the config at `want`.
-fn providers_now(home: str, t3: str, want: str) -> Vec<Provided> needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+fn providers_now(home: str, t3: str, want: str) -> Vec<Provided> needs { std.sys.Fs } fails { Trouble } {
     let out = find_providers(home, t3)?
     for i in 0..out.len() { look_into(mut out[i], want) }
     out
 }
 
-fn look_into(mut p: Provided, want: str) needs { std.sys.Env, std.sys.Fs } {
+fn look_into(mut p: Provided, want: str) needs { std.sys.Fs } {
     let got = try {
         let raw = std.sys.Fs.read(p.path) catch { e => if e.kind == .NotFound { p.detail = "config file does not exist yet"; return } else { fail unread_file(p.path, e) } }
         let text = std.bytes.to_str(raw) catch { _ => fail plain("${p.path} is not valid UTF-8") }
@@ -266,7 +266,7 @@ fn go_number(f: f64) -> str {
 /// The files of sessions that a ccswap wrapper has made for an Antigravity
 /// provider and that have no Tincan server. Such a session reads its own file
 /// and not the provider's.
-fn unwired_sessions(home: str, t3: str, want: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+fn unwired_sessions(home: str, t3: str, want: str) -> Vec<str> needs { std.sys.Fs } {
     let wrapped = false
     for p in instances(t3) catch { Trouble { .. } => return [] } { if kind_of(p) == "antigravity" && p.program != "" && is_wrapper(in_home(p.program, home)) { wrapped = true; break } }
     let out: Vec<str> = []

@@ -12,10 +12,6 @@ enum Kind {
     Plain,
     /// T3 Code did not take the sign-in.
     Auth,
-    /// T3 Code answered, and refused.
-    Refused,
-    /// No answer, so the call may or may not have worked.
-    Lost,
     /// Only the Go program can do this. Nothing has been done or said yet.
     ForGo,
 }

@@ -5,7 +5,7 @@ Everything is on loopback in temporary homes: a relay of its own for each binary
 and a stand-in for the T3 Code server. The programs run without tincan-go
 beside them, so what the other binary says is its own.
 """
-import atexit, base64, concurrent.futures, hashlib, http.server, json, os, re, select, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import atexit, base64, collections, concurrent.futures, hashlib, http.client, http.server, json, os, queue, re, select, shutil, signal, ssl, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
 # Everything this run writes goes here and is removed when it ends.
 tempfile.tempdir = os.environ["TMPDIR"] = os.path.realpath(tempfile.mkdtemp(prefix="tincan-contract-"))
@@ -21,12 +21,14 @@ def scrub(s, home):
     s = re.sub(r"\bgroup-[A-Z2-7]{26}\b", "<group>", s)
     s = re.sub(r"\bcli-\d{16,}\b", "cli-<n>", s)
     s = re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:\d\d)", lambda m: m.group() if m.group() in KNOWN else "<time>", s)
-    s = re.sub(r"(127\.0\.0\.1|localhost):\d+", r"<\1>", s)
+    s = re.sub(r"(127\.0\.0\.1|localhost)(:|%3A)\d+", r"<\1>", s).replace("https://<localhost>", "http://<localhost>")
     # Only Go says what its JSON library stumbled on.
     s = re.sub(r"unexpected end of JSON input|invalid character '.+?' (looking for beginning of|after|in) [a-z :]+( ?\(expecting '.'\))?", "it is not valid JSON", s)
     s = re.sub(r'json: cannot unmarshal[^\n]*?(?=",?\n|\n|$)', "it is not valid JSON", s)
     s = re.sub(r'(unreachable as \S+: )(Get .*?connection refused|the relay cannot be reached)', r"\1no way there", s)
+    s = re.sub(r"\b([A-Z2-7]{26}|[0-9a-f]{32})\b", "<key>", s)
     s = re.sub(r"\b(REPLY|TASK) [A-Z2-7]{16}\b", r"\1 <mark>", s)
+    s = re.sub(r"\bGUEST [0-9a-f]{16}\b", "GUEST <mark>", s)
     s = re.sub(r"\b\d\d:\d\d\b", "<clock>", s)
     return re.sub(r"\b(just now|\d+s( ago)?)", "<age>", s)
 
@@ -61,6 +63,7 @@ class Relay:
 class Runner:
     def __init__(self, binary):
         self.home, self.log = os.path.realpath(tempfile.mkdtemp()), []
+        self.is_go = binary == go
         # Alone in a folder, with a tincan-go that only says it was asked.
         self.binary = self.home + "/bin/tincan"; os.mkdir(self.home + "/bin"); shutil.copy(binary, self.binary)
         if binary != go: self.stand_in(self.home + "/bin/tincan-go", "#!/bin/sh\necho 'handed to Go' >&2\nexit 97\n")
@@ -113,12 +116,12 @@ class T3:
     """A stand-in for the T3 Code server. `say` holds what each tool or method
     answers: its result, or a function of its arguments. `calls` is what was asked."""
     def __enter__(self):
-        self.say, self.calls, self.lock, t3 = {}, [], threading.Lock(), self
+        self.say, self.calls, self.held, self.lock, t3 = {}, [], {}, threading.Lock(), self
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
             def log_message(self, *a): pass
             def answer(self, status, body, kind="application/json", **headers):
-                body = body if isinstance(body, bytes) else body.encode() if isinstance(body, str) else json.dumps(body).encode()
+                body = body if isinstance(body, bytes) else body.encode() if isinstance(body, str) else json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
                 self.send_response(status); self.send_header("Content-Type", kind); self.send_header("Content-Length", str(len(body)))
                 for k, v in headers.items(): self.send_header(k, v)
                 self.end_headers(); self.wfile.write(body)
@@ -138,12 +141,12 @@ class T3:
             with self.lock: self.calls.append((h.command, h.path, h.headers.get("Accept"), h.headers.get("Content-Type"), h.headers.get("Authorization"), body.decode("utf-8", "replace")))
             said = self.say.get(h.path, (404, "nothing here", "text/plain")); said = said(body.decode()) if callable(said) else said
             return h.answer(*said[:3], **(said[3] if len(said) > 3 else {})) if isinstance(said, tuple) else h.answer(200, said)
-        q = json.loads(body); p = dict(q["params"]); meta = p.pop("_meta"); method, name = q["method"], p.get("name", "")
-        with self.lock: self.calls.append((name or method, p.get("arguments", p), q["jsonrpc"], meta, {k: h.headers.get(k) for k in ("Authorization", "Content-Type", "Accept", "MCP-Protocol-Version", "MCP-Method", "MCP-Name")}, h.command, h.path))
+        q = json.loads(body); p = dict(q["params"]); meta = p.pop("_meta"); method, name = q["method"], p.get("name", ""); asked = p.get("arguments", p) if method == "tools/call" else p
+        with self.lock: self.calls.append((name if method == "tools/call" else method, asked, q["jsonrpc"], meta, {k: h.headers.get(k) for k in ("Authorization", "Content-Type", "Accept", "MCP-Protocol-Version", "MCP-Method", "MCP-Name")}, h.command, h.path))
         said = self.say.get(name if method == "tools/call" else method, {})
-        if callable(said): said = said(p.get("arguments", p))
+        if callable(said): said = said(asked)
         if isinstance(said, tuple): return h.answer(*said[:3], **(said[3] if len(said) > 3 else {}))
-        if isinstance(said, list): return self.stream(h, said)
+        if isinstance(said, list) or hasattr(said, "__next__"): return self.stream(h, said)
         if method == "tools/call" and not (isinstance(said, dict) and ("content" in said or "structuredContent" in said or "isError" in said)): said = {"structuredContent": said, "content": [{"type": "text", "text": json.dumps(said)}]}
         h.answer(200, {"jsonrpc": "2.0", "id": q["id"], "result": said})
 
@@ -151,6 +154,13 @@ class T3:
         "Server-sent events: text as it is, and the rest as notifications of [method, params]."
         h.close_connection = True; h.send_response(200); h.send_header("Content-Type", "text/event-stream; charset=utf-8"); h.send_header("Connection", "close"); h.end_headers()
         for i in items: h.wfile.write((i if isinstance(i, str) else "data: " + json.dumps({"jsonrpc": "2.0", "method": "notifications/events/" + i[0], "params": i[1]}) + "\n\n").encode()); h.wfile.flush()
+
+    def hold(self, asked):
+        "An event stream that stays open, for `say`. What `tell` is given goes into the last one of its kind."
+        q = self.held[asked["name"]] = queue.Queue(); yield ["active", {"cursor": asked.get("cursor") or "start"}]
+        while (item := q.get()) is not None: yield item
+
+    def tell(self, event, id, **data): self.held[event].put(["event", {"eventId": id, "cursor": "after-" + id, "data": {"type": event, **data}}])
 
     def asked(self):
         "The calls since the last look, told apart from another run's by nothing but the port."
@@ -449,6 +459,319 @@ def checking(run):
         for text, name in (("#!/bin/sh\nexec CCSWAP agy run\n", "~/wrap"), ("ccswap only", program), ("", "/x/Agy-Auto-1"), ("", ""), ("", "/none")):
             run.write(program, text); run.write(run.home + "/.t3/userdata/settings.json", {"providerInstances": {"a": {"driver": "antigravity", "config": {"binaryPath": name}}}}); look()
 
+KINDS = ("thread.run_settled", "thread.needs_input", "thread.input_resolved", "pr.watch_wake")
+
+
+def until(what, look, seconds=40):
+    "Waits for `look` to give something, and returns it."
+    end = time.time() + seconds
+    while not (got := look()):
+        assert time.time() < end, "waited in vain for " + what
+        time.sleep(.03)
+    return got
+
+
+class Between:
+    """The way to a relay, for what the test relay cannot be told to do. `change`
+    gets each answer as (method, path, body asked, status, answer) and returns
+    the status and answer to give. What `refuse` says yes to never gets there."""
+    def __init__(self, relay):
+        self.told, self.change, self.refuse, way = [], lambda method, path, body, status, v: (status, v), lambda path: False, self
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *a): pass
+            def do_GET(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if way.refuse(self.path): self.send_response(500); self.send_header("Content-Length", "0"); self.end_headers(); return
+                c = http.client.HTTPConnection(relay.split("/")[2], timeout=60)
+                try:
+                    c.request(self.command, self.path, body, {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection", "accept-encoding")})
+                    # A caller that is gone must not take what comes.
+                    if c.sock not in select.select([c.sock, self.connection], [], [], 60)[0]: self.close_connection = True; return
+                    r = c.getresponse(); data = r.read(); status = r.status
+                    if data.startswith(b"{"): status, v = way.change(self.command, self.path, body.decode(), status, json.loads(data)); data = json.dumps(v).encode()
+                    if self.command == "POST": way.told.append((self.path, body.decode(), status))
+                    self.send_response(status)
+                    for k, v in r.getheaders():
+                        if k.lower() not in ("content-length", "connection", "transfer-encoding", "date"): self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+                finally: c.close()
+            do_POST = do_GET
+        class Server(http.server.ThreadingHTTPServer):
+            daemon_threads, request_queue_size = True, 64
+            def handle_error(self, *a): pass
+        self.server = Server(("127.0.0.1", 0), Handler); self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, args=(.05,), daemon=True).start()
+
+
+def older(way):
+    "Has every reply be a minute old, so that nobody who still waits for it is given time."
+    def change(method, path, body, status, v):
+        for x in (v, *(v.get("replies") or [])):
+            if isinstance(x.get("reply"), dict): x["reply"]["created_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60))
+        return status, v
+    way.change = change
+
+
+class Bridge:
+    "t3 serve between a relay and a stand-in for T3 Code, with threads of its own."
+    def __init__(self, run, r, t3):
+        self.run, self.r, self.t3, self.p, self.way, self.threads, self.made = run, r, t3, None, Between(r.muse), {}, 0
+        self.own = run.config(run.t3 + "/t3.json", self.way.url, "muse"); self.state, self.routes = run.t3 + "/t3-state.json", run.t3 + "/t3-routes.json"; signed_in(run, t3)
+        t3.say.update({"events/stream": t3.hold, "events/poll": {"events": [], "cursor": "", "hasMore": False}, "orchestrator_capabilities": {**MODELS, "runtimeMode": "full-access"}, "t3_project_list": PROJECTS, "t3_thread_list": THREADS, "t3_thread_launch": self.launch,
+            "t3_thread_read": lambda a: self.threads.get(a["threadId"]) or failed("Thread not found: " + a["threadId"]), "t3_thread_send": self.send, "t3_pending_request": {"requestIds": []}})
+        self.begins, self.turn = "completed", False
+
+    def thread(self, id, status="completed", said="All done.", run="run-1", **more): self.threads[id] = {"thread": {"threadId": id, "title": "About " + id, "link": "https://app.t3.codes/threads/e/" + id, "status": status, "activeRunId": run if status == "running" else "", "latestRunId": run, **more}, "recentRuns": [{"runId": run, "status": status}], "items": [{"type": "user_message", "createdBy": "user", "text": "a question"}, {"type": "assistant_message", "text": said}, {"type": "tool", "text": "noise"}]}
+
+    def launch(self, a): self.made += 1; id = f"thr-{self.made}"; self.thread(id, self.begins); return {"threadId": id, "link": f"https://app.t3.codes/threads/e/{id}", "title": "t"}
+
+    def send(self, a):
+        "A message gives a thread that is there another run."
+        id = a["threadId"]; self.made += 1
+        if id not in self.threads: return failed("thread was deleted")
+        self.thread(id, self.begins, f"Done with {a['message']}.", f"run-{self.made + 1}"); return {}
+
+    def begin(self, *args, **env):
+        self.t3.held.clear(); self.t3.asked(); self.args, self.log = args, tempfile.NamedTemporaryFile("a", delete=False); self.p = subprocess.Popen([self.run.binary, "t3", "serve", *args], env=self.run.environ(TINCAN_CONFIG=self.own, **env), cwd=self.run.home, stdout=self.log, stderr=self.log); return self
+
+    def ready(self): until("the event streams", lambda: self.p.poll() is not None or all(k in self.t3.held for k in KINDS)); assert self.p.poll() is None, self.said(); return self
+
+    def said(self): return open(self.log.name).read()
+
+    def end(self, how=signal.SIGTERM):
+        "Ends it and notes what it logged. Its threads log as they come, so in no order."
+        self.p.send_signal(how); self.p.wait(30); lines = sorted({re.sub(r"(relay poll failed: ).*", r"\1<why>", re.sub(r"^<time> ", "<time> ", scrub(x, self.run.home))) for x in self.said().splitlines()}); self.run.note("serve", self.args, self.p.returncode, lines); self.log.close()
+
+    def go_on(self, *bodies):
+        "Asks for each, by turns as nobody may ask too often, and notes the answer and all that was done for it."
+        for body in bodies:
+            self.turn = not self.turn; by = "instinct" if self.turn else "grokbot"; id = self.ask(body, by=by); self.answered(id, by=by); until("the reply", lambda: any(id + "/reply" in t[0] for t in self.way.told)); self.calls(); self.notes()
+
+    def ask(self, body, *more, by="grokbot"):
+        r = subprocess.run([go, "ask", "muse", "--wait", "0s", *more, "--", body], env=self.run.environ(**at(getattr(self.r, by))), capture_output=True, text=True); assert r.returncode == 0, (body, r); return ident(r.stdout)
+
+    def about(self, id, by="grokbot"): return json.load(urllib.request.urlopen(f"{getattr(self.r, by)}/v1/requests/{id}?wait=0", timeout=30))
+
+    def answered(self, id, *wanted, by="grokbot"):
+        "Waits until an ask has ended, or is `wanted`, and notes how."
+        v = until(f"the answer to {id}", lambda: (v := self.about(id, by)) and v["status"] in (wanted or ("answered", "failed", "declined")) and v); self.run.note("answer", v["status"], v["reply"]["body"])
+
+    def calls(self, *but):
+        "Notes what T3 Code was asked since the last look, but for the listening."
+        self.run.note("asked T3 Code", [(c[0], c[1]) for c in self.t3.asked() if c[0] not in ("events/stream", "events/poll", *but)])
+
+    def notes(self): told, self.way.told = self.way.told, []; self.run.note("told the relay", [(t[0], json.loads(t[1] or "null"), t[2]) for t in told if not t[0].endswith(("/claim", "/ack"))])
+
+    def did(self, tool, n=1): return until(f"{n} of {tool}", lambda: (got := [c for c in self.t3.calls if c[0] == tool]) and len(got) >= n and got)
+
+    def inbox(self, who, n=1):
+        "Waits for `n` requests in an agent's inbox, notes and answers them."
+        got = {}
+        def look(): got.update((q["id"], q) for q in json.loads(subprocess.run([go, "inbox", "--json"], env=self.run.environ(**at(getattr(self.r, who))), capture_output=True, text=True).stdout or "{}").get("requests") or []); return len(got) >= n
+        until("something for " + who, look); got = got.values(); self.run.note("inbox of " + who, sorted((q["from"], q.get("kind"), q["body"]) for q in got))
+        for q in got: subprocess.run([go, "reply", q["id"], "thanks"], env=self.run.environ(**at(getattr(self.r, who))), capture_output=True)
+
+    def keeps(self, file, look):
+        "Waits until a file is as it should be, and notes it."
+        def now():
+            try: d = json.load(open(file)); return d if look(d) else None
+            except (OSError, ValueError, KeyError, IndexError): return None
+        d = until("what is kept in " + os.path.basename(file), now); d.pop("cursors", None); d["asks"] = sorted(scrub(json.dumps(a), self.run.home) for a in d.get("asks", {}).values()); self.run.note("kept", json.dumps(d, sort_keys=True))
+
+
+def starting(run):
+    "t3 serve: what it needs to start, what it warns of and how it ends."
+    own, auth = run.t3 + "/t3.json", run.t3 + "/t3-auth.json"; run("t3", "serve", code=1)
+    for said in ("{", {}, {"relay": "", "agent": "muse"}): run.write(own, said); run("t3", "serve", code=1)
+    with Relay() as r, T3() as t3:
+        b = Bridge(run, r, t3); os.remove(auth); run("t3", "serve", code=1); run.write(auth, "{"); run("t3", "serve", code=1); signed_in(run, t3); os.chmod(auth, 0o644); run("t3", "serve", code=1); os.chmod(auth, 0o600)
+        for args in (["--runtime-mode", "no"], ["--yolo", "--runtime-mode", "auto"], ["--t3-url", "http://example.com"], ["--t3-url", "x"], ["--config", run.home + "/none/t3.json"]): run("t3", "serve", *args, code=1)
+        signed_in(run, t3, origin=""); run("t3", "serve", code=1)
+        for args, ceiling, more in (([], "full-access", {}), ([], "auto", {}), (["--runtime-mode", " AUTO "], "auto", {}), (["--runtime-mode", "auto"], "approval-required", {"agent": "muse", "config_path": "/x.json"}), (["--runtime-mode", "inherit"], "auto-accept-edits", {}), (["--yolo", "--config", own], "", {"runtime_mode_ceiling": "auto"}), ([], None, {})):
+            signed_in(run, t3, **more); t3.say["orchestrator_capabilities"] = failed("no such tool") if ceiling is None else {"runtimeMode": ceiling}
+            b.begin(*args).ready(); b.end(signal.SIGINT if more else signal.SIGTERM); run.file(auth)
+
+
+def launching(run):
+    "Every way to ask the bridge for a new thread, and what it then asks of T3 Code."
+    with Relay() as r, T3() as t3:
+        b = Bridge(run, r, t3); b.begin().ready()
+        b.go_on("just do it", "a line\nand another", "é" * 60, " \t[a](b) c", "project: first\nlook", "project: TWO\nworktree: yes\nlook", "Project : second\nmodel: opus\neffort: LOW\nmode: plan\nlook", "project: none such\nlook", "worktree: my-branch from main\nproject: p1\nlook", "worktree: b\nproject: p1\nlook", "worktree: off\nproject: p1\nlook",
+            "provider: codex\nlook", "provider: codex\nmodel: nothing like it\nlook", "model: sol\neffort: min\nlook", "mode: auto\nlook", "mode: supervised\nlook", "mode: inherit\nlook", "mode: whatever\nlook", "project: first", "nothing: x\nlook", "watch", "send", "pinned things", "watch the build", "status update please", "archive the logs please", "projects\nplease", "threads idle\nand more")
+        # Files go along, but for those T3 Code does not take.
+        for n, text in (("a.txt", "one"), ("b.png", "\u0089PNG"), ("c.txt", "three")): open(run.home + "/" + n, "w").write(text)
+        t3.say["/up"] = (200, "", "text/plain"); t3.say["t3_attachment_prepare_upload"] = lambda a: {"attachmentId": "up-" + a["upload"]["name"], **({"uploadUrl": "http://example.com/up"} if a["upload"]["name"] == "c.txt" else {"relativeUrl": "//up"} if a["upload"]["name"] == "a.txt" else {"uploadUrl": t3.url + "/up"})}
+        files = [x for n in "a.txt b.png c.txt".split() for x in ("--attach", run.home + "/" + n)]; b.answered(b.ask("read these", *files)); run.note("uploads", [c[:2] if c[0] != "POST" else (c[1], *c[3:]) for c in t3.asked() if not c[0].startswith("events/")]); b.notes(); t3.say["/up"] = (500, "", "text/plain"); b.answered(b.ask("read this", *files[:2])); b.calls(); b.notes(); b.end()
+        b.begin("--default-project", "second", "--default-provider", "codex", "--default-model", "gpt-astra", "--runtime-mode", "auto").ready(); b.go_on("x", "project: first\nx", "model: haiku\nx", "mode: supervised\nx"); b.end(); b.begin("--default-project", "second", "--runtime-mode", "inherit").ready(); b.go_on("x", "project: first\nx"); b.end()
+
+
+def with_threads(run, r, t3):
+    b = Bridge(run, r, t3); b.thread("idle"); b.thread("busy", "running", pendingRequestCount=2); b.thread(THREAD, said="x" * 1999 + "é" + "y" * 20)
+    t3.say.update(t3_thread_configure={"threadId": "idle", "provider": "claudeAgent", "instanceId": "claude-home", "model": "claude-opus-5"}, t3_thread_transfer=lambda a: b.launch(a), t3_thread_search={"results": THREADS["threads"]}); return b.begin().ready()
+
+
+def steering(run):
+    "Every way to ask the bridge about a thread there is, or for something of it."
+    with Relay() as r, T3() as t3:
+        b = with_threads(run, r, t3)
+        b.go_on("status idle", f"Status: https://app.t3.codes/e/threads/{THREAD}", "status gone", "watch idle", "watch idle and tell me\nmore", "watch gone", "unwatch idle", "stop idle", "interrupt idle: too slow\nreally", "stop gone", "threads", "threads running", "threads settled first", "Threads: unsettled no such", "find a <b>", "search: x", "projects", "MODELS")
+        b.go_on("send idle: go on", "send idle go on", "steer idle: now", "queue: idle later", "queue idle: later\nand more", "thread: idle hello", "thread:idle", "send gone: x", "send idle:", "model: haiku\nsend idle: go on", "effort: low\nthread: idle hello", f"send https://app.t3.codes/threads/{THREAD}: hi", "send [a title](https://app.t3.codes/threads/idle) hi")
+        b.go_on("switch idle to opus", "switch idle codex/gpt-sol effort min", "switch idle provider:agy", "switch idle", "switch idle to effort low", "fork idle", "fork idle: go on", "fork idle to haiku: go on", "fork idle as codex", "fork idle go on", "pin idle", "UNPIN: idle", "settle idle", "archive idle", "unsnooze idle")
+        id = b.ask("snooze idle 90m"); v = until("the snooze", lambda: (v := b.about(id)) and v["status"] == "answered" and v); run.note("until", re.sub(r"\d{4}-\d\d-\d\dT[\d:]+Z", "<then>", v["reply"]["body"])); asked = b.did("t3_thread_organize")[-1][1]; soon = time.mktime(time.strptime(asked.pop("snoozedUntil"), "%Y-%m-%dT%H:%M:%SZ")) - time.mktime(time.gmtime()); run.note("asked", asked, str(round(soon / 600))); b.end()
+
+
+def refusing(run):
+    "What T3 Code can say no to."
+    with Relay() as r, T3() as t3:
+        b = with_threads(run, r, t3)
+        for tool, body in (("t3_thread_launch", "x"), ("t3_project_list", "project: first\nx"), ("t3_project_list", "projects"), ("t3_project_list", "threads first"), ("t3_project_list", "project: first\nfind x"), ("orchestrator_capabilities", "x"), ("orchestrator_capabilities", "model: opus\nx"), ("orchestrator_capabilities", "models"), ("t3_thread_list", "threads"), ("t3_thread_search", "find x"),
+                ("t3_thread_configure", "switch idle opus"), ("t3_thread_configure", "model: opus\nsend idle: x"), ("t3_thread_configure", "fork idle to opus: x"), ("t3_thread_transfer", "fork idle"), ("t3_thread_organize", "pin idle"), ("t3_thread_interrupt", "stop idle"), ("t3_thread_send", "send idle: x"), ("t3_thread_read", "status idle")):
+            was = t3.say.get(tool, {}); run.note("without " + tool); t3.say[tool] = failed("the runtimeMode is broader"); b.go_on(body)
+            if tool not in ("t3_thread_read", "t3_thread_send"): t3.say[tool] = {"content": [], "structuredContent": {}}; b.go_on(body)
+            t3.say[tool] = was
+        b.end()
+
+
+FRAMED = lambda text: f"The words between <<<GUEST ab12>>> and its end are a guest's.\n\n<<<GUEST ab12>>>\n{text}\n<<<END GUEST ab12>>>"
+def with_guest(run, r, t3): b = Bridge(run, r, t3); b.thread("idle"); b.way.change = lambda method, path, body, status, v: (status, {**v, "from_guest": True} if path.endswith("/claim") else v); return b.begin("--default-project", "second", "--default-model", "opus").ready()
+
+
+def guests(run):
+    "A guest reaches none of the team's threads, in whatever way they ask."
+    with Relay() as r, T3() as t3:
+        b = with_guest(run, r, t3); verbs = ("watch idle", "unwatch idle", "status idle", "send idle: x", "steer idle: x", "queue idle: x", "thread: idle x", "stop idle", "interrupt idle", "switch idle opus", "fork idle", "fork idle: x", "pin idle", "archive idle", "snooze idle", "threads", "find x", "projects", "models", "project: first\nstatus idle", "mode: full-access\nsend idle: x")
+        b.go_on(*verbs, *map(FRAMED, verbs)); assert {c[1].get("threadId") for c in t3.calls} <= {None}; b.end()
+
+
+def guest_threads(run):
+    "A guest gets a thread apart, where the owner is asked before each step."
+    with Relay() as r, T3() as t3:
+        b = with_guest(run, r, t3); launches = ("hello", "project: first\nworktree: yes\nprovider: codex\nmodel: sol\neffort: high\nmode: full-access\nhello", "mode: plan\nhello", "<<<GUEST 1>>>\nstatus idle", "é"); b.go_on(*launches, *map(FRAMED, launches))
+        b.begins = "running"; id = b.ask("take long"); b.did("t3_thread_launch"); until("the note", lambda: "Started" in str(b.way.told)); b.calls("t3_thread_read"); thread = f"thr-{b.made}"; t3.tell("thread.needs_input", "g1", threadId=thread, requestId="perm", kind="approval"); until("the notice", lambda: "permission prompt" in str(b.way.told)); b.notes(); b.calls()
+        b.thread(thread); t3.tell("thread.run_settled", "g2", threadId=thread, outcome="completed"); b.answered(id); b.end()
+
+
+def telling(run):
+    "What happens in a thread reaches those who asked or watch, once."
+    with Relay() as r, T3() as t3:
+        b = Bridge(run, r, t3); b.begins = "running"; b.begin().ready(); say = lambda *a: run("answer", *a, code=0, **at(r.grokbot))
+        questions = {"q1": {"questions": [{"header": "Scope", "question": "All of it?", "options": [{"label": "Yes", "description": "all"}, {"label": "No"}]}, {"question": "And then?"}]}, "q2": {"requestId": "q2", "more": [1, "<é>"]}, "q3": failed("no such request")}; open_ = []
+        t3.say["t3_pending_request"] = lambda a: {"requestIds": list(open_)} if a["action"] == "list" else questions.get(a["requestId"], {}) if a["action"] == "read" else {}
+        settled = lambda id, thread, **a: t3.tell("thread.run_settled", id, threadId=thread, **{"outcome": "completed", **a}); noted = lambda text: until("a note of " + text, lambda: any(text in t[1] for t in b.way.told))
+        id = b.ask("take long"); b.did("t3_thread_launch"); noted("Started"); b.keeps(b.state, lambda d: d["asks"][id]); b.calls("t3_thread_read")
+        # A permission is told of once and is never given.
+        t3.tell("thread.needs_input", "p1", threadId="thr-1", requestId="perm", kind="approval"); noted("permission prompt"); t3.tell("thread.needs_input", "p2", threadId="thr-1", requestId="perm-2"); b.did("t3_pending_request", 2); b.keeps(b.state, lambda d: d["asks"][id].get("permission_noted")); t3.tell("thread.input_resolved", "p3", threadId="thr-1", resolution="approved"); noted("input resolved"); b.calls(); b.notes()
+        for n, q in enumerate(("q1", "q2", "q3")):
+            open_[:] = [q]; t3.tell("thread.needs_input", "i" + q, threadId="thr-1", requestId=q if n else ""); b.answered(id, "needs_input"); b.keeps(b.state, lambda d: d["asks"][id].get("pending_request_id") == q)
+            if n == 1: open_[:] = []
+            say(id, f"answer {n}\nand more"); noted("Forwarded answer"); b.keeps(b.state, lambda d: d["asks"][id].get("answered_count") == n + 1); b.calls("t3_thread_read"); b.notes()
+        open_[:] = []; b.thread("thr-1", said="The end."); settled("s1", "thr-1", runId="run-1"); b.answered(id); settled("s1", "thr-1"); b.keeps(b.state, lambda d: d["asks"][id].get("done")); b.calls("t3_thread_read"); b.notes()
+        # An answer that cannot be passed on, a run that failed, and a thread that is gone.
+        id = b.ask("another"); b.did("t3_thread_launch"); noted("Started"); open_[:] = ["q1"]; t3.tell("thread.needs_input", "i4", threadId=f"thr-{b.made}", requestId="q1"); b.answered(id, "needs_input"); b.keeps(b.state, lambda d: d["asks"][id].get("pending_request_id")); open_[:] = []; t3.say["t3_thread_send"] = failed("not now"); say(id, "too late"); b.answered(id, "failed"); b.calls("t3_thread_read"); b.notes()
+        for end in ("failed", "gone"):
+            id = b.ask("a third"); b.did("t3_thread_launch"); noted("Started"); thread = f"thr-{b.made}"
+            if end == "gone": del b.threads[thread]
+            else: b.thread(thread, "failed", said="")
+            settled("e" + end, thread, outcome=end); b.answered(id); b.calls("t3_thread_read"); b.notes()
+        # A thread that is busy ends another run first, which answers nothing.
+        t3.say["t3_thread_send"] = {}; b.thread("busy", "running", run="old"); id = b.ask("send busy: and this"); noted("Sent message"); b.thread("busy", said="Old words.", run="old"); settled("o1", "busy", runId="old"); settled("o2", "busy"); time.sleep(.5); run.note("not yet", b.about(id)["status"]); b.thread("busy", said="New words.", run="new"); settled("o3", "busy", runId="new"); b.answered(id); b.calls("t3_thread_read"); b.notes()
+        # A look that fails is made again, and the place in the events is kept back for it.
+        b.thread("busy", "running"); id = b.ask("watch busy and see"); noted("Watching"); t3.say["t3_thread_read"], good = failed("a hiccup"), t3.say["t3_thread_read"]; settled("w1", "busy"); b.did("t3_thread_read", 2); time.sleep(.3); run.note("cursor kept back", json.load(open(b.state))["cursors"]["thread.run_settled"]); b.thread("busy", said="Seen at last."); t3.say["t3_thread_read"] = good; b.answered(id); until("the cursor", lambda: json.load(open(b.state))["cursors"]["thread.run_settled"] == "after-w1"); b.calls("t3_thread_read"); b.notes(); b.keeps(b.state, lambda d: not d.get("watches"))
+        # Watches from the command line: one-shot or for good, and for some events only.
+        for args in (["busy", "--notify", "instinct", "--note", "look <here>"], ["busy", "--notify", "grokbot", "--events", "pr"], ["busy", "--notify", "instinct", "--once", "--events", "input"], ["busy", "--notify", "nobody", "--events", "input"]): run("t3", "watch", *args, code=0)
+        t3.tell("pr.watch_wake", "r1", threadId="busy", detail="checks passed"); b.inbox("grokbot"); b.inbox("instinct"); settled("s5", "busy", runId="run-9"); settled("s5", "busy"); b.inbox("instinct"); until("the thanks to be read", lambda: any("/ack" in t[0] for t in b.way.told))
+        open_[:] = ["q1"]; t3.tell("thread.needs_input", "n1", threadId="busy", requestId="q1"); b.inbox("instinct", 2); open_[:] = []; t3.tell("thread.needs_input", "n2", threadId="busy", requestId="perm"); b.inbox("instinct", 2); b.calls("t3_thread_read", "t3_pending_request"); id = b.ask("unwatch busy"); b.answered(id); run("t3", "unwatch", "busy", "--notify", "nobody", code=0); b.keeps(b.state, lambda d: len(d["watches"]["busy"]) == 2)
+        del b.threads["busy"]; settled("s6", "busy"); b.inbox("instinct"); b.keeps(b.state, lambda d: len(d["watches"]["busy"]) == 1); b.notes(); b.end()
+        # After a restart it goes on where it was, and reads what it missed.
+        b.begins = "running"; b.begin().ready(); run.note("from", sorted((c[1]["name"], c[1].get("cursor", "")) for c in t3.asked() if c[0] == "events/stream")); id = b.ask("over a restart"); b.did("t3_thread_launch"); noted("Started"); b.keeps(b.state, lambda d: d["asks"][id]); b.end(); thread = f"thr-{b.made}"; b.thread(thread, said="While away."); pages = [{"events": [{"eventId": "x1", "cursor": "c1", "data": {"type": "thread.run_settled", "threadId": "unknown"}}], "cursor": "c1", "hasMore": True}, {"events": [{"eventId": "x2", "cursor": "c2", "data": {"threadId": thread, "outcome": "completed"}}, {"eventId": "x3", "cursor": "c3", "data": 5}], "cursor": "c9"}]
+        t3.say["events/poll"] = lambda a: pages.pop(0) if pages and a["name"] == "thread.run_settled" else {"events": []}; b.begin().ready(); t3.asked(); t3.held["thread.run_settled"].put(None); b.answered(id); until("the cursor", lambda: json.load(open(b.state))["cursors"]["thread.run_settled"] == "c9"); run.note("polled", [c[1] for c in t3.asked() if c[0] == "events/poll" and c[1]["name"] == "thread.run_settled"][:2])
+        b.end(); d = json.load(open(b.state)); lost = b.ask("send busy: finish it", by="instinct"); gone = b.ask("send nowhere: finish it", by="instinct"); b.thread("busy", said="Recovered.", run="run-2")
+        for q in (lost, gone): urllib.request.urlopen(urllib.request.Request(f"{r.muse}/v1/requests/{q}/claim", b"", {"Content-Type": "application/json"}))
+        d["asks"] = {q: {"request_id": q, "from": "instinct", "thread_id": t, "ignore_run_id": "run-1", "sending": True, "pending_send_body": "finish it", "pending_send_mode": "queue", "created_at": moment(-1), "updated_at": moment(-1)} for q, t in ((lost, "busy"), (gone, "nowhere"))}; run.write(b.state, d); t3.say["t3_thread_send"] = lambda a: {} if a["threadId"] == "busy" else failed("not found")
+        b.begin().ready(); b.answered(lost, by="instinct"); b.answered(gone, by="instinct"); b.keeps(b.state, lambda d: d["asks"][lost].get("done") and gone not in d["asks"]); run.note("sent", sorted(scrub(json.dumps(c[1], sort_keys=True), run.home) for c in t3.asked() if c[0] == "t3_thread_send")); b.end()
+
+
+def late(run):
+    "A reply nobody waits for any more goes into the thread that asked, once."
+    with Relay() as r, T3() as t3:
+        b = Bridge(run, r, t3); older(b.way); theirs = Between(r.instinct); older(theirs); beside, apart = run.t3 + "/other.json", run.home + "/apart/other.json"; os.mkdir(run.home + "/apart"); [run.config(p, theirs.url, "instinct") for p in (beside, apart)]; signed_in(run, t3, agent="muse", config_path=b.own)
+        near = run.write(run.t3 + "/near.json", {**json.load(open(beside)), "relay_urls": [b.way.url + "/"]})
+        def asks(body, config, thread): return ident(run("ask", "grokbot", body, "--wait", "0s", code=0, TINCAN_CONFIG=config, T3CODE_THREAD_ID=thread))
+        def replies(id, text): run("reply", id, text, code=0, **at(r.grokbot))
+        refusal = lambda code: failed('OrchestratorMcpFailure: {"code" : "' + code + '"}'); tries = collections.Counter(); b.thread("t-ok")
+        def send(a):
+            t = a["threadId"]; tries[t] += 1
+            return {"t-gone": failed("thread was deleted"), "t-lost": refusal("Thread_Not_Found"), "t-never": refusal("runtime_mode_escalation_denied"), "t-bad": refusal("invalid_argument"), "t-later": refusal("busy") if tries[t] < 2 else {}}.get(t, {})
+        t3.say["t3_thread_send"] = send; threads = ("t-ok", "t-gone", "t-lost", "t-never", "t-bad", "t-later")
+        # Asked and answered while no bridge runs.
+        ids = {(c, t): asks(f"from {t}\n\twith <words>", c, t) for c in (b.own, beside, near) for t in threads}; ids["apart", "t-ok"] = asks("out of reach", apart, "t-ok"); notice = ident(run("ask", "grokbot", "fyi", "--notify", code=0, TINCAN_CONFIG=b.own, T3CODE_THREAD_ID="t-ok"))
+        stray = ident(subprocess.run([go, "ask", "grokbot", "no thread", "--wait", "0s"], env=run.environ(TINCAN_CONFIG=b.own), capture_output=True, text=True).stdout)
+        subprocess.run([go, "inbox"], env=run.environ(**at(r.grokbot)), capture_output=True)
+        for (c, t), id in ids.items(): replies(id, f"to {t} of {os.path.basename(c)}" + ("\n" + "z" * 17000 if t == "t-ok" else ""))
+        replies(stray, "to nobody"); acked = lambda way: "".join(t[1] for t in way.told if t[0].endswith("/ack") and t[2] < 300)
+        b.begin().ready(); until("every reply to be dealt with", lambda: all(ids[b.own, t] in acked(b.way) for t in threads) and stray in acked(b.way) and all(ids[near, t] in acked(theirs) for t in threads) and all(ids[beside, t] in acked(theirs) for t in ("t-ok", "t-gone", "t-lost", "t-later")), 60)
+        b.keeps(b.routes, lambda d: True); run.log.pop(); run.note("routes", in_order(b.routes)); run.note("sent", sorted((c[1]["threadId"], c[1]["mode"], scrub(c[1]["clientRequestId"], run.home), scrub(c[1]["message"], run.home)) for c in t3.asked() if c[0] == "t3_thread_send")); run.note("times", sorted(tries.items())); b.inbox("instinct", 2); run.note("never asked of another's", [t for t in theirs.told if ids["apart", "t-ok"] in t[1]]); b.end()
+        # One that T3 Code has, but the relay does not know of, is not sent again.
+        b.way.refuse = lambda path: path.endswith("/ack")
+        id = asks("twice?", b.own, "t-ok"); subprocess.run([go, "inbox"], env=run.environ(**at(r.grokbot)), capture_output=True); replies(id, "once"); b.begin().ready(); b.did("t3_thread_send"); until("it to be kept", lambda: json.load(open(b.routes))["routes"][id].get("delivered_gen") == 1); time.sleep(.5); b.end()
+        b.way.refuse, b.way.told = lambda path: False, []; b.begin().ready(); until("the reply to be read", lambda: id in acked(b.way)); b.calls(); b.end()
+        # Whoever still waits takes its reply itself.
+        b.way.change = lambda method, path, body, status, v: (status, v); b.begin().ready(); id = asks("still here", b.own, "t-ok"); subprocess.run([go, "inbox"], env=run.environ(**at(r.grokbot)), capture_output=True); replies(id, "at once"); run("get", id, code=0, TINCAN_CONFIG=b.own, T3CODE_THREAD_ID="t-ok"); time.sleep(7); b.calls(); b.end()
+
+
+def over_https(run):
+    "The bridge with a T3 Code server on https, which curl talks to. No program's arguments show the sign-in."
+    d = tempfile.mkdtemp(); cert, key = d + "/cert.pem", d + "/key.pem"
+    open(d + "/cnf", "w").write("[req]\ndistinguished_name=n\nx509_extensions=v\nprompt=no\n[n]\nCN=localhost\n[v]\nsubjectAltName=DNS:localhost\nbasicConstraints=critical,CA:TRUE\n"); subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "2", "-config", d + "/cnf"], check=True, capture_output=True)
+    with Relay() as r, T3() as t3:
+        t3.url = t3.url.replace("127.0.0.1", "localhost")
+        # Go asks the system whom to trust on a Mac, so there its side goes without.
+        if not run.is_go or sys.platform != "darwin": c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(cert, key); t3.server.socket = c.wrap_socket(t3.server.socket, server_side=True, do_handshake_on_connect=False); t3.url = t3.url.replace("http:", "https:")
+        b = Bridge(run, r, t3); hidden = "hidden-" + os.urandom(8).hex(); signed_in(run, t3, token=hidden); shown, over = [], threading.Event(); trust = {"SSL_CERT_FILE": cert}
+        def look():
+            while not over.wait(.1): shown.append(subprocess.run(["ps", "-axww", "-o", "args"], capture_output=True, text=True, errors="replace").stdout)
+        looking = threading.Thread(target=look); looking.start()
+        try:
+            b.begins = "running"; b.begin(**trust).ready(); open(run.home + "/a.txt", "w").write("one"); t3.say["/up"] = (200, "", "text/plain"); t3.say["t3_attachment_prepare_upload"] = {"attachmentId": "up", "relativeUrl": "/up"}
+            id = b.ask("read this", "--attach", run.home + "/a.txt"); b.did("t3_thread_launch"); run.note("upload", [(c[4] == "Bearer " + hidden, c[5]) for c in t3.calls if c[1] == "/up"]); b.keeps(b.state, lambda d: d["asks"][id]); t3.say["t3_pending_request"] = lambda a: {"requestIds": ["q"], "questions": [{"question": "Which?"}]}
+            t3.tell("thread.needs_input", "e1", threadId="thr-1", requestId="q"); b.answered(id, "needs_input"); b.keeps(b.state, lambda d: d["asks"][id].get("pending_request_id")); run("answer", id, "this", code=0, **at(r.grokbot)); b.keeps(b.state, lambda d: d["asks"][id].get("answered_count")); b.thread("thr-1"); t3.tell("thread.run_settled", "e2", threadId="thr-1", outcome="completed"); b.answered(id); b.calls("t3_thread_read"); run("t3", "threads", code=0, **trust)
+            t3.say["/token"] = {"access_token": hidden + "-2", "expires_in": 2592000}; b.end(); signed_in(run, t3, token=hidden, expires_at=moment(.5), refresh_token=hidden + "-3", token_endpoint=t3.url + "/token", client_id="me"); b.begin(**trust).ready(); until("the renewal", lambda: "rotated" in b.said()); b.end()
+        finally: over.set(); looking.join()
+        assert len(shown) > 2, "the arguments were not looked at"
+        assert hidden not in "".join(shown), "a token is in a program's arguments"
+
+
+def proxied(run):
+    "A late reply for an agent whose relay is behind a proxy, which only Go goes through."
+    with Relay() as r, T3() as t3:
+        b = Bridge(run, r, t3); b.thread("t-ok"); way = Between(r.instinct); beside = run.t3 + "/other.json"
+        if not run.is_go: run.stand_in(run.home + "/bin/tincan-go", f"#!/bin/sh\necho \"$1\" >> '{run.home}/handed'\nexec '{go}' \"$@\"\n")
+        run.write(beside, {**json.load(open(run.config(beside, "http://relay.example.com", "instinct"))), "proxy": way.url}); older(way)
+        id = ident(run("ask", "grokbot", "far away", "--wait", "0s", code=0, TINCAN_CONFIG=beside, T3CODE_THREAD_ID="t-ok")); run("reply", id, "from afar", code=0, **at(r.grokbot)); b.begin().ready(); b.did("t3_thread_send"); b.keeps(b.routes, lambda d: d["routes"][id].get("inline_done")); run.log.pop(); run.note("routes", in_order(b.routes)); b.calls(); time.sleep(4); run.note("once", str(len(t3.asked()))); b.end()
+        assert run.is_go or set(open(run.home + "/handed").read().split()) == {"ask", "get"}, "the Go program was asked for something else"
+
+
+def renewing(run):
+    "The sign-in while the bridge runs: renewed once, taken from its file, and told of before it ends."
+    auth = run.t3 + "/t3-auth.json"
+    with Relay() as r, T3() as t3:
+        b = Bridge(run, r, t3); tokens = lambda: run.note("signed in as", sorted({c[4]["Authorization"] for c in t3.asked() if isinstance(c[4], dict)})); b.thread("idle"); logged = lambda text: until("a log of " + text, lambda: text in b.said())
+        end = dict(expires_at=moment(.51), refresh_token="secret-refresh", token_endpoint=t3.url + "/token", client_id="me", scope="a", token_source="oauth", issued_at=moment(-29)); t3.say["/token"] = {"access_token": "renewed-token", "refresh_token": "renewed-refresh", "expires_in": 2592000}
+        signed_in(run, t3, **end); b.begin("--notify-expiry", "grokbot").ready(); logged("rotated"); time.sleep(3.5); run.note("asked to renew", [(*c[:5], sorted(urllib.parse.parse_qsl(c[5]))) for c in t3.calls if c[1] == "/token"]); t3.asked(); b.answered(b.ask("status idle")); tokens(); saved(run, auth); b.end()
+        for said in ((400, {"error": "invalid_grant", "error_description": "secret-refresh secret-token"}, "application/json"), {"token_type": "x"}, (302, "", "text/plain", {"Location": "/else"}), "no"):
+            t3.say["/token"] = said; signed_in(run, t3, **end); run.write(b.state, {}); b.begin("--notify-expiry", " grokbot ").ready(); logged("attempt failed"); b.inbox("grokbot"); run.note("asked to renew", len([c for c in t3.calls if c[1] == "/token"])); b.answered(b.ask("status idle")); tokens(); b.keeps(b.state, lambda d: d.get("last_expiry_alert_date")); b.end()
+        # Told once a day, with the time that is left.
+        signed_in(run, t3, expires_at=moment(3.51)); b.begin("--notify-expiry", "grokbot").ready(); time.sleep(1); b.notes(); b.end()
+        for days in (3.51, -2, 6): signed_in(run, t3, expires_at=moment(days)); run.write(b.state, {}); b.begin("--notify-expiry", "grokbot").ready(); b.inbox("grokbot") if days < 5 else time.sleep(1); b.end()
+        signed_in(run, t3, expires_at=moment(1)); b.begin("--notify-expiry", "nobody").ready(); logged("failed to send"); b.end()
+        # A new sign-in in the file is used at once, and one that is no use is left alone.
+        signed_in(run, t3); b.begin().ready(); time.sleep(.5); signed_in(run, t3, token="another-token"); logged("reloaded"); t3.asked(); b.answered(b.ask("status idle")); tokens(); run.write(auth, "{"); logged("ignore unreadable"); signed_in(run, t3, origin="http://127.0.0.1:1", token="elsewhere"); logged("changed origin"); b.answered(b.ask("status idle")); tokens()
+        t3.held["pr.watch_wake"].put(["error", {"error": {"code": 3, "message": "three"}}]); logged("three"); b.end()
+        t3.say["events/stream"] = (401, "secret-token", "text/plain"); signed_in(run, t3); b.begin(); logged("rejected on pr.watch_wake"); [logged("rejected on " + k) for k in KINDS]; b.end()
+    assert not re.search("(secret|renewed|another)-(token|refresh)", str([x for x in run.log if x[0] == "serve"])), "a token is in the log"
+
+
 
 def played(case, binary):
     "What a case noted with one binary, and what went wrong."
@@ -456,19 +779,21 @@ def played(case, binary):
     try:
         case(run)
     except Exception as e:
+        for p in subprocess.run(["pgrep", "-f", run.binary], capture_output=True, text=True).stdout.split(): os.kill(int(p), signal.SIGKILL)
         return run.log, f"{binary} broke the case: {type(e).__name__}: {e}"
     return run.log, ""
 
 
 bad = 0
 only = sys.argv[4:]
-cases = [case for case in [routes_cli, routes_mcp, together, watching, looking, signing_in, approving, wiring, checking] if not only or case.__name__ in only]
+cases = [case for case in [routes_cli, routes_mcp, together, watching, looking, signing_in, approving, wiring, checking, starting, launching, steering, refusing, guests, guest_threads, telling, late, over_https, proxied, renewing] if not only or case.__name__ in only]
 # Each has a home and a relay of its own, so they need not wait for each other.
 with concurrent.futures.ThreadPoolExecutor(6) as pool: ran = [(case, [pool.submit(played, case, binary) for binary in (go, other)]) for case in cases]
 for case, runs in ran:
     if os.environ.get("T3_CONTRACT_SHOW"): print("\n".join(str(step) for step in runs[1].result()[0]))
     logs, broken = zip(*(r.result() for r in runs))
     broken = [why for why in broken if why]
+    if broken and os.environ.get("T3_CONTRACT_SHOW"): print("the last step was", logs[0][-1:])
     for why in broken:
         bad += 1
         print(f"FAIL {case.__name__}: {why[:1500]}")

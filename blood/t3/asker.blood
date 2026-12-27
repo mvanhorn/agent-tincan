@@ -23,7 +23,7 @@ struct Asker {
 fn beside(config: str, name: str) -> str { std.path.normalize("${tincan.parent_dir(config)}/$name") }
 
 /// `p` from the root, tidied by its text alone.
-fn whole_path(p: str) -> str needs { std.sys.Fs, std.sys.Env } {
+fn whole_path(p: str) -> str needs { std.sys.Fs } {
     if p == "" { return "" }
     std.path.normalize(if p.starts_with("/") { p.clone() } else { "${std.sys.Fs.resolve(".") ?? "/"}/$p" })
 }
@@ -32,7 +32,7 @@ fn whole_path(p: str) -> str needs { std.sys.Fs, std.sys.Env } {
 fn default_config() -> str needs { std.sys.Env } { "${tincan.env_or("HOME")}/.config/tincan/t3.json" }
 
 /// Whether the bridge uses the config at `path`, and not just a folder with it.
-fn is_bridged(path: str, agent: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+fn is_bridged(path: str, agent: str) -> bool needs { std.sys.Fs } {
     if agent == "t3" || agent == "t3-code" { return true }
     if path == "" { return false }
     let auth = load_auth(beside(path, AUTH_FILE)) catch { Trouble { .. } => return false }
@@ -64,15 +64,10 @@ fn asker(c: tincan.Config) -> Asker needs { std.sys.Env, std.sys.Fs } {
     Asker { thread, routes: routes_path(c.path, c.agent), agent: tincan.trim_space(c.agent), config: whole_path(c.path), bridged: is_bridged(c.path, c.agent) }
 }
 
-/// The start of an ask's text, on one line. Go counts bytes, so a character
-/// can be cut in two, and what is left of it reads as unknown.
+/// The start of an ask's text, on one line.
 fn snippet_of(body: str) -> str {
     let line = tincan.one_line(body)
-    if line.len() <= 120 { return line }
-    let at = line.floor_char_boundary(117)
-    let cut = line[0..at].clone()
-    for _ in at..117 { cut.push("\u{FFFD}") }
-    "$cut..."
+    if line.len() <= 120 { line } else { "${cut_bytes(line, 117)}..." }
 }
 
 /// Files an ask's state as its thread has just seen it: one still open waits

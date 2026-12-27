@@ -9,9 +9,8 @@ const BEAT_MS: u64 = 15_000
 
 /// What T3 Code says on a stream.
 enum Said {
-    /// It listens for the events from `cursor` on. `cut` when some before that
-    /// are no longer to be had.
-    Active { cursor: str, cut: bool },
+    /// It sends the events from `cursor` on.
+    Active { cursor: str },
     Event { event: std.json.Value },
     Beat { cursor: str },
 }
@@ -134,7 +133,7 @@ fn notified(text: str) -> Option<Said> fails { Trouble } {
         if method == "notifications/events/$kind" && (v.get_view("params") is .None || !p.is_object() && !p.is_null()) { fail plain("decode events/$kind: it is not valid JSON") }
     }
     match method {
-        "notifications/events/active" => .Some(.Active { cursor: tincan.field(p, "cursor"), cut: tincan.flag(p, "truncated") }),
+        "notifications/events/active" => .Some(.Active { cursor: tincan.field(p, "cursor") }),
         "notifications/events/event" => .Some(.Event { event: p }),
         "notifications/events/heartbeat" => .Some(.Beat { cursor: tincan.field(p, "cursor") }),
         "notifications/events/error" => fail told_error(p) ?? plain("T3 event stream reported an error"),

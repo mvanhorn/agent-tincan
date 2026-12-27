@@ -99,7 +99,7 @@ fn output_of(program: str, args: Vec<str>, more: Vec<(str, str)>, limit_ms: u64)
 }
 
 /// A code to pair a browser with, from a T3 Code on this machine, or "".
-fn pairing_code() -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+fn pairing_code() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let make = ["auth", "pairing", "create"]
     let tries: Vec<(str, Vec<str>, Vec<(str, str)>)> = []
     let node = tincan.trim_space(tincan.env_or("T3_ACP_MCP_NODE"))
@@ -127,7 +127,7 @@ fn is_file(path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// The code in what T3 Code printed, with when it ends.
-fn code_in(out: str) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+fn code_in(out: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let code = ""
     let ends = ""
     let lone = ""

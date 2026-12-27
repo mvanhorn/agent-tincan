@@ -88,7 +88,7 @@ fn config_agent(path: str) -> str needs { std.sys.Fs } {
     tincan.field(v, "agent")
 }
 
-fn for_bridge(path: str, agent: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+fn for_bridge(path: str, agent: str) -> bool needs { std.sys.Fs } {
     let base = low(tincan.base_name(path))
     low(tincan.trim_space(agent)).starts_with("t3") || base == "t3.json" || base.starts_with("t3-") || is_bridged(path, agent)
 }

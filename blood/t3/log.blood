@@ -1,0 +1,27 @@
+namespace tincan.t3
+
+/// Writes `text` to the log of the service: every line with the time in front,
+/// to the millisecond and with the zone, unless systemd's journal puts one
+/// there itself.
+fn log(text: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let head = if to_journal() { "" } else { "${log_time(std.sys.Clock.wall().ns)} " }
+    std.sys.Stdio.eprintln("$head${tincan.trim_space(text).replace("\n", "\n$head")}")
+}
+
+fn log_time(ns: i64) -> str needs { std.sys.Clock } {
+    let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns }) catch { std.sys.IoError { .. } => 0 }
+    let t = std.time.utc(std.time.Timestamp { ns: ns + offset * tincan.SECOND })
+    let ms = t.time.nano.to_i64() / 1_000_000
+    let away = if offset < 0 { 0 - offset } else { offset }
+    let zone = if offset == 0 { "Z" } else { "${if offset < 0 { "-" } else { "+" }}${tincan.two(away / 3600)}:${tincan.two(away / 60 % 60)}" }
+    "${std.time.format_date(t.date)}T${tincan.two(t.time.hour.to_i64())}:${tincan.two(t.time.minute.to_i64())}:${tincan.two(t.time.second.to_i64())}.${if ms < 100 { "0" } else { "" }}${tincan.two(ms)}$zone"
+}
+
+/// Whether what is written to standard error goes to the journal, which
+/// systemd names in the environment.
+fn to_journal() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let named = tincan.env_or("JOURNAL_STREAM")
+    if named == "" { return false }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/dev/fd/2")) catch { std.sys.IoError { .. } => return false }
+    named == "${st.dev}:${st.inode}"
+}
