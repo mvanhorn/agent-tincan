@@ -106,7 +106,10 @@ fn relay_check(path: str) -> Check needs { tincan.Main } fails { Trouble } {
     if relay == "" { return check("relay", "fail", "not joined in $path", "On an admin device run `tincan invite t3 --kind t3-code`, then `TINCAN_CONFIG=$path tincan join <code> --relay <relay url>`.") }
     let c = tincan.new_caller(relay_config(path)?, "", "", 0)
     let agent = c.config.agent.clone()
-    let why = match try tincan.relay_call(c, "GET", "/v1/agents", "", LOOK_MS) {
+    let got = try tincan.relay_call(c, "GET", "/v1/agents", "", LOOK_MS)
+    // It may only have moved.
+    if got is .Err(.Unsent) { tincan.find_relay(c); got = try tincan.relay_call(c, "GET", "/v1/agents", "", LOOK_MS) }
+    let why = match got {
         .Ok(_) => "",
         .Err(e) => tincan.call_error_text(e),
     }

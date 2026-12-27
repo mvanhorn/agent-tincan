@@ -25,6 +25,9 @@ def scrub(s, home):
     # Only Go says what its JSON library stumbled on.
     s = re.sub(r"unexpected end of JSON input|invalid character '.+?' (looking for beginning of|after|in) [a-z :]+( ?\(expecting '.'\))?", "it is not valid JSON", s)
     s = re.sub(r'json: cannot unmarshal[^\n]*?(?=",?\n|\n|$)', "it is not valid JSON", s)
+    # Only Go says that there is no tailnet to look for a relay in, and each
+    # saves the address of one that moved in a config of its own choice.
+    s = re.sub(r"[^\n]*(did not answer; no local tailnet netmap to search|tincan: the relay moved from [^\n]*)\n", "", s)
     s = re.sub(r'(unreachable as \S+: )(Get .*?connection refused|the relay cannot be reached)', r"\1no way there", s)
     s = re.sub(r"\b([A-Z2-7]{26}|[0-9a-f]{32})\b", "<key>", s)
     s = re.sub(r"\b(REPLY|TASK) [A-Z2-7]{16}\b", r"\1 <mark>", s)
@@ -435,6 +438,9 @@ def checking(run):
         good = {"_meta": {"io.modelcontextprotocol/serverInfo": {"name": "T3 <Code>", "version": "0.1"}}, "events": [{"name": n} for n in ("thread.run_settled", "thread.needs_input", "thread.input_resolved", "pr.watch_wake", "more")]}
         t3.say.update({"events/list": good, "events/stream": [["active", {"cursor": "c"}]], "orchestrator_capabilities": {"runtimeMode": "full-access"}})
         for config in ("{", {"relay": ""}, {"relay": r.muse + "/", "agent": "muse"}, {"relay": r.muse, "agent": "nobody"}, {"relay": "http://127.0.0.1:1", "agent": "muse"}): run.write(own, config); look()
+        # One that has moved is found again by the key it had.
+        run.write(own, {"relay": r.muse, "agent": "muse"}); subprocess.run([go, "agents"], env=run.environ(TINCAN_CONFIG=own), capture_output=True); known = json.load(open(own)); assert known["relay_key"]
+        for urls in ([r.muse], []): run.write(own, {**known, "relay": "http://127.0.0.1:1", "relay_urls": urls}); look(); run.note("relay", re.sub(r":\d+", "", json.load(open(own))["relay"]))
         look(TINCAN_RELAY=r.muse); run.config(own, r.muse, "muse")
         signed_in(run, t3, expires_at=moment(10), refresh_token="r", token_source="oauth", runtime_mode_ceiling="full-access"); look(); run.note("asked", [(c[0], c[1]) for c in t3.asked()])
         for more in ({"expires_at": moment(2)}, {"expires_at": moment(-1)}, {"expires_at": moment(-1)[:-1] + ".25+02:00"}, {"origin": ""}, {"origin": "http://127.0.0.1:1"}, {"token": ""}): signed_in(run, t3, **more); look()
