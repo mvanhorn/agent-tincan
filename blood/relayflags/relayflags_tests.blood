@@ -1,0 +1,27 @@
+namespace tincan.relayflags
+
+test "the relay gets its settings, and its service runs with the same ones" {
+    provide { std.sys.Env.Test, std.sys.Fs.Empty } {
+        std.sys.Env.Test.set("HOME", "/h")
+        // Zones are UTC, as this stand-in has no zone files.
+        let s = parse(["--task-zone=UTC"], false)?.settings()?
+        assert s.port == 80 && s.hostname == "tincan-relay" && s.wake_grace == 10 * tincan.MINUTE && s.admins.len() == 0 && !s.upgrade_exit && s.file_all_asks == "auto"
+        assert s.state_dir == "/h/Library/Application Support/tincan-relay" || s.state_dir == "/h/.config/tincan-relay"
+        let g = parse(["--task-zone=UTC", "--admin", "a,\"b,c\"", "--admin=d", "--upgrade-exit", "--notes-ttl", "1.5h", "--port=0x10"], true)?
+        let args = g.service_args()?
+        assert args == ["--admin=a", "--admin=\"b,c\"", "--admin=d", "--notes-ttl=1h30m0s", "--port=16", "--task-zone=UTC", "--upgrade-exit=true"]
+        let again = parse(args, false)?.settings()?
+        assert again.admins == ["a", "b,c", "d"] && again.port == 16 && again.notes_ttl == 90 * tincan.MINUTE && again.upgrade_exit && again.task_zone == "UTC"
+    }
+}
+
+test "the flags of install are no flags of the relay" {
+    provide { std.sys.Env.Test, std.sys.Fs.Empty } {
+        let got = try { parse(["--binary=/x"], false)? }
+        assert got is .Err(Bad { message: "unknown flag: --binary" })
+        let g = parse(["--binary=/x", "--self-upgrade"], true)?
+        assert g.text("binary") == "/x" && g.is_set("self-upgrade") && g.service_args()?.len() == 0
+        g.set("dist", "/d")?
+        assert g.service_args()? == ["--dist=/d"]
+    }
+}

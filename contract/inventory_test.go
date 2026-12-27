@@ -169,9 +169,10 @@ func TestSuites(t *testing.T) {
 	files = append(files, glob(t, "*/*_contract.py")...)
 	for _, path := range files {
 		suite := strings.TrimSuffix(filepath.ToSlash(path), "_contract.py")
-		// run.sh runs upgrade with programs of its own, and
-		// `make sqlite-contract` runs sqlite, which compares no commands.
-		if suite == "upgrade" || suite == "sqlite" {
+		// run.sh runs upgrade with programs of its own. `make sqlite-contract`
+		// runs sqlite and `make shared-contract` runs shared: they compare
+		// parts of the program, not its commands.
+		if suite == "upgrade" || suite == "sqlite" || suite == "shared" {
 			continue
 		}
 		whole, listed := owner[suite], parts[suite]

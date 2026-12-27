@@ -1,0 +1,123 @@
+namespace driver
+
+fn policy(mut state: State, job: std.json.Value) -> str needs { Needs } {
+    let path = tincan.field(job, "path")
+    let to = tincan.field(job, "to")
+    match tincan.field(job, "do") {
+        "swap" => {
+            let _ = try std.sys.Fs.remove(path)
+            let from = tincan.field(job, "from")
+            if from != "" { let _ = try std.sys.Fs.rename(from, path) }
+            "{}"
+        },
+        "load" => {
+            let loaded = try { tincan.policy.load(path)? }
+            match loaded {
+                .Ok(a) => { state.approval = a; "{\"problem\":\"\"}" }
+                .Err(e) => { state.approval = tincan.policy.no_file(); "{\"problem\":${js(e.message)}}" }
+            }
+        },
+        "inspect" => {
+            let seen = try { tincan.policy.inspect(path)? }
+            match seen {
+                .Err(e) => "{\"problem\":${js(e.message)},\"missing\":${e.missing}}"
+                .Ok(got) => {
+                    let gate = ""
+                    let targets: Vec<str> = []
+                    for g in got.rules.gates { targets.push(g.target.clone()) }
+                    targets.sort()
+                    for t in targets { if got.rules.find(t) is .Some(rule) {
+                        let kind = match rule.kind { .All => "all", .From => "from", .Unless => "unless" }
+                        gate.push("${if gate == "" { "" } else { "," }}${js(t)}:[${js(kind)},${std.json.encode(rule.names)},${js(rule.describe())}]")
+                    } }
+                    "{\"problem\":\"\",\"gate\":{$gate},\"notify\":${js(got.rules.notify)},\"ttl\":${got.rules.hold_ttl},\"text\":${js(got.rules.hold_ttl_text)},\"mode\":${js(got.mode_warning)}}"
+                }
+            }
+        },
+        "held" => {
+            let d = tincan.policy.held(mut state.approval, to, tincan.field(job, "from"), strs(job, "chain"), strs(job, "contributors"))
+            if d.held { "{\"held\":true,\"problem\":${js(d.problem)},\"ttl\":${d.hold_ttl},\"notify\":${js(d.notify)}}" } else { "{\"held\":false,\"problem\":${js(d.problem)}}" }
+        },
+        "gated" => { let g = tincan.policy.gated(mut state.approval, to); "{\"gated\":${g.gated},\"problem\":${js(g.problem)}}" },
+        "notify" => "{\"notify\":${js(tincan.policy.notify_destination(mut state.approval))}}",
+        "set" => {
+            let done = try { tincan.policy.set_notify_destination(mut state.approval, to)? }
+            let problem = if done is .Err(e) { e.message.clone() } else { "" }
+            let text = match (try std.sys.Fs.read(path)) { .Ok(raw) => std.enc.hex_str(raw), .Err(_) => "" }
+            let mode: u32 = match (try std.sys.Fs.stat(path)) { .Ok(s) => s.mode.to_u32() % 512, .Err(_) => 0 }
+            "{\"problem\":${js(problem)},\"file\":${js(text)},\"mode\":$mode}"
+        },
+        _ => "{\"error\":\"no such job\"}"
+    }
+}
+
+/// The store's answers, as the Go program's store gave them for the same job.
+struct Known { v: std.json.Value }
+
+service Told { fn known() -> std.json.Value }
+
+layer Told.Of(v: std.json.Value): Told { fn known() -> std.json.Value { v.clone() } }
+
+layer Answers: tincan.policy.Lookups needs { Told } {
+    fn agent(name: str) -> tincan.policy.Agent fails { tincan.policy.LookupFailed } {
+        let a = tincan.node(tincan.node(Told.known(), "agents"), name)
+        if tincan.flag(a, "down") { fail tincan.policy.LookupFailed { message: "the store is down" } }
+        tincan.policy.Agent { kind: tincan.field(a, "kind"), guest: tincan.flag(a, "guest"), no_hold: tincan.flag(a, "no_hold") }
+    }
+    fn open_claim(_agent: str) -> Option<tincan.policy.Ask> fails { tincan.policy.LookupFailed } { maybe_ask(tincan.node(Told.known(), "claim")) }
+    fn open_claim_for(_agent: str, _session: str) -> Option<tincan.policy.Ask> fails { tincan.policy.LookupFailed } { maybe_ask(tincan.node(Told.known(), "claim_for")) }
+    fn request(id: str) -> Option<tincan.policy.Stored> fails { tincan.policy.LookupFailed } {
+        let v = tincan.node(tincan.node(Told.known(), "requests"), id)
+        if v.is_null() { .None } else { .Some(tincan.policy.Stored { ask: ask_of(v), status: tincan.field(v, "status") }) }
+    }
+    fn open_guest_claims(_agent: str) -> tincan.policy.GuestClaims fails { tincan.policy.LookupFailed } { let v = Told.known(); tincan.policy.GuestClaims { marked: tincan.num(v, "marked"), unapproved: tincan.num(v, "unapproved") } }
+    fn open_ask_names(_agent: str) -> Vec<str> fails { tincan.policy.LookupFailed } { strs(Told.known(), "names") }
+}
+
+fn maybe_ask(v: std.json.Value) -> Option<tincan.policy.Ask> { if v.is_null() { .None } else { .Some(ask_of(v)) } }
+
+fn ask_of(v: std.json.Value) -> tincan.policy.Ask {
+    tincan.policy.Ask {
+        id: tincan.field(v, "id"), from: tincan.field(v, "from"), to: tincan.field(v, "to"), kind: tincan.field(v, "kind"), body: tincan.field(v, "body"),
+        urgent: tincan.flag(v, "urgent"), parent_id: tincan.field(v, "parent_id"), trace_id: tincan.field(v, "trace_id"), hop: tincan.num(v, "hop"),
+        chain: strs(v, "chain"), contributors: strs(v, "contributors"), created_at: tincan.num(v, "created_at"), from_session: tincan.field(v, "from_session"),
+        no_parent: tincan.flag(v, "no_parent"), follow_of: tincan.field(v, "follow_of"), from_guest: tincan.flag(v, "from_guest"),
+        guest_approved: tincan.flag(v, "guest_approved"), approved: tincan.flag(v, "approved"), held: tincan.flag(v, "held"), hold_ttl: tincan.num(v, "hold_ttl"),
+        notify: tincan.field(v, "notify"), room_post_id: tincan.num(v, "room_post_id"), task_id: tincan.num(v, "task_id"), task_room_scope: tincan.num(v, "task_room_scope"),
+        task_context_parent_id: tincan.field(v, "task_context_parent_id"), task_filing_charged: tincan.flag(v, "task_filing_charged"),
+        skip_task_recovery: tincan.flag(v, "skip_task_recovery"), recovery_source: tincan.field(v, "recovery_source"),
+    }
+}
+
+fn ask_json(a: tincan.policy.Ask) -> str {
+    let hold = if a.held { ",\"hold_ttl\":${a.hold_ttl},\"notify\":${js(a.notify)}" } else { "" }
+    "{\"id\":${js(a.id)},\"from\":${js(a.from)},\"to\":${js(a.to)},\"kind\":${js(a.kind)},\"body\":${js(a.body)},\"urgent\":${a.urgent},\"parent_id\":${js(a.parent_id)},\"trace_id\":${js(a.trace_id)},\"hop\":${a.hop},\"chain\":${std.json.encode(a.chain)},\"contributors\":${std.json.encode(a.contributors)},\"created_at\":${a.created_at},\"from_session\":${js(a.from_session)},\"no_parent\":${a.no_parent},\"follow_of\":${js(a.follow_of)},\"from_guest\":${a.from_guest},\"guest_approved\":${a.guest_approved},\"approved\":${a.approved},\"held\":${a.held}$hold,\"room_post_id\":${a.room_post_id},\"task_id\":${a.task_id},\"task_room_scope\":${a.task_room_scope},\"task_context_parent_id\":${js(a.task_context_parent_id)},\"task_filing_charged\":${a.task_filing_charged},\"skip_task_recovery\":${a.skip_task_recovery},\"recovery_source\":${js(a.recovery_source)}}"
+}
+
+fn rules(mut state: State, job: std.json.Value) -> str needs { Needs } {
+    let now = tincan.num(job, "now")
+    let doing = tincan.field(job, "do")
+    if doing == "start" {
+        let path = tincan.field(job, "path")
+        let approval = if path == "" { tincan.policy.no_file() } else { tincan.policy.load(path) catch { _ => tincan.policy.no_file() } }
+        state.policy = tincan.policy.new(approval, tincan.num(job, "urgent_per_hour"))
+        return "{}"
+    }
+    let ask = ask_of(tincan.node(job, "ask"))
+    let to = tincan.field(job, "to")
+    provide { Told.Of(tincan.node(job, "known")), Answers } {
+        let done = try {
+            match doing {
+                "prepare" => tincan.policy.prepare(mut state.policy, mut ask, now)?
+                "answer" => tincan.policy.check_answer(mut state.policy, mut ask)?
+                "move" => tincan.policy.check_move(mut state.policy, ask, to)?
+                "charge" => tincan.policy.charge(mut state.policy, to, now)?
+                _ => tincan.policy.refund(mut state.policy, ask)
+            }
+        }
+        match done {
+            .Err(e) => "{\"status\":${e.status},\"problem\":${js(e.message)}}"
+            .Ok(_) => "{\"ask\":${ask_json(ask)}}"
+        }
+    }
+}

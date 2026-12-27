@@ -1,0 +1,282 @@
+/// The owner's approval rules (approval.json), and the checks the relay makes
+/// before it takes a request: chains, rates and holds.
+namespace tincan.policy
+
+/// How long a held request waits when approval.json sets no hold_ttl, or there
+/// is no file: two hours, in nanoseconds.
+pub const DEFAULT_HOLD_TTL: i64 = 7_200_000_000_000
+
+const MAX_BYTES: u64 = 1_048_576
+
+/// `All` is {"from": "*"}, `From` {"from": [...]} and `Unless` {"unless": [...]}.
+@derive(std.Eq, Copy)
+pub enum RuleKind { All, From, Unless }
+
+/// The rule for asks to one agent.
+@derive(std.Eq)
+pub struct Rule { pub kind: RuleKind, pub names: Vec<str> }
+
+pub struct Gate { pub target: str, pub rule: Rule }
+
+/// What a valid approval.json says. `hold_ttl` is in nanoseconds and
+/// `hold_ttl_text` as the file has it.
+pub struct Rules { pub gates: Vec<Gate>, pub notify: str, pub hold_ttl: i64, pub hold_ttl_text: str }
+
+/// Why a policy cannot be used, in Go's words. `missing` when there is no file.
+pub struct Invalid { pub message: str, pub missing: bool = false }
+
+/// `rule` in plain words.
+pub fn Rule.describe(rule: Rule) -> str {
+    let names = std.text.join(rule.names, ", ")
+    match rule.kind {
+        .All => "hold all asks (from: \"*\")",
+        .From => if rule.names.len() == 0 { "hold no asks (from: [])" } else { "hold asks involving $names (sender, chain, contributors, or sender's open asks)" },
+        .Unless => if rule.names.len() == 0 { "hold all asks (unless: [])" } else { "hold all asks unless every involved agent is in [$names]" },
+    }
+}
+
+/// The rule for asks to `target`, when there is one.
+pub fn Rules.find(rules: Rules, target: str) -> Option<Rule> {
+    for g in rules.gates { if g.target == target { return .Some(Rule { kind: g.rule.kind, names: g.rule.names.clone() }) } }
+    .None
+}
+
+fn valid_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 32 || name.byte(0) == '-' { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+    }
+    true
+}
+
+fn invalid(message: str) -> Invalid { Invalid { message: message.clone() } }
+
+/// The strings of an array, or `.None` when it is not an array of strings.
+fn texts(node: Node) -> Option<Vec<str>> {
+    if !(node.shape is .Array) { return .None }
+    let out: Vec<str> = []
+    for item in node.items {
+        if !(item.shape is .Text) { return .None }
+        out.push(item.text.clone())
+    }
+    .Some(out)
+}
+
+/// Where a rule's fields stand among its values.
+struct RuleAt { target: str, from: Option<u64>, unless: Option<u64> }
+
+/// Reads the bytes of an approval.json. Anything but one object with known
+/// fields and valid rules fails, so that no mistake is read as "allow".
+pub fn parse(raw: [u8]) -> Rules fails { Invalid } {
+    let at: u64 = 0
+    let top = read_node(raw, mut at, 0) catch { Bad => fail invalid("invalid approval.json: duplicate key, null, or malformed JSON") }
+    let rules = Rules { gates: [], notify: "", hold_ttl: DEFAULT_HOLD_TTL, hold_ttl_text: "" }
+    let places: Vec<RuleAt> = []
+    let gate: u64 = top.items.len()
+    if !(top.shape is .Object) { fail invalid("invalid approval.json") }
+    for i in 0..top.keys.len() {
+        match folded(top.keys[i]) {
+            "gate" => {
+                if !(top.items[i].shape is .Object) { fail invalid("invalid approval.json") }
+                gate = i
+            },
+            "notify" => { if !(top.items[i].shape is .Text) { fail invalid("invalid approval.json") }; rules.notify = top.items[i].text.clone() },
+            "hold_ttl" => { if !(top.items[i].shape is .Text) { fail invalid("invalid approval.json") }; rules.hold_ttl_text = top.items[i].text.clone() },
+            _ => fail invalid("invalid approval.json"),
+        }
+    }
+    if gate < top.items.len() {
+        for i in 0..top.items[gate].keys.len() {
+            let place = RuleAt { target: top.items[gate].keys[i].clone(), from: .None, unless: .None }
+            if !(top.items[gate].items[i].shape is .Object) { fail invalid("invalid approval.json") }
+            for j in 0..top.items[gate].items[i].keys.len() {
+                match folded(top.items[gate].items[i].keys[j]) {
+                    "from" => place.from = .Some(j),
+                    "unless" => { if texts(top.items[gate].items[i].items[j]) is .None { fail invalid("invalid approval.json") }; place.unless = .Some(j) },
+                    _ => fail invalid("invalid approval.json"),
+                }
+            }
+            places.push(place)
+        }
+    }
+    spaces(raw, mut at)
+    if at < raw.len() { fail invalid("approval.json must contain one object") }
+    if rules.hold_ttl_text != "" {
+        let ttl = tincan.go_duration(rules.hold_ttl_text) ?? 0
+        if ttl < 1_000_000 { fail invalid("hold_ttl must be a positive duration of at least 1ms") }
+        rules.hold_ttl = ttl
+    }
+    if rules.notify != "" && !valid_name(rules.notify) { fail invalid("invalid approval notify agent") }
+    for i in 0..places.len() {
+        if !valid_name(places[i].target) { fail invalid("invalid approval target") }
+        let rule = Rule { kind: .All, names: [] }
+        match (places[i].from, places[i].unless) {
+            (.Some(j), .None) => {
+                if !(top.items[gate].items[i].items[j].shape is .Text && top.items[gate].items[i].items[j].text == "*") {
+                    let .Some(names) = texts(top.items[gate].items[i].items[j]) else { fail invalid("from must be '*' or an array of agent names") }
+                    rule = Rule { kind: .From, names }
+                }
+            },
+            (.None, .Some(j)) => rule = Rule { kind: .Unless, names: texts(top.items[gate].items[i].items[j]) ?? [] },
+            _ => fail invalid("approval rule requires exactly one of from or unless"),
+        }
+        for name in rule.names { if !valid_name(name) { fail invalid("invalid approval agent name") } }
+        rules.gates.push(Gate { target: places[i].target.clone(), rule })
+    }
+    rules
+}
+
+struct Read { raw: std.bytes.Bytes, mode: u32 }
+
+/// The file's bytes and permission bits. It is read on every check: an edit in
+/// place that keeps the size and the time must still take effect.
+fn read_file(path: str, strict: bool) -> Read needs { std.sys.Fs } fails { Invalid } {
+    let entry = std.sys.Fs.stat(path) catch { e => {
+        if e.kind is .NotFound { fail Invalid { message: "lstat $path: no such file or directory", missing: true } }
+        fail Invalid { message: "read approval policy: lstat $path: ${tincan.os_reason(e)}" }
+    } }
+    if !(entry.kind is .File) { fail invalid("approval.json must be a regular file") }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { e => fail Invalid { message: "read approval policy: open $path: ${tincan.os_reason(e)}" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = Read { raw: std.bytes.Bytes.new(), mode: 0 }
+    try {
+        let info = std.sys.Fs.stat_fd(fd)?
+        out.mode = info.mode.to_u32() % 512
+        if !(info.kind is .File) || strict && out.mode % 64 != 0 { fail invalid("approval.json must be a regular file with mode 0600") }
+        while out.raw.len() <= MAX_BYTES && std.sys.Fs.read_some(fd, mut out.raw)? > 0 {}
+    } catch { std.sys.IoError { kind, path: p } => fail Invalid { message: "read $path: ${tincan.os_reason(std.sys.IoError { kind, path: p })}" }, Invalid { message, missing } => fail Invalid { message, missing } }
+    if out.raw.len() > MAX_BYTES { fail invalid("approval.json too large") }
+    out
+}
+
+/// A policy file read once, for showing and checking it.
+pub struct Inspected { pub rules: Rules, pub mode_warning: str }
+
+/// Reads and checks the file at `path` with the relay's parser. Unlike the
+/// relay it takes a file others may read, and says so in `mode_warning`.
+pub fn inspect(path: str) -> Inspected needs { std.sys.Fs } fails { Invalid } {
+    let r = read_file(path, false)?
+    let rules = parse(r.raw)?
+    let warning = ""
+    if r.mode % 64 != 0 {
+        warning = "$path has mode 0${r.mode / 64}${r.mode / 8 % 8}${r.mode % 8}; the relay requires mode 0600 (run chmod 600 $path)"
+    }
+    Inspected { rules, mode_warning: warning }
+}
+
+/// The relay's policy: the last valid rules, and whether the file was there at
+/// the last look. It is read again for every decision.
+pub struct Approval { path: str, good: Option<Rules>, missing: bool }
+
+/// The relay's policy at `path`, which it must be able to use. A missing file
+/// holds nothing by rule.
+pub fn load(path: str) -> Approval needs { std.sys.Fs } fails { Invalid } {
+    let a = Approval { path: path.clone(), good: .None, missing: false }
+    reload(mut a)?
+    a
+}
+
+/// No policy file at all: the holds that depend on an agent's kind remain.
+pub fn no_file() -> Approval { Approval { path: "", good: .None, missing: true } }
+
+/// Reads the file again and gives its bytes, none when it is missing. A failure
+/// leaves the last valid rules.
+fn reload(mut a: Approval) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Invalid } {
+    if a.path == "" { return .None }
+    let r = read_file(a.path, true) catch { Invalid { message, missing } => {
+        if missing { a.missing = true; return .None }
+        fail Invalid { message }
+    } }
+    let rules = parse(r.raw)?
+    a.good = .Some(rules)
+    a.missing = false
+    .Some(r.raw)
+}
+
+/// Whether an ask waits for the owner. `problem` is why the policy could not be
+/// read, or empty: a request that is not held must then be refused, not sent.
+/// `hold_ttl` and `notify` go with a hold.
+pub struct Decision { pub held: bool, pub problem: str, pub hold_ttl: i64, pub notify: str }
+
+/// Decides an ask to `to` by its sender, its chain and the other agents whose
+/// text it carries. While the file cannot be used, every agent the last valid
+/// rules name is held.
+pub fn held(mut a: Approval, to: str, from: str, chain: Vec<str>, contributors: Vec<str>) -> Decision needs { std.sys.Fs } {
+    let problem = refresh(mut a)
+    let out = Decision { held: false, problem: problem.clone(), hold_ttl: 0, notify: "" }
+    let .Some(good) = a.good else { return out }
+    if problem == "" && a.missing { return out }
+    let .Some(rule) = good.find(to) else { out.problem = ""; return out }
+    out.hold_ttl = good.hold_ttl
+    out.notify = good.notify.clone()
+    if problem != "" || rule.kind == .All { out.held = true; return out }
+    let listed = Set.new<str>()
+    for name in rule.names { listed.insert(name.clone()) }
+    let apart = rule.kind == .Unless
+    out.held = listed.contains(from) != apart
+    for name in chain { if listed.contains(name) != apart { out.held = true } }
+    for name in contributors { if listed.contains(name) != apart { out.held = true } }
+    out
+}
+
+/// Reads the file again: why it cannot be used, or nothing.
+fn refresh(mut a: Approval) -> str needs { std.sys.Fs } {
+    let done = try { let _ = reload(mut a)? }
+    match done { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+/// Whether some asks to `target` may be held by the file, which keeps it out of
+/// rooms. When nothing valid was ever read, every target is.
+pub struct Gated { pub gated: bool, pub problem: str }
+
+pub fn gated(mut a: Approval, target: str) -> Gated needs { std.sys.Fs } {
+    let problem = refresh(mut a)
+    let .Some(good) = a.good else { return Gated { gated: problem != "", problem } }
+    if problem == "" && a.missing { return Gated { gated: false, problem: "" } }
+    Gated { gated: good.find(target) is .Some(_), problem: "" }
+}
+
+/// What a hold that no rule asks for uses: the file's hold_ttl and notify, or
+/// two hours and nobody. `entry` says that the rules last read name the target.
+struct Defaults { entry: bool, hold_ttl: i64, notify: str }
+
+fn defaults(a: Approval, target: str) -> Defaults {
+    if !a.missing { if a.good is .Some(good) { return Defaults { entry: good.find(target) is .Some(_), hold_ttl: good.hold_ttl, notify: good.notify.clone() } } }
+    Defaults { entry: false, hold_ttl: DEFAULT_HOLD_TTL, notify: "" }
+}
+
+/// The agent told about held asks, or nothing. A file that cannot be used names
+/// nobody, so no notice goes to an old destination.
+pub fn notify_destination(mut a: Approval) -> str needs { std.sys.Fs } {
+    if refresh(mut a) != "" || a.missing { return "" }
+    if a.good is .Some(good) { good.notify.clone() } else { "" }
+}
+
+/// Writes `name` into the file as the agent to tell, or takes it out when empty.
+/// The other fields stay as they are.
+pub fn set_notify_destination(mut a: Approval, name: str) needs { std.sys.Fs, std.os.Libc } fails { Invalid } {
+    if a.path == "" { fail invalid("approval policy updates are unavailable on this relay") }
+    if name != "" && !valid_name(name) { fail invalid("invalid approval notify agent") }
+    let was = reload(mut a) catch { Invalid { message, .. } => fail Invalid { message: "cannot update approval.json: $message" } }
+    // Go writes the members sorted by their names.
+    let fields: Vec<(str, str)> = []
+    if was is .Some(raw) {
+        let at: u64 = 0
+        let top = read_node(raw, mut at, 0) catch { Bad => fail invalid("invalid approval.json") }
+        for i in 0..top.keys.len() {
+            if folded(top.keys[i]) == "notify" { continue }
+            let value = std.bytes.Bytes.new()
+            compact(raw.view_of()[top.items[i].from..top.items[i].to], mut value)
+            fields.push((top.keys[i].clone(), value.to_str() ?? ""))
+        }
+    } else { fields.push(("gate", "{}")) }
+    if name != "" { fields.push(("notify", "\"$name\"")) }
+    fields.sort_by { x, y => std.text.cmp(x.0, y.0) }
+    let out = std.bytes.Bytes.new()
+    for (k, v) in fields { out.push_str("${if out.len() == 0 { "{" } else { "," }}${std.json.encode(k)}:$v") }
+    out.push_str(if out.len() == 0 { "{}" } else { "}" })
+    if out.len() > MAX_BYTES { fail invalid("updated approval.json would be too large") }
+    tincan.replace_file(a.path, out, 384) catch { e => fail Invalid { message: "save approval.json: ${tincan.os_reason(e)}" } }
+    let _ = reload(mut a)?
+}

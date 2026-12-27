@@ -1,0 +1,65 @@
+namespace driver
+
+fn request(job: std.json.Value) -> str needs { Needs } {
+    let headers: Vec<(str, str)> = []
+    let flat = strs(job, "headers")
+    for i in 0..flat.len() / 2 { headers.push((flat[2 * i].clone(), flat[2 * i + 1].clone())) }
+    let route: tincan.curl.Route = match tincan.field(job, "route") { "public" => .Public, "tailnet" => .Tailnet, _ => .Usual }
+    let r = tincan.curl.Request { method: tincan.field(job, "method"), url: tincan.field(job, "url"), headers, body: std.text.from_hex(tincan.field(job, "body")) ?? [], route, timeout_ms: tincan.node(job, "timeout").as_u64() ?? 20_000 }
+    if !has_names(job) { return asked(job, r) }
+    // The answers of a name server that the job makes up.
+    provide { std.sys.Dns.Memory } {
+        let names = tincan.node(job, "dns")
+        if names is .Object { keys, .. } { for i in 0..keys.len() { std.sys.DnsTable.set(keys[i], strs(names, keys[i])) } }
+        asked(job, r)
+    }
+}
+
+fn has_names(job: std.json.Value) -> bool { tincan.node(job, "dns").is_object() }
+
+fn asked(job: std.json.Value, r: tincan.curl.Request) -> str needs { Needs } {
+    let got = try {
+        if tincan.field(job, "do") == "stream" { streamed(r)? } else {
+            let a = tincan.curl.send(r, tincan.node(job, "limit").as_u64() ?? 10_000_000)?
+            let pairs: Vec<str> = []
+            for (n, v) in a.headers { pairs.push("[${js(n)},${js(v)}]") }
+            "{\"status\":${a.status},\"headers\":[${std.text.join(pairs, ",")}],\"body\":\"${std.enc.hex_str(a.body)}\",\"cut\":${a.cut}}"
+        }
+    }
+    match got { .Ok(said) => said.clone(), .Err(e) => failure(e) }
+}
+
+fn failure(e: tincan.curl.Failed) -> str { "{\"kind\":${js("${e.kind}".replace("Kind.", ""))},\"message\":${js(e.message)}}" }
+
+/// Reads an answer as it comes, up to its third piece.
+fn streamed(r: tincan.curl.Request) -> str needs { Needs } fails { tincan.curl.Failed } {
+    let s = tincan.curl.open(r)?
+    let pieces: Vec<str> = []
+    let quiet: u64 = 0
+    let ended = false
+    let done = try {
+        while pieces.len() < 3 {
+            let into = std.bytes.Bytes.new()
+            match s.read(mut into, 100)? { .Data => pieces.push(into.to_str() ?? "?"), .Quiet => { quiet += 1 }, .End => { ended = true; break } }
+        }
+    }
+    let status = s.status
+    s.close()
+    done?
+    "{\"status\":$status,\"pieces\":${std.json.encode(pieces)},\"quiet\":$quiet,\"ended\":$ended}"
+}
+
+fn callback(url: str) -> str {
+    let got = try { tincan.curl.check_callback(url)? }
+    match got { .Ok(_) => "\"\"", .Err(e) => js(if e.kind == .Blocked { "blocked" } else { "invalid" }) }
+}
+
+fn public(address: str) -> str {
+    let ip = std.sys.IpAddr.parse(address) catch { _ => return "null" }
+    "${tincan.curl.is_public(ip)}"
+}
+
+fn curl_version() -> str needs { Needs } {
+    let got = try { tincan.curl.version()? }
+    match got { .Ok(v) => "{\"version\":${js(v)}}", .Err(e) => failure(e) }
+}

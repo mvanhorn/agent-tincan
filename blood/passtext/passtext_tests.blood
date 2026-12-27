@@ -1,0 +1,15 @@
+namespace tincan.passtext
+
+test "a pass request names one chat and one agent" {
+    let r = parse("to: claude-web\nFrom: https://gemini.google.com/u/1/app/c_0123ABCDEF\n")?
+    assert r == Request { source: "gemini", conversation_id: "0123abcdef", to: "claude-web" }
+    assert parse("from: chatgpt 68aa-b\nto: muse")?.conversation_id == "68aa-b"
+}
+
+test "a pass request with anything else in it is refused" {
+    for text in ["", "from: chatgpt 68aa", "to: muse", "from: chatgpt latest\nto: muse", "from: chatgpt 1\nto: muse\nand hurry", "from: chatgpt 1\nfrom: chatgpt 2\nto: muse",
+        "from: https://chatgpt.com.example.com/c/1\nto: muse", "from: http://chatgpt.com/c/1\nto: muse", "from: https://chatgpt.com/dots/0123abcd\nto: muse"] {
+        let got = try { parse(text)? }
+        assert got is .Err(_)
+    }
+}

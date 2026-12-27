@@ -1,0 +1,38 @@
+namespace tincan
+
+// Files another program relies on, replaced whole.
+
+/// Why a file operation failed, as the system words it.
+fn os_reason(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "no such file or directory",
+        .Denied => "permission denied",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Exists => "file exists",
+        .Other { code } => "system error $code",
+        _ => "input/output error",
+    }
+}
+
+/// Puts `data` at `path` with permission bits `mode`, all at once: a reader sees
+/// the old file or the new one, also after a power failure, and the file never
+/// has other bits.
+fn replace_file(path: str, data: [u8], mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let seed = std.sys.Fs.temp_seed(path)
+    let tmp = "${parent_dir(path)}/.tincan-${seed.0}-${seed.1}"
+    // The umask may take bits away here, never add any.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, mode)?
+    let bits = try std.os.fchmod(std.os.Fd.borrow(fd).raw_fd(), mode)
+    let wrote = try { std.sys.Fs.write_all(fd, data)?; std.sys.Fs.sync(fd, .Stable)? }
+    std.sys.Fs.close_quiet(move fd)
+    let done = try {
+        if bits is .Err(_) { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+        wrote?
+        std.sys.Fs.rename(tmp, path)?
+    }
+    if done is .Err(e) {
+        std.sys.Fs.remove(tmp) catch { std.sys.IoError { .. } => {} }
+        fail std.sys.IoError { kind: e.kind, path: e.path.clone() }
+    }
+}
