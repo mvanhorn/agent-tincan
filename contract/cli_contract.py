@@ -1,10 +1,10 @@
 """Runs the same commands through two tincan binaries and compares them.
 
 Usage: cli_contract.py GO_BINARY OTHER_BINARY RELAY_TEST_BINARY
-Covers the help of every command in inventory.json, usage errors, and one
+Covers the help of every command in inventory/, usage errors, and one
 conversation between two agents, each binary against its own fresh relay.
 """
-import atexit, hmac, http.server, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import atexit, glob, hmac, http.server, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 
 # Everything this run writes goes here and is removed when it ends.
 tempfile.tempdir = os.environ["TMPDIR"] = tempfile.mkdtemp(prefix="tincan-contract-")
@@ -79,7 +79,8 @@ class Runner:
 
 
 def help_text(run):
-    for name in ["", *sorted(json.load(open(here + "/inventory.json"))["commands"])]:
+    listed = [name for f in glob.glob(here + "/inventory/*.json") for name in json.load(open(f)).get("commands", {})]
+    for name in ["", *sorted(listed)]:
         run(*name.split(), "--help")
 
 

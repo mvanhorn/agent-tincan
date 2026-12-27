@@ -1,0 +1,108 @@
+{
+  "commands": {
+    "agents": [
+      "json",
+      "relay",
+      "socket"
+    ],
+    "answer": [],
+    "ask": [
+      "about",
+      "at",
+      "attach",
+      "every",
+      "json",
+      "notify",
+      "parent",
+      "project",
+      "quiet",
+      "source",
+      "then",
+      "urgent",
+      "wait"
+    ],
+    "attachment": [],
+    "attachment get": [
+      "output"
+    ],
+    "cancel": [],
+    "get": [
+      "json",
+      "wait"
+    ],
+    "hook": [],
+    "hook claude-code": [
+      "tasks"
+    ],
+    "inbox": [
+      "held",
+      "json",
+      "peek",
+      "wait"
+    ],
+    "mcp": [
+      "channel",
+      "events",
+      "no-project",
+      "project",
+      "share-title",
+      "wake-socket"
+    ],
+    "ping": [
+      "json",
+      "wait"
+    ],
+    "progress": [],
+    "reply": [
+      "attach",
+      "final",
+      "needs-input",
+      "status"
+    ],
+    "version": [],
+    "wait": [
+      "json",
+      "timeout"
+    ],
+    "watch": []
+  },
+  "tools": [
+    "answer",
+    "ask",
+    "cancel",
+    "check_inbox",
+    "claim",
+    "get_attachment",
+    "get_reply",
+    "list_agents",
+    "progress",
+    "reply",
+    "watch"
+  ],
+  "background": {
+    "cli.claudeCodeHookCmd": 1,
+    "cli.mcpCmd": 5,
+    "cli.waitForInbox": 1,
+    "client.PongRetries.Go": 1,
+    "client.Relay.FindRelay": 2,
+    "client.Relay.KeepPresence": 1,
+    "client.Relay.WaitGroup": 1,
+    "client.Relay.firstProving": 1,
+    "client.Relay.follow": 2,
+    "client.Relay.startFind": 1,
+    "client.TailnetSelves": 1,
+    "client.cliStatusNetmap": 1,
+    "client.localAPINetmap": 1,
+    "mcpserver.NewWithOptions": 1,
+    "mcpserver.StdioRecorded": 1,
+    "mcpserver.answerStdioPings": 1,
+    "mcpserver.eventsConn.Read": 1,
+    "mcpserver.eventsConn.handleStream": 1,
+    "mcpserver.eventsConn.startPolling": 1
+  },
+  "timed": {
+    "cli.keepSession every every": 1,
+    "client.Relay.KeepPresence every every": 1,
+    "mcpserver.eventsConn.runStream every time.Duration(heartbeatMs) * time.Millisecond": 1
+  }
+}

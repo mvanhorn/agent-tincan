@@ -1,0 +1,108 @@
+{
+  "commands": {
+    "approval": [],
+    "approval check": [
+      "current",
+      "json",
+      "offline",
+      "relay",
+      "socket"
+    ],
+    "approve": [
+      "relay",
+      "socket"
+    ],
+    "approve-join": [
+      "relay",
+      "socket"
+    ],
+    "audit-verify": [
+      "relay",
+      "socket"
+    ],
+    "connect": [
+      "ask",
+      "for",
+      "guest",
+      "relay",
+      "replace",
+      "socket"
+    ],
+    "deny": [
+      "relay",
+      "socket"
+    ],
+    "deny-join": [
+      "relay",
+      "socket"
+    ],
+    "fallback": [],
+    "fallback clear": [
+      "relay",
+      "socket"
+    ],
+    "fallback set": [
+      "relay",
+      "socket"
+    ],
+    "good-at": [
+      "relay",
+      "socket"
+    ],
+    "held": [
+      "relay",
+      "socket"
+    ],
+    "join-requests": [
+      "relay",
+      "socket"
+    ],
+    "kind": [
+      "relay",
+      "socket"
+    ],
+    "relay notify": [
+      "clear",
+      "relay",
+      "socket"
+    ],
+    "remove": [
+      "relay",
+      "socket"
+    ],
+    "stats": [
+      "json",
+      "relay",
+      "since",
+      "socket"
+    ],
+    "top": [
+      "interval",
+      "once",
+      "relay",
+      "socket"
+    ],
+    "wake": [
+      "relay",
+      "socket"
+    ],
+    "wake list": [],
+    "wake set": [
+      "bearer-token-stdin",
+      "format",
+      "replace-auth",
+      "signing-secret-stdin",
+      "webhook"
+    ],
+    "wakes": [
+      "json",
+      "relay",
+      "since",
+      "socket",
+      "until"
+    ]
+  },
+  "background": {
+    "cli.topInput": 1
+  }
+}

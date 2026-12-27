@@ -61,46 +61,54 @@ fn read_args(args: Vec<str>, takes: str, switches: str) -> Option<Given> {
     .Some(g)
 }
 
-/// The options a command takes, its switches, and how many words it takes.
-struct Shape { takes: str, switches: str, least: u64, most: u64 }
+/// How a command is used: the options it takes, its switches, and how many
+/// words. `admin` marks one that uses the relay's own socket when this machine
+/// runs the relay.
+struct Shape { takes: str = "", switches: str = "", least: u64 = 0, most: u64 = 0, admin: bool = false }
 
 const MANY: u64 = 1_000_000
 
-fn shape_of(name: str) -> Option<Shape> {
-    match name {
-        "agents" => .Some(Shape { takes: "relay", switches: "json", least: 0, most: 0 }),
-        "ask" => .Some(Shape { takes: "wait about parent project source then attach at every", switches: "urgent quiet notify json", least: 2, most: MANY }),
-        "get" => .Some(Shape { takes: "wait", switches: "json", least: 1, most: 1 }),
-        "inbox" => .Some(Shape { takes: "wait", switches: "json peek held", least: 0, most: 0 }),
-        "wait" => .Some(Shape { takes: "timeout", switches: "json", least: 0, most: 0 }),
-        "progress" => .Some(Shape { takes: "", switches: "", least: 2, most: MANY }),
-        "reply" => .Some(Shape { takes: "status attach", switches: "needs-input final", least: 2, most: MANY }),
-        "answer" => .Some(Shape { takes: "", switches: "", least: 2, most: MANY }),
-        "cancel" => .Some(Shape { takes: "", switches: "", least: 1, most: 1 }),
-        "watch" => .Some(Shape { takes: "", switches: "", least: 1, most: 1 }),
-        "ping" => .Some(Shape { takes: "wait", switches: "json", least: 1, most: 1 }),
-        "schedules" => .Some(Shape { takes: "", switches: "json", least: 0, most: 0 }),
-        "unschedule" => .Some(Shape { takes: "", switches: "", least: 1, most: 1 }),
-        "search" => .Some(Shape { takes: "relay limit", switches: "json", least: 1, most: MANY }),
-        "trace" => .Some(Shape { takes: "relay limit format", switches: "pings", least: 0, most: 1 }),
-        "attachment get" => .Some(Shape { takes: "output", switches: "", least: 1, most: 1 }),
-        "hook claude-code" => .Some(Shape { takes: "", switches: "tasks", least: 0, most: 0 }),
-        "room post" => .Some(Shape { takes: "", switches: "", least: 2, most: MANY }),
-        "room read" => .Some(Shape { takes: "after limit", switches: "", least: 1, most: 1 }),
-        "room list" => .Some(Shape { takes: "", switches: "", least: 0, most: 0 }),
-        "lease acquire" => .Some(Shape { takes: "ttl note", switches: "", least: 1, most: 1 }),
-        "lease release" => .Some(Shape { takes: "", switches: "", least: 1, most: 1 }),
-        "lease list" => .Some(Shape { takes: "", switches: "", least: 0, most: 0 }),
-        "tasks" => .Some(Shape { takes: "", switches: "closed all json host", least: 0, most: 0 }),
-        "tasks add" => .Some(Shape { takes: "due detail to key source every", switches: "detail-stdin mine json", least: 1, most: MANY }),
-        "tasks show" => .Some(Shape { takes: "", switches: "json host", least: 1, most: 1 }),
-        "tasks comment" => .Some(Shape { takes: "", switches: "", least: 2, most: MANY }),
-        "tasks drop" => .Some(Shape { takes: "note", switches: "", least: 1, most: 1 }),
-        "tasks due" => .Some(Shape { takes: "", switches: "json", least: 2, most: MANY }),
-        "tasks decide" => .Some(Shape { takes: "relay to words reason result", switches: "", least: 2, most: MANY }),
-        "tasks told" => .Some(Shape { takes: "", switches: "", least: 1, most: 100 }),
-        _ => .None,
+/// What any command may use.
+bundle Main = {
+    http.Client, ParentSys, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.ProcSys,
+    std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix, std.tasks.Tasks,
+}
+
+/// The parts of the program that are built apart. The commands of each are in
+/// its own file in areas/, so that a new one changes no other area's files.
+@derive(Copy)
+enum Area { Client, Team, Relay, LocalAgents, T3, Setup, Admin }
+
+fn shape_in(a: Area, name: str) -> Option<Shape> {
+    match a {
+        .Client => tincan.client.shape(name),
+        .Team => tincan.team.shape(name),
+        .Relay => tincan.relay.shape(name),
+        .LocalAgents => tincan.local_agents.shape(name),
+        .T3 => tincan.t3.shape(name),
+        .Setup => tincan.setup.shape(name),
+        .Admin => tincan.admin.shape(name),
     }
+}
+
+fn run_in(a: Area, name: str, g: Given, mut h: Handover) -> Option<u8> needs { Main } {
+    match a {
+        .Client => tincan.client.run(name, g, mut h),
+        .Team => tincan.team.run(name, g, mut h),
+        .Relay => tincan.relay.run(name, g, mut h),
+        .LocalAgents => tincan.local_agents.run(name, g, mut h),
+        .T3 => tincan.t3.run(name, g, mut h),
+        .Setup => tincan.setup.run(name, g, mut h),
+        .Admin => tincan.admin.run(name, g, mut h),
+    }
+}
+
+/// The area that has a command, and how it is used.
+fn find_command(name: str) -> Option<(Area, Shape)> {
+    for a in [Area.Client, Area.Team, Area.Relay, Area.LocalAgents, Area.T3, Area.Setup, Area.Admin] {
+        if shape_in(a, name) is .Some(s) { return .Some((a, s)) }
+    }
+    .None
 }
 
 /// How a command ended: its exit code, and what went wrong.
@@ -180,7 +188,7 @@ fn on_relay_host() -> bool needs { std.sys.Env, std.sys.Fs } {
 
 /// Runs a command, or returns `.None` when Go must. `h` is what
 /// Go must know when this had begun.
-fn command(args: Vec<str>, mut h: Handover) -> Option<u8> needs { Work, std.sys.Env, std.sys.FsSys } {
+fn command(args: Vec<str>, mut h: Handover) -> Option<u8> needs { Main } {
     // --config and --agent may come before the command.
     let i: u64 = 0
     while i < args.len() && args[i].starts_with("-") {
@@ -190,58 +198,52 @@ fn command(args: Vec<str>, mut h: Handover) -> Option<u8> needs { Work, std.sys.
     if i >= args.len() { return .None }
     let name = args[i].clone()
     let after = i + 1
-    if after < args.len() && shape_of("$name ${args[after]}") is .Some(_) { name = "$name ${args[after]}"; after += 1 }
-    let .Some(shape) = shape_of(name) else { return .None }
+    if after < args.len() && find_command("$name ${args[after]}") is .Some(_) { name = "$name ${args[after]}"; after += 1 }
+    let .Some((area, shape)) = find_command(name) else { return .None }
     let words: Vec<str> = []
     for k in 0..i { words.push(args[k].clone()) }
     for k in after..args.len() { words.push(args[k].clone()) }
     let .Some(g) = read_args(words, shape.takes, shape.switches) else { return .None }
     if g.pos.len() < shape.least || g.pos.len() > shape.most { return .None }
-    let admin = name == "agents" || name == "search" || name == "trace" || name == "unschedule"
-    if admin && value(g, "relay") == "" && on_relay_host() { return .None }
-    // Go files a T3 Code thread's ask, so its late reply finds the thread.
-    if name == "ask" && env_or("T3CODE_THREAD_ID").trim() != "" { return .None }
+    if shape.admin && value(g, "relay") == "" && on_relay_host() { return .None }
+    run_in(area, name, g, mut h)
+}
 
+/// How a command calls the relay: when it must end, 0 for no limit, whether it
+/// ends by naming the claimed asks this agent still holds, and whether it is
+/// the prompt hook, which only looks and is not a session's.
+@derive(Copy)
+struct Calls { until: u64 = 0, names_held: bool = false, hook: bool = false }
+
+/// Runs `body` with a caller for the relay and config `g` names, or returns
+/// `.None` when Go must run the command.
+fn with_relay(g: Given, how: Calls, mut h: Handover, body: Caller -> Result<End, ToolError>) -> Option<u8> needs { Work, std.sys.Env, std.sys.FsSys } {
     for v in ["TINCAN_PROXY", "HTTP_PROXY", "http_proxy"] { if env_or(v) != "" { return .None } }
     let chosen = chosen_config(g) catch { NeedsGo { .. } => return .None }
     let path = if chosen != "" { chosen } else { config_path() catch { NeedsGo { .. } => return .None } }
     let over = value(g, "relay")
     let config = read_config(path, if over == "" { env_or("TINCAN_RELAY") } else { over.clone() }) catch { NeedsGo { .. } => return .None }
-    let until: u64 = 0
-    if name == "hook claude-code" { until = std.sys.Clock.now() + HOOK_TIMEOUT_MS * 1_000_000 }
-    if name == "wait" || name == "ping" {
-        let .Some(d) = wait_of(g, if name == "wait" { "timeout" } else { "wait" }, if name == "wait" { 0 } else { MINUTE }) else { return .None }
-        if name == "ping" && d <= 0 { return .None }
-        if d > 0 { until = std.sys.Clock.now() + d.to_u64() }
-    }
-    let hook = name == "hook claude-code"
-    let c = new_caller(config, if hook || over != "" { "" } else { env_or("TINCAN_SESSION") }, if hook { project_label(repo_name(working_dir())) } else { "" }, until)
+    let hook = how.hook
+    let c = new_caller(config, if hook || over != "" { "" } else { env_or("TINCAN_SESSION") }, if hook { project_label(repo_name(working_dir())) } else { "" }, how.until)
     if hook { c.hint = "<relay url>" } else if over == "" { c.hint = c.config.relay.clone() }
     if config.stale && !hook { learn_relay(c) }
-    let r = if hook { hook_command(c, g) } else { try run_command(c, name, g) }
+    let r = body(c)
     // Go would start its time again.
     if r is .Err(.UseGo) && !hook && time_left(c, 1) == 0 { r = .Ok(End { code: 1, error: TIME_UP }) }
     let held = c.held.with { mut h => h.clone() }
     if r is .Err(_) {
         // The relay may have moved and another process have found it.
         let _ = follow_config(c)
-        h = Handover { tried: c.tried.load(.Acquire), bound: bound_to(c), left: if until == 0 { 0 } else { std.num.max(1, time_left(c, HOOK_TIMEOUT_MS * 1_000_000)) } }
+        h = Handover { tried: c.tried.load(.Acquire), bound: bound_to(c), left: if how.until == 0 { 0 } else { std.num.max(1, time_left(c, HOOK_TIMEOUT_MS * 1_000_000)) } }
     }
     close_caller(move c)
     let .Ok(end) = r else { return .None }
-    if names_held(name, g) {
+    if how.names_held {
         let line = held_text(held, std.sys.Clock.wall().ns)
         if line != "" { complain(line[0..line.len() - 1].clone()) }
     }
     if end.error != "" { complain("tincan: ${end.error}") }
     .Some(end.code)
-}
-
-/// Whether a command ends by naming the claimed asks this agent still holds.
-fn names_held(name: str, g: Given) -> bool {
-    if name == "get" || name == "wait" { return !on(g, "json") }
-    if name == "inbox" { return !on(g, "json") && !on(g, "held") }
-    !(name == "ping" || name == "schedules" || name == "unschedule" || name == "search" || name == "trace" || name == "attachment get" || name == "hook claude-code" || name == "tasks told" || name == "room list")
 }
 
 /// A duration option in nanoseconds, `otherwise` when it is not given.
@@ -260,36 +262,28 @@ fn whole(g: Given, name: str, otherwise: i64) -> i64 fails { ToolError } {
     std.num.parse_i64(v) catch { _ => fail .UseGo }
 }
 
-fn run_command(c: Caller, name: str, g: Given) -> End needs { Work } fails { ToolError } {
-    let now = std.sys.Clock.wall().ns
-    if name == "agents" {
-        let v = match first(c, "GET", "/v1/agents", "", API_TIMEOUT_MS)? { .Ok(a) => a.body.clone(), .Err(d) => return oops(d) }
-        if on(g, "json") {
-            let m = pick(v, ["task_fallback"])
-            m.push(("agents", or_json(v, "agents", "null")))
-            for x in pick(v, ["relay_version"]) { m.push(x.clone()) }
-            say_json(object(m))
-            return ok()
-        }
-        say(roster_table(v, now))
+fn agents_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
+    let v = match first(c, "GET", "/v1/agents", "", API_TIMEOUT_MS)? { .Ok(a) => a.body.clone(), .Err(d) => return oops(d) }
+    if on(g, "json") {
+        let m = pick(v, ["task_fallback"])
+        m.push(("agents", or_json(v, "agents", "null")))
+        for x in pick(v, ["relay_version"]) { m.push(x.clone()) }
+        say_json(object(m))
         return ok()
     }
-    if name == "ask" { return ask_command(c, g)? }
-    if name == "get" { return get_command(c, g)? }
-    if name == "inbox" { return inbox_command(c, g)? }
-    if name == "wait" { return wait_command(c, g)? }
-    if name == "ping" { return ping_command(c, g)? }
-    if name == "reply" { return reply_command(c, g)? }
-    if name == "attachment get" { return attachment_command(c, g)? }
-    if name == "progress" || name == "answer" || name == "cancel" || name == "watch" {
-        let id = g.pos[0].clone()
-        let key = if name == "progress" { "note" } else { "message" }
-        let v = if name == "watch" { "{\"agent\":${std.json.encode(id)}}" } else if name == "cancel" { "{\"request_id\":${std.json.encode(id)}}" } else { "{\"request_id\":${std.json.encode(id)},\"$key\":${std.json.encode(rest(g, 1))}}" }
-        let args = json_value(v)
-        if !is_native(name, args) { fail .UseGo }
-        return tool_end(run_tool(c, name, args, false)?)
-    }
-    team_command(c, name, g)?
+    say(roster_table(v, std.sys.Clock.wall().ns))
+    ok()
+}
+
+/// A command that does what the tool of its name does: progress, answer,
+/// cancel and watch.
+fn tool_command(c: Caller, name: str, g: Given) -> End needs { Work } fails { ToolError } {
+    let id = g.pos[0].clone()
+    let key = if name == "progress" { "note" } else { "message" }
+    let v = if name == "watch" { "{\"agent\":${std.json.encode(id)}}" } else if name == "cancel" { "{\"request_id\":${std.json.encode(id)}}" } else { "{\"request_id\":${std.json.encode(id)},\"$key\":${std.json.encode(rest(g, 1))}}" }
+    let args = json_value(v)
+    if !is_native(name, args) { fail .UseGo }
+    tool_end(run_tool(c, name, args, false)?)
 }
 
 /// A tool's result as a command's, its text on a line of its own.

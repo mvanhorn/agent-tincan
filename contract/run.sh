@@ -6,56 +6,72 @@
 #                               every suite must reject. OLD=<path> starts the
 #                               upgrades from that program, not a build of v0.36.0
 #   contract/run.sh PROGRAM     Go with PROGRAM, both as version VERSION
+#
+# AREA=<name> runs only what contract/suites/<name> lists, without the upgrade
+# path. Each line there is a suite, NAME for contract/NAME_contract.py, and the
+# cases of it that are the area's when it is shared.
 set -eu
 cd "$(dirname "$0")/.."
+areas=${AREA:-$(ls contract/suites)}
+for a in $areas; do
+	[ -f "contract/suites/$a" ] || { echo "contract: no suites for an area $a; there are:" $(ls contract/suites) >&2; exit 2; }
+done
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 CGO_ENABLED=0 go build -ldflags "-X main.Version=${VERSION:-0.0.1-dev}" -o "$tmp/tincan-go" ./cmd/tincan
 CGO_ENABLED=0 go test -c -o "$tmp/testrelay" ./internal/testrelay
 
-suites() { # PROGRAM, then a command to run for each suite that fails
-	# Each has relays, homes and logs of its own, so they run side by side.
-	for s in hook cli render mcp claude; do
-		(
-			code=0
-			python3 "contract/${s}_contract.py" "$tmp/tincan-go" "$1" "$tmp/testrelay" >"$tmp/$s.log" 2>&1 || code=$?
-			echo "$code" >"$tmp/$s.code"
-		) &
-	done
-	wait
-	for s in hook cli render mcp claude; do
-		[ "$(cat "$tmp/$s.code")" = 0 ] || "$2" "$s"
-		rm "$tmp/$s.code"
+# suites PROGRAM leaves the suites that fail in $failed, the others in $passed,
+# each as area/suite, and what they print in $tmp/log.
+suites() {
+	failed= passed=
+	rm -rf "$tmp/log"
+	for a in $areas; do
+		# Each has relays, homes and logs of its own, so those of one area
+		# run side by side. All areas at once would use up the machine's ports.
+		while read -r s cases || [ -n "$s" ]; do
+			mkdir -p "$(dirname "$tmp/log/$a/$s")"
+			(
+				code=0
+				# $cases is one word for each case.
+				python3 "contract/${s}_contract.py" "$tmp/tincan-go" "$1" "$tmp/testrelay" $cases >"$tmp/log/$a/$s" 2>&1 </dev/null || code=$?
+				echo "$code" >"$tmp/log/$a/$s.code"
+			) &
+		done <"contract/suites/$a"
+		wait
+		while read -r s cases || [ -n "$s" ]; do
+			if [ "$(cat "$tmp/log/$a/$s.code")" = 0 ]; then passed="$passed $a/$s"; else failed="$failed $a/$s"; fi
+		done <"contract/suites/$a"
 	done
 }
-failed=
-differs() { failed="$failed $1"; }
 show() {
-	for s in $failed; do cat "$tmp/$s.log"; done
+	for s in $failed; do cat "$tmp/log/$s"; done
 }
 
 if [ $# -gt 0 ]; then
-	suites "$1" differs
+	suites "$1"
 	show
 	[ -z "$failed" ] || { echo "contract: $1 differs in:$failed" >&2; exit 1; }
-	echo "contract: $1 matches"
+	echo "contract: $1 matches in:$passed"
 	exit 0
 fi
 
-for v in 9.0.0 9.1.0; do
-	CGO_ENABLED=0 go build -ldflags "-X main.Version=$v" -o "$tmp/tincan-$v" ./cmd/tincan
-done
-if [ -z "${OLD:-}" ]; then
-	# The upgrades start from the last release that knows one program only.
-	git rev-parse -q --verify refs/tags/v0.36.0 >/dev/null || git fetch -q --depth 1 origin refs/tags/v0.36.0:refs/tags/v0.36.0
-	mkdir "$tmp/old"
-	git archive v0.36.0 | tar -x -C "$tmp/old"
-	OLD="$tmp/tincan-0.36.0"
-	(cd "$tmp/old" && CGO_ENABLED=0 go build -ldflags "-X main.Version=0.36.0" -o "$OLD" ./cmd/tincan)
+if [ -z "${AREA:-}" ]; then
+	for v in 9.0.0 9.1.0; do
+		CGO_ENABLED=0 go build -ldflags "-X main.Version=$v" -o "$tmp/tincan-$v" ./cmd/tincan
+	done
+	if [ -z "${OLD:-}" ]; then
+		# The upgrades start from the last release that knows one program only.
+		git rev-parse -q --verify refs/tags/v0.36.0 >/dev/null || git fetch -q --depth 1 origin refs/tags/v0.36.0:refs/tags/v0.36.0
+		mkdir "$tmp/old"
+		git archive v0.36.0 | tar -x -C "$tmp/old"
+		OLD="$tmp/tincan-0.36.0"
+		(cd "$tmp/old" && CGO_ENABLED=0 go build -ldflags "-X main.Version=0.36.0" -o "$OLD" ./cmd/tincan)
+	fi
+	python3 contract/upgrade_contract.py "$OLD" "$tmp/tincan-9.0.0" "$tmp/tincan-9.1.0" "$tmp/testrelay"
 fi
-python3 contract/upgrade_contract.py "$OLD" "$tmp/tincan-9.0.0" "$tmp/tincan-9.1.0" "$tmp/testrelay"
 
-suites "$tmp/tincan-go" differs
+suites "$tmp/tincan-go"
 show
 [ -z "$failed" ] || { echo "contract: Go differs from itself in:$failed" >&2; exit 1; }
 echo "contract: Go matches itself"
@@ -74,8 +90,8 @@ for line in p.stdout:
 sys.exit(p.wait())
 ALTERED
 chmod +x "$tmp/altered"
-suites "$tmp/altered" differs
+suites "$tmp/altered"
 # A suite that could not run has rejected nothing.
-for s in $failed; do grep -q FAIL "$tmp/$s.log" || { echo "contract: the $s suite did not finish" >&2; exit 1; }; done
-[ "$failed" = " hook cli render mcp claude" ] || { echo "contract: an altered program was only caught by:$failed" >&2; exit 1; }
+for s in $failed; do grep -q FAIL "$tmp/log/$s" || { echo "contract: the $s suite did not finish" >&2; exit 1; }; done
+[ -z "$passed" ] || { echo "contract: an altered program was not caught by:$passed" >&2; exit 1; }
 echo "contract: every suite rejects an altered program"

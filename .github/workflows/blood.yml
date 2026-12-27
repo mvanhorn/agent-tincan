@@ -93,17 +93,62 @@ jobs:
         run: |
           CGO_ENABLED=0 go test -c -o dist/sqlite/go.test ./contract
           python3 contract/sqlite_contract.py dist/sqlite/go.test dist/sqlite/driver/driver
-      # The suites compare version strings too, so both programs get one.
-      - name: compare with Go
-        run: |
-          mkdir pair && cp "dist/tincan-blood_${{ matrix.platform }}" pair/tincan
-          CGO_ENABLED=0 go build -ldflags "-X main.Version=${{ steps.version.outputs.version }}" -o pair/tincan-go ./cmd/tincan
-          CGO_ENABLED=0 go test -c -o pair/testrelay ./internal/testrelay
-          VERSION=${{ steps.version.outputs.version }} contract/run.sh "$PWD/pair/tincan"
-          python3 blood/native_check.py pair/tincan pair/tincan-go pair/testrelay
-          python3 blood/trouble_check.py pair/tincan pair/tincan-go pair/testrelay
       - uses: actions/upload-artifact@v4
         with:
           name: tincan-blood_${{ matrix.platform }}-${{ steps.version.outputs.version }}
           path: dist/tincan-blood_${{ matrix.platform }}
           if-no-files-found: error
+
+  # Every file in contract/suites is an area, compared with Go on its own.
+  areas:
+    name: areas
+    runs-on: ubuntu-24.04
+    outputs:
+      areas: ${{ steps.areas.outputs.areas }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: areas
+        run: echo "areas=$(cd contract/suites && printf '%s\n' * | jq -Rnc '[inputs]')" | tee -a "$GITHUB_OUTPUT"
+
+  compare:
+    name: ${{ matrix.area }} like Go (${{ matrix.platform }})
+    needs: [build, areas]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux_amd64, linux_arm64, darwin_arm64]
+        area: ${{ fromJSON(needs.areas.outputs.areas) }}
+        include:
+          - platform: linux_amd64
+            os: ubuntu-24.04
+          - platform: linux_arm64
+            os: ubuntu-24.04-arm
+          - platform: darwin_arm64
+            os: macos-15
+    env:
+      # The suites compare version strings too, so both programs get one.
+      VERSION: ${{ inputs.version || '0.0.1-dev' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: tincan-blood_${{ matrix.platform }}-${{ env.VERSION }}
+          path: dist
+      - name: put the program beside Go's
+        run: |
+          mkdir pair && cp "dist/tincan-blood_${{ matrix.platform }}" pair/tincan && chmod +x pair/tincan
+          CGO_ENABLED=0 go build -ldflags "-X main.Version=$VERSION" -o pair/tincan-go ./cmd/tincan
+      - name: compare with Go
+        run: AREA=${{ matrix.area }} contract/run.sh "$PWD/pair/tincan"
+      - name: check what the comparison cannot see
+        if: matrix.area == 'client'
+        run: |
+          CGO_ENABLED=0 go test -c -o pair/testrelay ./internal/testrelay
+          python3 blood/native_check.py pair/tincan pair/tincan-go pair/testrelay
+          python3 blood/trouble_check.py pair/tincan pair/tincan-go pair/testrelay
