@@ -88,6 +88,7 @@ func NewPusher(key []byte) (*Pusher, error) {
 // which stops when the relay does: Stop cancels a round in flight, and
 // WaitPush waits for the worker to finish.
 func (s *Server) SetPusher(p *Pusher) {
+	p.client = s.rec.Client("push", p.client)
 	s.push = p
 	go s.pushLoop(p)
 }

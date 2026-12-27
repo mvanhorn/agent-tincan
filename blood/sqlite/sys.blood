@@ -1,0 +1,50 @@
+namespace tincan.sqlite
+
+/// SQLite's C interface, as far as the adapter uses it. Pointers to its own
+/// objects are plain words here; only sqlite.blood turns them into anything.
+shareable extern service Sys {
+    fn open(path: std.ffi.CStr, mut db: u64, flags: i32, files: Option<std.ffi.CStr>) -> i32 = "sqlite3_open_v2";
+    /// From readonly.c.
+    fn readonly_files() -> std.ffi.CStr = "tincan_sqlite_readonly";
+    fn close(db: u64) -> i32 = "sqlite3_close_v2";
+    fn extended_codes(db: u64, on: i32) -> i32 = "sqlite3_extended_result_codes";
+    fn extended_code(db: u64) -> i32 = "sqlite3_extended_errcode";
+    fn message(db: u64) -> std.ffi.CStr = "sqlite3_errmsg";
+    fn code_text(code: i32) -> std.ffi.CStr = "sqlite3_errstr";
+    fn autocommit(db: u64) -> i32 = "sqlite3_get_autocommit";
+    fn changes(db: u64) -> i64 = "sqlite3_changes64";
+    fn exec(db: u64, sql: std.ffi.CStr, row: u64, arg: u64, message: u64) -> i32 = "sqlite3_exec";
+
+    fn prepare(db: u64, sql: std.ffi.CStr, size: i32, mut stmt: u64, mut rest: u64) -> i32 = "sqlite3_prepare_v2";
+    fn finalize(stmt: u64) -> i32 = "sqlite3_finalize";
+    fn step(stmt: u64) -> i32 = "sqlite3_step";
+    fn reset(stmt: u64) -> i32 = "sqlite3_reset";
+    fn bind_null(stmt: u64, n: i32) -> i32 = "sqlite3_bind_null";
+    fn bind_int(stmt: u64, n: i32, value: i64) -> i32 = "sqlite3_bind_int64";
+    fn bind_real(stmt: u64, n: i32, value: f64) -> i32 = "sqlite3_bind_double";
+    fn bind_text(stmt: u64, n: i32, @ptr value: [u8], size: u64, free: u64, encoding: u8) -> i32 = "sqlite3_bind_text64";
+    fn bind_blob(stmt: u64, n: i32, @ptr value: [u8], size: u64, free: u64) -> i32 = "sqlite3_bind_blob64";
+    fn bind_zeros(stmt: u64, n: i32, size: i32) -> i32 = "sqlite3_bind_zeroblob";
+    fn column_count(stmt: u64) -> i32 = "sqlite3_column_count";
+    fn column_type(stmt: u64, n: i32) -> i32 = "sqlite3_column_type";
+    fn column_int(stmt: u64, n: i32) -> i64 = "sqlite3_column_int64";
+    fn column_real(stmt: u64, n: i32) -> f64 = "sqlite3_column_double";
+    fn column_text(stmt: u64, n: i32) -> u64 = "sqlite3_column_text";
+    fn column_blob(stmt: u64, n: i32) -> u64 = "sqlite3_column_blob";
+    fn column_size(stmt: u64, n: i32) -> i32 = "sqlite3_column_bytes";
+
+    fn backup_start(to: u64, to_name: std.ffi.CStr, from: u64, from_name: std.ffi.CStr) -> u64 = "sqlite3_backup_init";
+    fn backup_step(backup: u64, pages: i32) -> i32 = "sqlite3_backup_step";
+    fn backup_end(backup: u64) -> i32 = "sqlite3_backup_finish";
+
+    fn create_function(db: u64, name: std.ffi.CStr, args: i32, flags: i32, app: u64, call: std.ffi.CFn<fn(u64, i32, std.ffi.Ptr<u64>) -> ()>, step: u64, end: u64, free: u64) -> i32 = "sqlite3_create_function_v2";
+    @c_symbol("tincan_sqlite_fold")
+    fn fold_call() -> std.ffi.CFn<fn(u64, i32, std.ffi.Ptr<u64>) -> ()>;
+    fn value_type(value: u64) -> i32 = "sqlite3_value_type";
+    fn value_text(value: u64) -> u64 = "sqlite3_value_text";
+    fn value_blob(value: u64) -> u64 = "sqlite3_value_blob";
+    fn value_size(value: u64) -> i32 = "sqlite3_value_bytes";
+    fn result_text(context: u64, @ptr value: [u8], size: u64, free: u64, encoding: u8) -> () = "sqlite3_result_text64";
+
+    fn copy(@ptr mut to: [u8], from: u64, size: std.ffi.CSize) -> u64 = "memcpy";
+}

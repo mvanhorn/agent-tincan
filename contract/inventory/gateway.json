@@ -1,0 +1,24 @@
+{
+  "routes": [
+    "gateway /mcp",
+    "gateway GET /.well-known/agent-card.json",
+    "gateway GET /.well-known/oauth-authorization-server",
+    "gateway GET /.well-known/oauth-protected-resource",
+    "gateway GET /.well-known/oauth-protected-resource/mcp",
+    "gateway GET /a2a/{teammate}/.well-known/agent-card.json",
+    "gateway GET /authorize",
+    "gateway POST /a2a/{teammate}",
+    "gateway POST /authorize",
+    "gateway POST /register",
+    "gateway POST /token"
+  ],
+  "background": {
+    "gateway.EventHub.processDue": 2,
+    "gateway.NewEventHub": 1
+  },
+  "timed": {
+    "gateway.EventHub.run every h.pollInterval": 1,
+    "gateway.EventHub.run every h.sweepInterval": 1,
+    "gateway.Gateway.handleEventsStream every time.Duration(heartbeatMs) * time.Millisecond": 1
+  }
+}

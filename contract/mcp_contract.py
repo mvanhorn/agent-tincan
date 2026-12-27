@@ -18,6 +18,10 @@ def scrub(s):
     s = re.sub(r"127\.0\.0\.1:\d+", "<addr>", s)
     s = re.sub(r"(?<!\d)\d{1,2}:\d\d(:\d\d)?\b( [AP]M)?", "<clock>", s)
     return re.sub(r"\b(just now|\d+s( ago)?)", "<age>", s)
+def where(p):
+    "Prints what each thread of a program that does not end is doing."
+    look = ["sample", str(p.pid), "1"] if sys.platform == "darwin" else ["sh", "-c", f"cd /proc/{p.pid}/task && for t in *; do echo $t $(cat $t/comm $t/wchan $t/syscall); done"]
+    print(f"{p.args} still runs:\n" + subprocess.run(look, capture_output=True, text=True).stdout[:20000])
 class Relay:
     def __init__(self, **env): self.env = env
     def __enter__(self):
@@ -63,7 +67,7 @@ class Host:
     def close(self):
         self.p.stdin.close()
         try: return self.p.wait(15)
-        except subprocess.TimeoutExpired: self.p.kill(); return "<hung>"
+        except subprocess.TimeoutExpired: where(self.p); self.p.kill(); return "<hung>"
     def launches(self):
         for d, _, f in os.walk(self.home):
             if d.endswith("mcp-launches"): return [json.load(open(os.path.join(d, x))) for x in sorted(f)]
@@ -214,7 +218,7 @@ def team(b, r):
     def step(h, tool, ok=True, **a):
         x = h.tool(tool, **a); out.append(x); assert bool(x["result"].get("isError")) != ok, (tool, a, x); return h.text(x)
     step(m, "list_schedules")
-    for a in (dict(at="2h"), dict(at="50h30m"), dict(every="15m"), dict(at="1.5h", every="24h", urgent=True), dict(at="2099-03-04T05:06:07Z"), dict(at="2099-03-04T05:06:07.5-08:00"), dict(every="1h1m1s"), dict(at="", every="1h")): step(m, "ask", to="instinct", message="later\n  \u202e " + "é<b>" * 40, **a)
+    for a in (dict(at="2h"), dict(at="50h30m"), dict(at="2100000h"), dict(every="15m"), dict(at="1.5h", every="24h", urgent=True), dict(at="2099-03-04T05:06:07Z"), dict(at="2262-04-01T00:00:00Z"), dict(at="2099-03-04T05:06:07.5-08:00"), dict(every="1h1m1s"), dict(at="", every="1h")): step(m, "ask", to="instinct", message="later\n  \u202e " + "é<b>" * 40, **a)
     for a in (dict(at="soon"), dict(at=""), dict(every="1"), dict(every="1ms"), dict(every="1m"), dict(at="-2h"), dict(every=""), dict(at="2h", also=["grokbot"]), dict(at="2h", source="mail"), dict(at="2h", about="1"), dict(at="2h", project="x"), dict(at=3)): step(m, "ask", ok=a in (dict(at=""),) and False, to="instinct", message="x", **a)
     step(m, "list_schedules"); step(m, "cancel_schedule", schedule_id=1); step(m, "cancel_schedule", ok=False, schedule_id=1); step(m, "cancel_schedule", ok=False, schedule_id=99); step(m, "cancel_schedule", ok=False); step(m, "cancel_schedule", ok=False, schedule_id="1"); step(m, "list_schedules")
     step(m, "list_rooms"); step(m, "room_read", room="launch"); step(m, "room_post", room="launch", message="hello @instinct can you?"); id = ident(step(i, "check_inbox")); step(m, "room_read", room="launch"); step(i, "reply", request_id=id, message="which?", status="needs_input")
@@ -242,7 +246,7 @@ def tasks(b, r):
     step(m, "decide_task", ok=False, task_id=1, decision="reopen", owner_words="x"); look()
     step(m, "update_task", task_id=7, action="comment", message="note"); step(m, "update_task", task_id=6, action="comment", message="note"); step(m, "update_task", task_id=7, action="assign", to="instinct"); step(m, "update_task", ok=False, task_id=7, action="assign"); step(m, "update_task", ok=False, task_id=7, action="assign", to="nobody"); step(m, "update_task", ok=False, task_id=7, action="nope"); step(m, "update_task", ok=False, task_id=99, action="drop"); step(m, "update_task", ok=False, task_id=7, action="comment")
     step(m, "add_task", title="dated"); last = int(re.search(r"#(\d+)", m.text(out[-1])).group(1))
-    for when in ("today", "Tomorrow", " friday ", "fri 3pm", "mon 12am", "Sunday 12pm", "wed 9:05 PM", "thu 15:04", "2027-03-14", "2027-03-14 1:59am", "2027-03-14 3am", "2027-11-07 1:30am", "2027-11-07 2am", "2045-07-01 3pm", "2045-12-01 3pm", "2036-02-29 0:00", "2500-01-01 9am", "2300-07-01", "in 2h", "in 1h30m", "2027-06-01T10:00:00Z", "2027-01-01T03:00:00+09:00", "2020-01-01 5pm", "today 0:01", "clear"):
+    for when in ("today", "Tomorrow", " friday ", "fri 3pm", "mon 12am", "Sunday 12pm", "wed 9:05 PM", "thu 15:04", "2027-03-14", "2027-03-14 1:59am", "2027-03-14 3am", "2027-11-07 1:30am", "2027-11-07 2am", "2045-07-01 3pm", "2045-12-01 3pm", "2036-02-29 0:00", "2500-01-01 9am", "2300-07-01", "in 2h", "in 1h30m", "in 2100000h", "2027-06-01T10:00:00Z", "2027-01-01T03:00:00+09:00", "2020-01-01 5pm", "today 0:01", "clear"):
         step(m, "update_task", task_id=last, action="due", when=when); step(m, "list_tasks")
     for when in ("", "someday", "2027-02-30", "2027-03-14 2:30am", "fri 25:00", "fri 13pm", "fri 3", "in -2h", "in a bit", "today 3:4pm", "2027-1-2", "2027-06-01T10:00Z", "fri 3 pm x"): step(m, "update_task", ok=False, task_id=last, action="due", when=when)
     step(m, "update_task", task_id=last, action="drop", message="why"); step(m, "get_task", task_id=last); step(m, "ask", to="instinct", message="small", quiet=True, wait_seconds=1); look(); step(k, "check_inbox")
@@ -273,12 +277,16 @@ only = sys.argv[4:]
 bad = 0
 for t in [handshake, versions, discover, modern, framed, errors, conversation, everyday, files, attachments, groups, follow_on, team, tasks, parallel, burst, record, no_relay]:
     if only and t.__name__ not in only: continue
-    got = []
-    for b in (go, other):
-        with Relay(**({"TINCAN_TESTRELAY_TEAM": "1"} if t in (team, tasks) else {})) as r:
-            try: got.append([scrub(json.dumps(x, sort_keys=True)) for x in t(b, r)])
-            except Exception as e: got.append([f"broken by {b}: {type(e).__name__}: {e}"])
-    ok = got[0] == got[1] and not got[0][0].startswith("broken by"); bad += not ok
+    # Dates turn on the hour. When one passed between the programs, both go again.
+    for _ in range(2):
+        got, hour = [], time.time() // 3600
+        for b in (go, other):
+            with Relay(**({"TINCAN_TESTRELAY_TEAM": "1"} if t in (team, tasks) else {})) as r:
+                try: got.append([scrub(json.dumps(x, sort_keys=True)) for x in t(b, r)])
+                except Exception as e: got.append([f"broken by {b}: {type(e).__name__}: {e}"])
+        ok = got[0] == got[1] and not got[0][0].startswith("broken by")
+        if ok or time.time() // 3600 == hour: break
+    bad += not ok
     print(("ok   " if ok else "FAIL ") + t.__name__, flush=True)
     if not ok:
         for g in got:

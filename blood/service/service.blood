@@ -1,0 +1,194 @@
+/// Tincan's background services: launchd agents on macOS and systemd user
+/// units on Linux. Nothing here starts one except `refresh`, which restarts
+/// what already runs.
+namespace tincan.service
+
+/// The app a macOS service starts through, so that Login Items shows its name.
+pub const APP_ID: str = "com.agenttincan.app"
+
+/// One service. The templates name __TINCAN_BINARY__, __HOME__ and __PATH__,
+/// which `install` knows, and the names in `vars`. `args` go in at __ARGS__: a
+/// line of its own in the plist's ProgramArguments, the end of the fixed words
+/// in the unit. A file that holds a secret has `mode` 0o600.
+pub struct Definition {
+    pub label: str, pub unit: str,
+    pub launchd: str, pub systemd: str,
+    pub vars: Vec<(str, str)> = [],
+    pub args: Vec<str> = [],
+    /// What to say on a system with neither.
+    pub unsupported: str,
+    pub mode: u32 = 0o644,
+}
+
+/// Where and for what program to install. Only `launcher` and `tool_dirs` ever
+/// need a value; the rest stands for this machine and its user.
+pub struct Target {
+    /// "darwin" or "linux".
+    pub system: str = "",
+    pub home: str = "",
+    /// The tincan program to run; the one running now, by its public name.
+    pub binary: str = "",
+    /// The launcher in Agent Tincan.app on macOS, once it is installed and
+    /// known to accept `binary`. Without one the service runs tincan itself.
+    pub launcher: str = "",
+    /// Folders to put on the service's PATH after those of codex and claude.
+    pub tool_dirs: Vec<str> = [],
+}
+
+/// The file written, and the command that starts the service.
+pub struct Installed { pub path: str, pub next: str }
+
+pub struct Failed { pub message: str }
+
+fn failed(message: str) -> Failed { Failed { message: message.clone() } }
+
+/// The tincan program that services and other records name. That is never
+/// tincan-go, which a later release may leave out: when this is it, the answer
+/// is the tincan beside it.
+pub fn own_program() -> str needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let own = std.sys.Process.self_path() catch { _ => fail failed("cannot tell where this program is") }
+    public_program(own)
+}
+
+fn public_program(program: str) -> str needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(program) catch { _ => program.clone() }
+    if tincan.base_name(real) != "tincan-go" { return program.clone() }
+    let public = "${tincan.parent_dir(real)}/tincan"
+    let target = std.sys.Fs.resolve(public) catch { _ => return program.clone() }
+    let there = std.sys.Fs.stat(target) catch { _ => return program.clone() }
+    if there.kind == .File { public } else { program.clone() }
+}
+
+/// Writes `d` for this machine and neither loads nor starts it. Writing a
+/// service again replaces its file.
+pub fn install(d: Definition, t: Target) -> Installed needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failed } {
+    let system = if t.system != "" { t.system.clone() } else if std.os.target() is .MacOs { "darwin" } else { "linux" }
+    let home = if t.home != "" { t.home.clone() } else { std.sys.Env.var("HOME") ?? "" }
+    if home == "" { fail failed("$$HOME is not defined") }
+    let binary = if t.binary != "" { t.binary.clone() } else { own_program()? }
+    if !safe_path(binary) { fail failed("service binary ${tincan.quote(binary)} must be an absolute path without quotes, % or newlines") }
+    let vars = [("__TINCAN_BINARY__", binary), ("__HOME__", home.clone()), ("__PATH__", search_path(system, home, t.tool_dirs))]
+    let filled: Vec<(str, str)> = []
+    for (name, value) in vars { filled.push((name.clone(), value.clone())) }
+    for (name, value) in d.vars { filled.push((name.clone(), value.clone())) }
+    if system == "darwin" {
+        let lines = ""
+        for a in d.args { lines = "$lines    <string>${xml_text(a)}</string>\n" }
+        let body = once(fill(d.launchd, filled, xml_text), "    __ARGS__\n", lines)
+        if t.launcher != "" { body = through(body, t.launcher) catch { e => fail failed("${d.label}: ${e.message}") } }
+        make_folders("$home/Library/Logs", 0o755)?
+        let path = "$home/Library/LaunchAgents/${d.label}.plist"
+        put(path, body, d.mode)?
+        return Installed { path, next: "launchctl bootstrap gui/${std.os.current_euid() ?? 0} $path" }
+    }
+    if system == "linux" {
+        // systemd expands $ in a command; $$ is a plain one.
+        let words = ""
+        for a in d.args { words = "$words \"${unit_text(a).replace("$$", "$$$$")}\"" }
+        let path = "$home/.config/systemd/user/${d.unit}"
+        put(path, once(fill(d.systemd, filled, unit_text), "__ARGS__", words), d.mode)?
+        return Installed { path, next: "systemctl --user daemon-reload && systemctl --user enable --now ${d.unit}" }
+    }
+    fail failed(d.unsupported)
+}
+
+/// Whether `path` can stand in a plist and in a unit's command as it is.
+pub fn safe_path(path: str) -> bool {
+    if !path.starts_with("/") { return false }
+    for bad in ["\"", "\n", "\r", "\0", "%"] { if path.contains(bad) { return false } }
+    true
+}
+
+fn put(path: str, body: str, mode: u32) needs { std.os.Libc, std.sys.Fs } fails { Failed } {
+    make_folders(tincan.parent_dir(path), 0o755)?
+    tincan.replace_file(path, std.bytes.of_str(body), mode) catch { e => fail failed("cannot write $path: ${tincan.os_reason(e)}") }
+}
+
+fn make_folders(path: str, mode: u32) needs { std.sys.Fs } fails { Failed } {
+    if path == "/" || path == "." || (std.sys.Fs.exists(path) ?? false) { return }
+    make_folders(tincan.parent_dir(path), mode)?
+    std.sys.Fs.create_dir_mode(path, mode) catch { e => if e.kind != .Exists { fail failed("cannot make the folder $path: ${tincan.os_reason(e)}") } }
+}
+
+/// The PATH a service runs with, as it does not get a login shell's: where
+/// codex and claude are now, `more`, the user's own folders for programs, then
+/// the system's. A folder that a PATH or a service file cannot hold is left out.
+fn search_path(system: str, home: str, more: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dirs: Vec<str> = []
+    for tool in ["codex", "claude"] { if std.sys.which(tool, .BinaryOnly) is .Some(p) { dirs.push(tincan.parent_dir(std.path.normalize(p))) } }
+    for d in more { dirs.push(d.clone()) }
+    for d in [".local/bin", ".npm-global/bin", "bin"] { dirs.push(std.path.normalize("$home/$d")) }
+    if system == "darwin" { dirs.push("/opt/homebrew/bin") }
+    for d in ["/usr/local/bin", "/usr/bin", "/bin"] { dirs.push(d.clone()) }
+    let out: Vec<str> = []
+    for d in dirs {
+        let odd = !d.starts_with("/") || out.contains(d)
+        for bad in [":", "\n", "\r", "\0", "\""] { if d.contains(bad) { odd = true } }
+        if !odd { out.push(d.clone()) }
+    }
+    std.text.join(out, ":")
+}
+
+/// `text` with every name in `vars` replaced by its escaped value. A name inside
+/// a value stays.
+fn fill(text: str, vars: Vec<(str, str)>, escape: |str| -> str) -> str {
+    let out = std.text.Builder.new()
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let hit = false
+        if text.byte(at) == '_' {
+            for (name, value) in vars {
+                if text[at..].starts_with(name) {
+                    out.push_str(text[from..at])
+                    out.push_str(escape(value))
+                    at += name.len()
+                    from = at
+                    hit = true
+                    break
+                }
+            }
+        }
+        if !hit { at += 1 }
+    }
+    out.push_str(text[from..])
+    out.finish()
+}
+
+fn once(text: str, name: str, value: str) -> str {
+    let at = text.find(name) catch { NotFound => return text.clone() }
+    "${text[0..at]}$value${text[at + name.len()..]}"
+}
+
+/// Makes a plist start through `launcher`: it becomes the first program
+/// argument, before tincan, and the app is named as the owner of the service.
+fn through(body: str, launcher: str) -> str fails { Failed } {
+    let head = "<key>ProgramArguments</key>\n  <array>\n"
+    let tail = "</dict>\n</plist>\n"
+    if !body.contains(head) || !body.ends_with(tail) { fail failed("launchd template has no ProgramArguments array to wrap") }
+    let first = once(body, head, "$head    <string>${xml_text(launcher)}</string>\n")
+    "${first[0..first.len() - tail.len()]}  <key>AssociatedBundleIdentifiers</key>\n  <array>\n    <string>$APP_ID</string>\n  </array>\n$tail"
+}
+
+/// `s` as text in a plist, escaped as Go does it.
+fn xml_text(s: str) -> str {
+    let out = std.text.Builder.new()
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("&#34;"),
+            '\'' => out.push_str("&#39;"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\t' => out.push_str("&#x9;"),
+            '\n' => out.push_str("&#xA;"),
+            '\r' => out.push_str("&#xD;"),
+            // XML has no way to write these.
+            _ => if c < 32 || c == 0xFFFE || c == 0xFFFF { out.push_str("\u{FFFD}") } else { out.push_str(std.text.from_scalar(c)) },
+        }
+    }
+    out.finish()
+}
+
+/// `s` inside a quoted value of a systemd unit.
+fn unit_text(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%") }

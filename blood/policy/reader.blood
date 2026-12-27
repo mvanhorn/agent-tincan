@@ -1,0 +1,159 @@
+namespace tincan.policy
+
+// Reads approval.json as Go's encoding/json does, and more strictly than
+// std.json: a repeated key or a null is refused wherever it stands, because
+// either could hide a rule the owner meant to set.
+
+@derive(Copy)
+enum Shape { Object, Array, Text, Other }
+
+/// One value: where it stands in the file, and what is in it. A string's text
+/// has bytes that are not UTF-8 replaced, as Go replaces them.
+struct Node { shape: Shape, from: u64, to: u64, text: str, keys: Vec<str>, items: Vec<Node> }
+
+/// The text is not JSON, or has a repeated key or a null.
+@derive(Copy)
+struct Bad {}
+
+/// Go's decoder stops at this many levels.
+const MAX_LEVELS: u64 = 10_000
+
+fn spaces(raw: [u8], mut at: u64) {
+    while at < raw.len() && (raw[at] == ' ' || raw[at] == '\t' || raw[at] == '\n' || raw[at] == '\r') { at += 1 }
+}
+
+fn next(raw: [u8], at: u64) -> u8 { if at < raw.len() { raw[at] } else { 0 } }
+
+/// The value that starts at or after `at`, which moves past it.
+fn read_node(raw: [u8], mut at: u64, level: u64) -> Node fails { Bad } {
+    spaces(raw, mut at)
+    let from = at
+    let node = Node { shape: .Other, from, to: from, text: "", keys: [], items: [] }
+    let c = next(raw, at)
+    if c == '{' || c == '[' {
+        if level >= MAX_LEVELS { fail Bad {} }
+        node.shape = if c == '{' { .Object } else { .Array }
+        let end: u8 = if c == '{' { '}' } else { ']' }
+        at += 1
+        spaces(raw, mut at)
+        if next(raw, at) == end { at += 1; node.to = at; return node }
+        let seen = Set.new<str>()
+        while true {
+            if c == '{' {
+                spaces(raw, mut at)
+                if next(raw, at) != '"' { fail Bad {} }
+                let key = read_text(raw, mut at)?
+                if !seen.insert(std.text.lower(key)) { fail Bad {} }
+                node.keys.push(key)
+                spaces(raw, mut at)
+                if next(raw, at) != ':' { fail Bad {} }
+                at += 1
+            }
+            node.items.push(read_node(raw, mut at, level + 1)?)
+            spaces(raw, mut at)
+            let after = next(raw, at)
+            at += 1
+            if after == end { node.to = at; return node }
+            if after != ',' { fail Bad {} }
+        }
+    }
+    if c == '"' {
+        node.shape = .Text
+        node.text = read_text(raw, mut at)?
+    } else if c == 't' { word(raw, mut at, "true")? }
+    else if c == 'f' { word(raw, mut at, "false")? }
+    else { number(raw, mut at)? }
+    node.to = at
+    node
+}
+
+fn word(raw: [u8], mut at: u64, want: str) fails { Bad } {
+    for i in 0..want.len() { if next(raw, at + i) != want.byte(i) { fail Bad {} } }
+    at += want.len()
+}
+
+fn digits(raw: [u8], mut at: u64) fails { Bad } {
+    let from = at
+    while next(raw, at) >= '0' && next(raw, at) <= '9' { at += 1 }
+    if at == from { fail Bad {} }
+}
+
+fn number(raw: [u8], mut at: u64) fails { Bad } {
+    let from = at
+    if next(raw, at) == '-' { at += 1 }
+    if next(raw, at) == '0' { at += 1 } else { digits(raw, mut at)? }
+    if next(raw, at) == '.' { at += 1; digits(raw, mut at)? }
+    if next(raw, at) == 'e' || next(raw, at) == 'E' {
+        at += 1
+        if next(raw, at) == '+' || next(raw, at) == '-' { at += 1 }
+        digits(raw, mut at)?
+    }
+    let text = std.bytes.to_str(raw[from..at]) catch { std.Malformed { .. } => fail Bad {} }
+    let n = std.num.parse_f64(text) catch { std.Malformed { .. } => fail Bad {} }
+    if n - n != 0.0 { fail Bad {} }
+}
+
+fn hex4(raw: [u8], at: u64) -> u32 fails { Bad } {
+    let n: u32 = 0
+    for i in 0..4 {
+        let c = next(raw, at + i)
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail Bad {} }
+        n = n * 16 + d.to_u32()
+    }
+    n
+}
+
+/// The string whose opening quote is at `at`.
+fn read_text(raw: [u8], mut at: u64) -> str fails { Bad } {
+    let out = std.text.Builder.new()
+    at += 1
+    loop {
+        if at >= raw.len() { fail Bad {} }
+        let c = raw[at]
+        if c == '"' { at += 1; return out.finish() }
+        if c < 32 { fail Bad {} }
+        if c != '\\' {
+            let d = std.bytes.decode_utf8_at(raw, at) catch { std.Malformed { .. } => { let _ = out.push_scalar(0xfffd); at += 1; continue } }
+            out.push_char(d.c)
+            at += d.len
+            continue
+        }
+        let e = next(raw, at + 1)
+        at += 2
+        let _ = match e {
+            '"' | '\\' | '/' => out.push_scalar(e.to_u32()),
+            'b' => out.push_scalar(8),
+            'f' => out.push_scalar(12),
+            'n' => out.push_scalar(10),
+            'r' => out.push_scalar(13),
+            't' => out.push_scalar(9),
+            'u' => {
+                let n = hex4(raw, at)?
+                at += 4
+                if n >= 0xd800 && n < 0xdc00 && next(raw, at) == '\\' && next(raw, at + 1) == 'u' {
+                    let low = hex4(raw, at + 2)?
+                    if low >= 0xdc00 && low < 0xe000 { n = 0x10000 + (n - 0xd800) * 1024 + (low - 0xdc00); at += 6 }
+                }
+                out.push_scalar(if n >= 0xd800 && n < 0xe000 { 0xfffd } else { n })
+            },
+            _ => fail Bad {},
+        }
+    }
+}
+
+/// The name of a field as Go compares it, with no regard to case. Two letters
+/// outside ASCII count as `s` and `k`.
+fn folded(key: str) -> str { std.text.ascii_lower_str(key.replace("\u{17f}", "s").replace("\u{212a}", "k")) }
+
+/// `raw` with no space between its parts.
+fn compact(raw: [u8], mut out: std.bytes.Bytes) {
+    let inside = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        if inside && c == '\\' { out.push_byte(c); i += 1; if i < raw.len() { out.push_byte(raw[i]) }; i += 1; continue }
+        if c == '"' { inside = !inside }
+        if inside || !(c == ' ' || c == '\t' || c == '\n' || c == '\r') { out.push_byte(c) }
+        i += 1
+    }
+}

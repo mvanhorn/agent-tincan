@@ -250,6 +250,8 @@ type Server struct {
 	// upgrader installs the dist release over the relay binary; nil when off.
 	upgrader SelfUpgrader
 
+	rec Recorder
+
 	// statsMu guards statsCache and is held across the store read it
 	// fills from, so take it without s.mu.
 	statsMu    sync.Mutex
@@ -644,6 +646,10 @@ func limitBodies(h http.Handler) http.Handler {
 // so calls already in flight finish normally. Stop is idempotent.
 func (s *Server) Stop() { s.stopOnce.Do(func() { close(s.stopping) }) }
 
+// SetRecorder has rec told of the relay's timed work and pushes. Call it
+// before SetPusher and Run.
+func (s *Server) SetRecorder(rec Recorder) { s.rec = rec }
+
 // Run sweeps expired requests and leases, applies attachment retention at
 // start and every Attachments.SweepEvery, and, when agents are opted in to
 // request emails (SetEmailInboxes), polls their inboxes for replies at
@@ -662,14 +668,17 @@ func (s *Server) Run(ctx context.Context) {
 		wg.Go(func() { s.pollEmailRepliesEvery(ctx) })
 		defer wg.Wait()
 	}
+	s.rec.Timed("attachments")
 	s.SweepAttachments(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			s.rec.Timed("sweep")
 			s.Sweep(ctx)
 		case <-at.C:
+			s.rec.Timed("attachments")
 			s.SweepAttachments(ctx)
 		}
 	}
@@ -681,6 +690,7 @@ func (s *Server) pollEmailRepliesEvery(ctx context.Context) {
 	mt := time.NewTicker(s.cfg.EmailPollEvery)
 	defer mt.Stop()
 	for {
+		s.rec.Timed("email")
 		s.PollEmailReplies(ctx)
 		select {
 		case <-ctx.Done():
@@ -851,6 +861,7 @@ func (s *Server) agentOf(r *http.Request) (string, error) {
 		s.touchProject(res.Name, label)
 	}
 	markHeld(r, res.Name)
+	NoteAgent(r.Context(), res.Name)
 	if r.Method == http.MethodGet && r.URL.Path == "/v1/poll" {
 		supported, socketWake := false, false
 		for f := range strings.SplitSeq(r.Header.Get(client.FeaturesHeader), ",") {

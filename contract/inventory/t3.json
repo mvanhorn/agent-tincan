@@ -1,0 +1,93 @@
+{
+  "commands": {
+    "t3": [],
+    "t3 auth": [
+      "config",
+      "full-access",
+      "listen-host",
+      "no-browser",
+      "no-restart",
+      "remote-approve",
+      "require-mode",
+      "t3-home",
+      "t3-url",
+      "token-file",
+      "yolo"
+    ],
+    "t3 doctor": [
+      "config",
+      "json",
+      "t3-home",
+      "t3-url"
+    ],
+    "t3 install": [
+      "binary",
+      "config",
+      "default-model",
+      "default-project",
+      "default-provider",
+      "notify-expiry",
+      "override-shared",
+      "runtime-mode",
+      "start",
+      "t3-home",
+      "t3-url",
+      "wire-providers",
+      "yolo"
+    ],
+    "t3 models": [
+      "config",
+      "json",
+      "t3-home",
+      "t3-url"
+    ],
+    "t3 serve": [
+      "config",
+      "default-model",
+      "default-project",
+      "default-provider",
+      "notify-expiry",
+      "runtime-mode",
+      "t3-home",
+      "t3-url",
+      "yolo"
+    ],
+    "t3 switch": [
+      "config",
+      "effort",
+      "model",
+      "provider",
+      "t3-home",
+      "t3-url"
+    ],
+    "t3 threads": [
+      "config",
+      "json",
+      "limit",
+      "project",
+      "running",
+      "t3-home",
+      "t3-url"
+    ],
+    "t3 unwatch": [
+      "config",
+      "notify"
+    ],
+    "t3 watch": [
+      "config",
+      "events",
+      "note",
+      "notify",
+      "once"
+    ]
+  },
+  "background": {
+    "t3bridge.Bridge.Run": 2,
+    "t3bridge.MCPClient.StreamEvents": 1,
+    "t3bridge.RunOAuthPKCE": 1
+  },
+  "timed": {
+    "t3bridge.Bridge.runRetryLoop every b.cfg.RetryInterval": 1,
+    "t3bridge.MCPClient.StreamEvents every max(watchdogDur / 3, 50 * time.Millisecond)": 1
+  }
+}

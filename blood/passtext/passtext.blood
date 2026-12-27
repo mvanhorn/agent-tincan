@@ -1,0 +1,198 @@
+/// Reads what an agent asks the pass teammate for: one of the owner's web
+/// chats, and the web agent to open it on.
+namespace tincan.passtext
+
+/// One chat, by its site and id, and the agent it goes to.
+@derive(std.Eq)
+pub struct Request { pub source: str, pub conversation_id: str, pub to: str }
+
+/// The text is no pass request. `message` says what is wrong and the form.
+pub struct Unclear { pub message: str }
+
+const FORM: str = "\"from: <chat URL>\" (or \"from: <source> <conversation id>\") and \"to: <web agent>\", each on its own line"
+
+/// The sites whose chats can be read, as people know them.
+const SITES: str = "ChatGPT, claude.ai, Grok, Gemini and Copilot"
+
+/// Reads a "from:" line with a chat's URL, or its source and id, and a "to:"
+/// line with an agent, in either order and with nothing else.
+pub fn parse(body: str) -> Request fails { Unclear } {
+    read(body) catch { Unclear { message } => fail Unclear { message: "$message. A pass request is $FORM" } }
+}
+
+fn unclear(message: str) -> Unclear { Unclear { message: message.clone() } }
+
+fn read(body: str) -> Request fails { Unclear } {
+    let from: Option<str> = .None
+    let to: Option<str> = .None
+    for part in body.split("\n") {
+        let line = tincan.trim_space(part)
+        if line == "" { continue }
+        let colon = line.find(":") catch { NotFound => line.len() }
+        let key = if colon == line.len() { "" } else { std.text.lower(tincan.trim_space(line[0..colon])) }
+        let value = tincan.trim_space(line[std.num.min(colon + 1, line.len())..])
+        if key == "from" {
+            if from is .Some(_) { fail unclear("from: appears more than once") }
+            from = .Some(value)
+        } else if key == "to" {
+            if to is .Some(_) { fail unclear("to: appears more than once") }
+            to = .Some(value)
+        } else { fail unclear("unexpected line ${tincan.quote(cut(line, 60))}") }
+    }
+    let .Some(chat) = from else { fail unclear("there is no from: line naming the chat") }
+    let .Some(agent) = to else { fail unclear("there is no to: line naming the web chat teammate") }
+    if !is_word(agent, 64, "-_.") { fail unclear("${tincan.quote(cut(agent, 60))} is not an agent name") }
+    let c = read_chat(chat)?
+    Request { source: c.source, conversation_id: c.id, to: agent }
+}
+
+/// `s` cut to `n` characters, with a mark where it was cut.
+fn cut(s: str, n: u64) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    for c in s.chars() {
+        if i == n { out.push_str("…"); break }
+        out.push_char(c)
+        i += 1
+    }
+    out.finish()
+}
+
+/// Whether `s` has 1 to `most` letters, digits and `marks`, not a mark first.
+fn is_word(s: str, most: u64, marks: str) -> bool {
+    if s.len() == 0 || s.len() > most { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(tincan.is_letter(c) || tincan.is_digit(c) || i > 0 && std.bytes.count_byte(marks, c) > 0) { return false }
+    }
+    true
+}
+
+/// Whether `s` has `least` to `most` hex digits, or `extra`.
+fn is_hexes(s: str, least: u64, most: u64, extra: u8) -> bool {
+    if s.len() < least || s.len() > most { return false }
+    for i in 0..s.len() { if !(tincan.is_hex(s.byte(i)) || s.byte(i) == extra) { return false } }
+    true
+}
+
+struct Chat { source: str, id: str }
+
+/// A from: value: a chat's URL, or a source and an id.
+fn read_chat(from: str) -> Chat fails { Unclear } {
+    if from.contains("://") { return read_url(from)? }
+    let words: Vec<str> = []
+    for w in tincan.one_line(from).split(" ") { if w != "" { words.push(w.clone()) } }
+    if words.len() == 0 { fail unclear("from: names no chat") }
+    let source = std.text.lower(words[0])
+    if !(source == "chatgpt" || source == "claude-ai" || source == "grok" || source == "gemini" || source == "copilot") { fail unclear("${tincan.quote(cut(words[0], 40))} is not a chat site a pass reads ($SITES)") }
+    if words.len() != 2 { fail unclear("from: $source needs a conversation id after the source") }
+    let id = words[1].clone()
+    // Go takes ſ for an s here.
+    if std.text.ascii_lower_str(id.replace("ſ", "s")) == "latest" { fail unclear("a pass names one conversation, never \"latest\"") }
+    if !is_word(id, 128, "-_.") { fail unclear("invalid conversation id ${tincan.quote(id)}") }
+    Chat { source, id }
+}
+
+/// A link's host and decoded path, or `.None` when Go's net/url would not read
+/// it or it is not https.
+struct Link { host: str, path: Vec<u8> }
+
+fn read_link(link: str) -> Option<Link> {
+    for i in 0..link.len() { if link.byte(i) < 32 || link.byte(i) == 127 { return .None } }
+    let end = link.find("#") catch { NotFound => link.len() }
+    if end < link.len() { if tincan.unescaped(link[end + 1..]) is .None { return .None } }
+    if !std.text.ascii_lower_str(link).starts_with("https:") || end < 6 { return .None }
+    let rest = link[6..end].clone()
+    rest = rest[0..rest.find("?") catch { NotFound => rest.len() }].clone()
+    if !rest.starts_with("//") {
+        if rest.starts_with("/") { if tincan.unescaped(rest) is .Some(path) { return .Some(Link { host: "", path: path.clone() }) }; return .None }
+        return .Some(Link { host: "", path: [] })
+    }
+    rest = rest[2..].clone()
+    let slash = rest.find("/") catch { NotFound => rest.len() }
+    let host = rest[0..slash].clone()
+    if (try host.rfind("@")) is .Ok(at) {
+        if !tincan.valid_userinfo(host[0..at]) { return .None }
+        host = host[at + 1..].clone()
+    }
+    if !tincan.valid_host(host) { return .None }
+    let .Some(path) = tincan.unescaped(rest[slash..]) else { return .None }
+    .Some(Link { host, path: path.clone() })
+}
+
+/// The chat a link names, with the id as its site's readers keep it.
+fn read_url(link: str) -> Chat fails { Unclear } {
+    let .Some(l) = read_link(link) else { fail unclear("${tincan.quote(link)} is not a chat URL (want an https link to a conversation on $SITES)") }
+    // No path of a chat has a byte outside ASCII.
+    let path = std.bytes.to_str(l.path) ?? ""
+    let site = match l.host {
+        "chatgpt.com" => "ChatGPT", "claude.ai" => "claude.ai", "grok.com" => "Grok", "gemini.google.com" => "Gemini",
+        "www.perplexity.ai" => "Perplexity", "copilot.com" | "copilot.microsoft.com" => "Copilot",
+        _ => fail unclear("${tincan.quote(link)} is not a chat URL on $SITES"),
+    }
+    let words = path_words(path)
+    let n = words.len()
+    // Links to what no reader can read are refused by name.
+    let closed = if site == "ChatGPT" && n == 2 && words[0] == "dots" && is_hexes(words[1], 8, 64, '-') { "your dot" }
+        else if site == "claude.ai" && n == 2 && (words[0] == "duet" || words[0] == "messages") && words[1].starts_with("chan_") && is_word(words[1][5..], 64, "") && words[1].len() >= 13 { "Claude Duet" }
+        else if site == "Perplexity" && n == 2 && words[0] == "search" && is_word(words[1], 128, "-_") { "Perplexity" }
+        else { "" }
+    if closed != "" { fail unclear("$closed is not a history source, so its conversations cannot be read") }
+    let last = if n > 0 { words[n - 1].clone() } else { "" }
+    let wrong = unclear("${tincan.quote(link)} is not a $site conversation URL")
+    match site {
+        "ChatGPT" | "claude.ai" => {
+            // /c/<id> or /chat/<id>, after /g/<name> for a custom assistant.
+            let named = n == 4 && words[0] == "g" && is_named(words[1], 0)
+            if !(n == 2 || named) || !(words[n - 2] == "c" || words[n - 2] == "chat") || !is_word(last, 128, "-_") { fail wrong }
+            Chat { source: if site == "ChatGPT" { "chatgpt" } else { "claude-ai" }, id: last }
+        },
+        "Grok" => {
+            if n != 2 || words[0] != "c" || !is_word(last, 128, "-_") { fail wrong }
+            Chat { source: "grok", id: last }
+        },
+        "Gemini" => {
+            // /app/<id> or /gem/<name>/<id>, after /u/<n> for another account.
+            let at: u64 = if n > 2 && words[0] == "u" && words[1].len() <= 2 && is_digits(words[1]) { 2 } else { 0 }
+            let id = if last.starts_with("c_") { last[2..].clone() } else { last.clone() }
+            let app = n == at + 2 && words[at] == "app"
+            let gem = n == at + 3 && words[at] == "gem" && is_named(words[at + 1], 128)
+            if !(app || gem) || !is_hexes(id, 8, 64, '0') { fail wrong }
+            Chat { source: "gemini", id: std.text.ascii_lower_str(id) }
+        },
+        "Copilot" => {
+            if n != 3 || words[0] != "chat" || words[1] != "conversation" || !is_uuid(last) { fail wrong }
+            Chat { source: "copilot", id: std.text.ascii_lower_str(last) }
+        },
+        _ => fail wrong,
+    }
+}
+
+/// The parts of a path between its slashes. One slash may end it. A path of
+/// another shape has none.
+fn path_words(path: str) -> Vec<str> {
+    if !path.starts_with("/") { return [] }
+    let end = if path.len() > 1 && path.ends_with("/") { path.len() - 1 } else { path.len() }
+    let out: Vec<str> = []
+    let inside = path[1..end].clone()
+    for w in inside.split("/") { if w == "" { return [] }; out.push(w.clone()) }
+    out
+}
+
+/// Whether `s` has letters, digits, - and _ only, at most `most` when not 0.
+fn is_named(s: str, most: u64) -> bool {
+    if s == "" || most > 0 && s.len() > most { return false }
+    for i in 0..s.len() { let c = s.byte(i); if !(tincan.is_letter(c) || tincan.is_digit(c) || c == '-' || c == '_') { return false } }
+    true
+}
+
+fn is_digits(s: str) -> bool {
+    for i in 0..s.len() { if !tincan.is_digit(s.byte(i)) { return false } }
+    s != ""
+}
+
+fn is_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 { if if i == 8 || i == 13 || i == 18 || i == 23 { s.byte(i) != '-' } else { !tincan.is_hex(s.byte(i)) } { return false } }
+    true
+}

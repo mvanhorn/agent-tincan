@@ -1,0 +1,14 @@
+namespace tincan.admin
+
+// The commands the owner runs a mesh with. ../cli.blood runs them.
+// None is here yet, so Go has them all.
+
+fn shape(name: str) -> Option<tincan.Shape> {
+    match name {
+        _ => .None,
+    }
+}
+
+fn run(name: str, g: tincan.Given, mut h: tincan.Handover) -> Option<u8> needs { tincan.Main } {
+    .None
+}

@@ -45,13 +45,6 @@ fn media_type(m: str) -> str {
     std.text.ascii_lower_str(m[0..at].trim().clone()).clone()
 }
 
-fn has_prefix(data: [u8], at: u64, want: str) -> bool {
-    let w = std.bytes.of_str(want)
-    if data.len() < at + w.len() { return false }
-    for i in 0..w.len() { if data[at + i] != w[i] { return false } }
-    true
-}
-
 /// The image type `data` starts as, or "".
 fn image_type(data: [u8]) -> str {
     if data.len() >= 8 && data[0] == 0x89 && has_prefix(data, 1, "PNG\r\n") && data[6] == 0x1a && data[7] == 0x0a { return "image/png" }

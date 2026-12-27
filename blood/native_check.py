@@ -3,7 +3,7 @@ everyday work without its Go companion, and survives a companion that dies.
 
 Usage: native_check.py BLOOD_TINCAN GO_TINCAN RELAY_TEST_BINARY
 """
-import os, re, shutil, subprocess, sys, time, urllib.request
+import gc, os, re, shutil, subprocess, sys, time, urllib.request
 
 here = os.path.dirname(os.path.abspath(__file__))
 blood, gobin, relaybin = map(os.path.abspath, sys.argv[1:4])
@@ -31,7 +31,14 @@ def sections(file):
     """Runs the parts of `file` that start with "#: name" side by side, each in a
     process of its own. ONLY=name runs one of them in this process."""
     head, *parts = open(file).read().split("\n#: "); names = [p.split("\n")[0] for p in parts]; only = os.environ.get("ONLY")
-    if only: exec(compile("\n" * (head + "".join("\n#: " + p for p in parts[:names.index(only)])).count("\n") + "\n#: " + parts[names.index(only)], file, "exec"), globals()); return
+    if only:
+        try: exec(compile("\n" * (head + "".join("\n#: " + p for p in parts[:names.index(only)])).count("\n") + "\n#: " + parts[names.index(only)], file, "exec"), globals()); return
+        except BaseException:
+            # What failed may be how a program ended, or that it did not.
+            for p in [p for p in gc.get_objects() if isinstance(p, subprocess.Popen) and "tincan" in str(p.args)]:
+                if p.poll() is None: where(p)
+                else: print(f"{p.args} ended with {p.returncode}")
+            raise
     ran = [(n, subprocess.Popen([sys.executable, "-u", file, blood, gobin, relaybin], env={**os.environ, "ONLY": n}, stdout=-1, stderr=subprocess.STDOUT, text=True)) for n in names]
     said = [(n, p.communicate()[0], p.returncode) for n, p in ran]
     for n, out, code in said: print(out, end="" if code == 0 else f"FAIL {n}\n")

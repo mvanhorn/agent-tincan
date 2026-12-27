@@ -1,0 +1,59 @@
+namespace tincan
+
+// What a URL may hold, as Go's net/url reads one.
+
+fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn is_hex(c: u8) -> bool { is_digit(c) || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' }
+
+/// The bytes of `s` with its %XX read, or `.None` when one is broken.
+fn unescaped(s: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '%' { out.push(s.byte(i)); i += 1; continue }
+        if i + 2 >= s.len() || !is_hex(s.byte(i + 1)) || !is_hex(s.byte(i + 2)) { return .None }
+        out.push((std.text.from_hex(s[i + 1..i + 3]) catch { std.Malformed { .. } => return .None })[0])
+        i += 3
+    }
+    .Some(out)
+}
+
+/// Whether `s` is a colon and digits, or nothing.
+fn valid_port(s: str) -> bool {
+    if s == "" { return true }
+    if s.byte(0) != ':' { return false }
+    for i in 1..s.len() { if !is_digit(s.byte(i)) { return false } }
+    true
+}
+
+/// Whether Go would read `host`, which can have a port, at all.
+fn valid_host(host: str) -> bool {
+    if host.starts_with("[") {
+        let end = host.rfind("]") catch { NotFound => return false }
+        let inside = host[1..end].clone()
+        inside = inside[0..inside.find("%25") catch { NotFound => inside.len() }].clone()
+        return valid_port(host[end + 1..]) && (try std.sys.Ipv6Addr.parse(inside)) is .Ok(_)
+    }
+    if host.contains("[") { return false }
+    if (try host.find(":")) is .Ok(colon) { if !valid_port(host[colon..]) { return false } }
+    let i: u64 = 0
+    while i < host.len() {
+        let c = host.byte(i)
+        if c == '%' {
+            // Only bytes outside ASCII may be written this way in a host.
+            if i + 2 >= host.len() || !is_hex(host.byte(i + 1)) || !is_hex(host.byte(i + 2)) || is_digit(host.byte(i + 1)) && host.byte(i + 1) < '8' && host[i..i + 3] != "%25" { return false }
+            i += 3
+            continue
+        }
+        if !(c >= 128 || is_letter(c) || is_digit(c) || std.bytes.count_byte("-._~!$&'()*+,;=:[]<>\"", c) > 0) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Whether Go would read `s` before the @ of a host.
+fn valid_userinfo(s: str) -> bool {
+    for i in 0..s.len() { let c = s.byte(i); if !(is_letter(c) || is_digit(c) || std.bytes.count_byte("-._:~!$&'()*+,;=%@", c) > 0) { return false } }
+    unescaped(s) is .Some(_)
+}

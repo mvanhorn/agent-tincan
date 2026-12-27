@@ -1,0 +1,31 @@
+namespace tincan.service
+
+const PLIST: str = "<key>ProgramArguments</key>\n  <array>\n    <string>__TINCAN_BINARY__</string>\n    __ARGS__\n  </array>\n</dict>\n</plist>\n"
+
+test "a value is filled in once, escaped, and never read as a name" {
+    assert fill("__A__/__B__ __C__", [("__A__", "<__B__>"), ("__B__", "x&y")], xml_text) == "&lt;__B__&gt;/x&amp;y __C__"
+    assert unit_text("50% of \"a\\b\"") == "50%% of \\\"a\\\\b\\\""
+}
+
+test "a service goes through the launcher only when its plist has the place for it" {
+    let got = through(PLIST, "/A & B/agent-tincan")?
+    assert got.starts_with("<key>ProgramArguments</key>\n  <array>\n    <string>/A &amp; B/agent-tincan</string>\n    <string>__TINCAN_BINARY__</string>\n")
+    assert got.ends_with("<string>com.agenttincan.app</string>\n  </array>\n</dict>\n</plist>\n")
+    let bad = try { through("<plist></plist>\n", "/x")? }
+    assert bad is .Err(_)
+}
+
+test "a program path that a service file cannot hold is refused" {
+    assert safe_path("/opt/a b/tincan")
+    for p in ["tincan", "", "/a\"b", "/a%b", "/a\nb"] { assert !safe_path(p) }
+}
+
+test "what a plist runs is told apart from the launcher before it" {
+    let of = std.json.Value.parse("{\"ProgramArguments\":[\"/h/Agent Tincan.app/Contents/MacOS/agent-tincan\",\"/h/tincan\",\"notes\",\"serve\"]}")?
+    let Some(j) = job_of(of) else { assert false; return }
+    assert j.target == "/h/tincan" && j.launcher.starts_with("/h/Agent") && j.args == ["notes", "serve"] && j.is_notes("com.example.x")
+    let keyed = std.json.Value.parse("{\"Program\":\"/h/tincan\",\"ProgramArguments\":[\"any\",\"relay\"]}")?
+    let Some(k) = job_of(keyed) else { assert false; return }
+    assert k.target == "/h/tincan" && k.launcher == "" && k.args == ["relay"] && !k.is_notes("com.example.x")
+    assert job_of(std.json.Value.parse("{\"ProgramArguments\":[1]}")?) is .None
+}

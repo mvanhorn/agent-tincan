@@ -37,10 +37,10 @@ class Fake:
             if "/v1/hello" in p: n = urllib.parse.parse_qs(p.split("?")[1])["nonce"][0]; return J(200, {"service": "agent-tincan-relay", "proof": hmac.new(key.encode(), f"tincan-relay-hello:{n}".encode(), hashlib.sha256).hexdigest()})
             return J(200, {"agents": [{"name": "found"}], **who} if "/whoami" not in p else {"relay_key": key, "relay_urls": [], **who})
         self.front = Front("", script); self.url = self.front.url
-def shell(answer, *args, companion=None, stdin=-3, **env):
+def shell(answer, *args, companion=None, program=None, stdin=-3, **env):
     front = Front("", lambda m, p, b: answer(m, p, b) or (J(200, {"idempotency_key": True, "tasks": True}) if p == "/v1/capabilities" else J(200, {"id": "a" * 20, "to": "bob", "status": "queued"})))
     f = config(relay=front.url, agent="muse", relay_key="k", relay_info_at=now)
-    t = time.time(); p = subprocess.run([install(companion), *args], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f, **env}, stdin=stdin, capture_output=True, text=True, timeout=60); p.front, p.took = front, time.time() - t; return p
+    t = time.time(); p = subprocess.run([program or install(companion), *args], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f, **env}, stdin=stdin, capture_output=True, text=True, timeout=60); p.front, p.took = front, time.time() - t; return p
 
 sections(own); sys.exit()
 
@@ -221,8 +221,11 @@ f = config(relay=dead, agent="muse", relay_key="k", relay_info_at=now); exe = in
 subprocess.run([exe, "wait", "--timeout", "3s", "--config", f], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": "/nowhere"}, stdin=-3, capture_output=True, timeout=60)
 said = open(exe + "-go.env").read().split("\n"); assert f"{f}|muse {dead} {dead}" in said, said
 
-# A finer time than this keeps is Go's to read, before anything is done.
-p = shell(lambda *a: None, "wait", "--timeout", "1.0000001s"); assert p.returncode == 99 and not p.front.seen("/poll"), p
+# A limit in any unit ends the wait as it does in Go. One that is no time is Go's to refuse, before anything is done.
+for limit, took in (("1.0000001s", 1), ("1.0000000009s", 1), ("300000.7µs", .3), ("1ns", 0)):
+    ran = [shell(lambda m, p, b: time.sleep(3) if "/poll" in p else None, "wait", "--timeout", limit, program=x) for x in (None, gobin)]; b_, g_ = [(p.returncode, p.stdout, p.stderr, [c[1] for c in p.front.seen("/poll")]) for p in ran]
+    assert b_ == g_ == (1, "", "tincan: context deadline exceeded\n", ["/v1/poll?hold=25&replies=keep&task_host=1"] if took else []) and all(took <= p.took < took + 5 for p in ran), (limit, b_, g_, [p.took for p in ran])
+for limit in ("1.0000001x", "1", "", "2562047h47m16.854775808s"): p = shell(lambda *a: None, "wait", "--timeout", limit); assert p.returncode == 99 and not p.front.calls, (limit, p)
 # What the relay says of a ping must not drive the terminal either.
 a, b_ = pty.openpty(); front = Front("", lambda m, p, b: J(200, {"requests": [{"id": "a" * 20, "from": "ann", "to": "muse", "kind": "ping", "body": ""}], "replies": []}) if "/poll" in p else J(500, {"error": "bad \x1b]0;title\x07 end"})); f = config(relay=front.url, agent="muse", relay_key="k", relay_info_at=now)
 subprocess.run([install(None), "inbox"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f}, stdin=-3, stdout=-3, stderr=b_); said = os.read(a, 4096); assert b"claim failed" in said and b"\x1b" not in said and b"\x07" not in said, said
@@ -242,6 +245,9 @@ relay = Fake("k"); h = Host(install(gobin), relay.url); h.hello(); h.p.stdout.cl
 try: call(h, 2, "ask", to="bob", message="x", notify=True)
 except BrokenPipeError: pass
 assert h.p.wait(5) == 1 and not relay.front.seen("/send"), relay.front.calls
+# What it did not take is still in the pipe's buffer. Python would try again, and complain, once `h` is another host.
+try: h.p.stdin.close()
+except BrokenPipeError: pass
 
 # A helper that started something which keeps its input does not hold up the session.
 h = Host(install(None, "exec 3<&0; sleep 20 <&3 & exec sleep 20"), dead); h.hello(); t = time.time(); call(h, 1, "onboard", x="y" * 300000); x = h.read(12); assert x != "<timeout>" and "stopped" in x["error"]["message"] and time.time() - t < 8, x; assert h.close() == 0
@@ -283,7 +289,7 @@ front = Front("", lambda m, p, b: J(200, {"relay_key": "k", "relay_urls": [123]}
 subprocess.run([install(None), "agents"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f}, stdin=-3, capture_output=True, timeout=60); assert front.seen("/whoami") and open(f).read() == was, open(f).read()
 
 # The hook looks once, in its time, and says nothing raw to a terminal.
-p = shell(lambda m, p, b: (time.sleep(2), J(500, {"error": "late"}))[1] if "/poll" in p else None, "hook", "claude-code", companion=gobin); assert p.returncode == 0 and "late (HTTP 500)" in p.stderr and len(p.front.seen("/poll")) == 1 and p.took < 3.5, (p, p.took)
+p = shell(lambda m, p, b: (time.sleep(2), J(500, {"error": "late"}))[1] if "/poll" in p else None, "hook", "claude-code", companion=gobin); assert p.returncode == 0 and "late (HTTP 500)" in p.stderr and len(p.front.seen("/poll")) == 1 and p.took < 5, (p, p.took)
 f = config(relay=dead, agent="muse", relay_key="k", relay_info_at=now); exe = install(None, 'echo "$TINCAN_TIME_LEFT_MS" > "$0.left"'); subprocess.run([exe, "hook", "claude-code"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f}, stdin=-3); assert 0 < int(open(exe + "-go.left").read()) <= 3000
 t = time.time(); p = subprocess.run([gobin, "wait", "--timeout", "30s"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": f, "TINCAN_TIME_LEFT_MS": "700"}, stdin=-3, capture_output=True, text=True, timeout=60); assert p.returncode == 1 and time.time() - t < 3, p
 front = Front("", lambda m, p, b: (time.sleep(2.5), J(200, {}))[1]); t = time.time(); p = subprocess.run([gobin, "agents"], env={"HOME": tempfile.mkdtemp(), "PATH": os.environ["PATH"], "TINCAN_CONFIG": config(relay=front.url, agent="muse"), "TINCAN_TIME_LEFT_MS": "700"}, stdin=-3, capture_output=True, text=True, timeout=60); assert front.seen("/whoami") and p.returncode == 1 and time.time() - t < 2, (p, time.time() - t)

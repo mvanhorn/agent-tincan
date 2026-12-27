@@ -1,0 +1,164 @@
+{
+  "commands": {
+    "doctor": [
+      "config",
+      "json"
+    ],
+    "invite": [
+      "ask",
+      "for",
+      "guest",
+      "kind",
+      "no-hold",
+      "relay",
+      "socket"
+    ],
+    "join": [
+      "proxy",
+      "proxy-credentials-from-env",
+      "relay",
+      "replace",
+      "request"
+    ],
+    "listen": [
+      "exec",
+      "max-workers",
+      "once",
+      "per-request",
+      "timeout",
+      "worktree"
+    ],
+    "listen install": [
+      "binary",
+      "wake"
+    ],
+    "listen refresh": [],
+    "rejoin": [
+      "name",
+      "proxy",
+      "proxy-credentials-from-env",
+      "relay"
+    ],
+    "relay install": [
+      "admin",
+      "admin-login",
+      "admin-tag",
+      "binary",
+      "chatgpt-gateway",
+      "dist",
+      "file-all-asks",
+      "gateway-hostname",
+      "gateway-listen",
+      "gateway-url",
+      "hostname",
+      "listen",
+      "no-auto-rebind",
+      "notes-ttl",
+      "owner-notice-after",
+      "port",
+      "release-url",
+      "reply-grace",
+      "self-upgrade",
+      "state-dir",
+      "task-briefing",
+      "task-briefing-zone",
+      "task-notice-ack-timeout",
+      "task-nudge-after",
+      "task-returned-close-after",
+      "task-stall-after",
+      "task-zone",
+      "unanswered-question-after",
+      "upgrade-exit",
+      "urgent-claim-lease",
+      "urgent-per-hour",
+      "urgent-wake-grace",
+      "wake-grace"
+    ],
+    "relay-upgrade": [
+      "force",
+      "from-github",
+      "latest",
+      "relay",
+      "socket",
+      "wait"
+    ],
+    "relay-watch": [
+      "after",
+      "alert-cmd",
+      "config",
+      "every"
+    ],
+    "relay-watch install": [
+      "after",
+      "alert-cmd",
+      "binary",
+      "config",
+      "every"
+    ],
+    "release-tools": [],
+    "release-tools cws-auth": [
+      "credentials",
+      "port",
+      "timeout"
+    ],
+    "release-tools cws-upload": [
+      "credentials",
+      "dry-run",
+      "publish",
+      "publish-only"
+    ],
+    "services": [],
+    "services refresh": [
+      "restart",
+      "revert"
+    ],
+    "tincan": [
+      "agent",
+      "config"
+    ],
+    "upgrade": [
+      "check",
+      "force",
+      "relay"
+    ],
+    "window": [],
+    "window install": [
+      "binary",
+      "claude",
+      "cmux",
+      "config",
+      "dir",
+      "max-windows",
+      "start",
+      "starts",
+      "terminal",
+      "timeout"
+    ],
+    "window open": [
+      "claude",
+      "cmux",
+      "dir",
+      "request",
+      "starts",
+      "terminal"
+    ],
+    "window serve": [
+      "claude",
+      "cmux",
+      "dir",
+      "max-windows",
+      "starts",
+      "terminal",
+      "timeout"
+    ]
+  },
+  "background": {
+    "cli.cwsAuth": 1,
+    "cli.keepWorkerClaim": 1,
+    "cli.listenPerRequest": 1
+  },
+  "timed": {
+    "cli.keepWorkerClaim every listenWorkerReclaimEvery": 1,
+    "watch.Watcher.Run every every": 1
+  }
+}

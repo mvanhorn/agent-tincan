@@ -18,12 +18,18 @@ fn when(v: std.json.Value, key: str) -> Option<i64> {
     moment(s)
 }
 
+/// The last moment handled here, in 2258. Sums with a later one might not fit.
+const LAST_MOMENT: i64 = 9_100_000_000 * SECOND
+
 /// An RFC 3339 time as Unix nanoseconds, or `.None` when it is not one or is so
 /// far off (before 1748 or after 2258) that sums with it would not fit.
 fn moment(s: str) -> Option<i64> {
     let t = std.time.parse_rfc3339(s) catch { std.Malformed { .. } => return .None }
-    if t.ns < -7_000_000_000 * SECOND || t.ns > 9_100_000_000 * SECOND { .None } else { .Some(t.ns) }
+    if t.ns < -7_000_000_000 * SECOND || t.ns > LAST_MOMENT { .None } else { .Some(t.ns) }
 }
+
+/// The moment `d` nanoseconds after `now`, or `.None` when it is too far off.
+fn later(now: i64, d: i64) -> Option<i64> { if d > LAST_MOMENT - now { .None } else { .Some(now + d) } }
 
 fn items(v: std.json.Value, key: str) -> u64 {
     if v.get_view(key) is .Some(x) { if x.is_array() { x.len() } else { 0 } } else { 0 }
@@ -35,6 +41,27 @@ fn plural(n: i64, one: str, many: str) -> str {
 
 fn is_space(c: u32) -> bool {
     (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// `s` without white space at its ends, Unicode's included.
+fn trim_space(s: str) -> str {
+    let from: u64 = s.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let n: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if !is_space(c) { if from == s.len() { from = at }; to = at + n }
+        at += n
+    }
+    if to == 0 { "" } else { s[from..to].clone() }
+}
+
+/// Whether `want` is what `data` has at `at`.
+fn has_prefix(data: [u8], at: u64, want: str) -> bool {
+    let w = std.bytes.of_str(want)
+    if data.len() < at + w.len() { return false }
+    for i in 0..w.len() { if data[at + i] != w[i] { return false } }
+    true
 }
 
 /// `s` with every run of white space made one space and none at the ends.

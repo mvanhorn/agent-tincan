@@ -1,0 +1,65 @@
+/// A separate program for contract/shared_contract.py, never part of tincan.
+/// It answers one JSON job a line on standard input with one JSON line, as
+/// TestShared in shared_test.go does with the Go program's packages.
+namespace driver
+
+bundle Needs = { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Stdio }
+
+/// What the jobs of one policy scenario share.
+struct State { approval: tincan.policy.Approval, policy: tincan.policy.Policy }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.sys.FsSys } {
+        try { serve()?; 0 } catch { std.sys.IoError { .. } => 1 }
+    }
+}
+
+fn serve() needs { Needs } fails { std.sys.IoError } {
+    let state = State { approval: tincan.policy.no_file(), policy: tincan.policy.new(tincan.policy.no_file(), 0) }
+    let input = std.bytes.Bytes.new()
+    let more = true
+    while more {
+        let end = input.view_of().find_byte(0, input.len(), '\n')
+        if end == input.len() {
+            more = std.sys.Stdio.read_in(mut input)? > 0
+            continue
+        }
+        let line = input.to_str_range(0, end) ?? ""
+        input.consume(end + 1)
+        let job = std.json.Value.parse(line) catch { std.json.Bad { .. } => std.json.Value.Null }
+        std.sys.Stdio.write_out("${run(mut state, job)}\n")?
+    }
+}
+
+fn run(mut state: State, job: std.json.Value) -> str needs { Needs } {
+    match tincan.field(job, "op") {
+        "policy" => policy(mut state, job)
+        "rules" => rules(mut state, job)
+        "pass" => pass(tincan.field(job, "text"))
+        "flags" => flags(job)
+        "flagtable" => flag_table(tincan.field(job, "text") == "install")
+        "install" => install(job)
+        "refresh" => refresh(job)
+        "own program" => js(tincan.service.public_program(tincan.field(job, "path")))
+        "request" => request(job)
+        "callback" => callback(tincan.field(job, "url"))
+        "public" => public(tincan.field(job, "text"))
+        "proxy" => proxy(tincan.field(job, "url"))
+        "curl" => curl_version()
+        _ => "{\"error\":\"no such job\"}"
+    }
+}
+
+fn pass(text: str) -> str {
+    let got = try { tincan.passtext.parse(text)? }
+    match got { .Ok(r) => "{\"source\":${js(r.source)},\"id\":${js(r.conversation_id)},\"to\":${js(r.to)}}", .Err(e) => "{\"problem\":${js(e.message)}}" }
+}
+
+fn js(s: str) -> str { std.json.encode(s) }
+
+fn strs(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let list = tincan.node(v, key)
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(x.as_str() ?? "") } }
+    out
+}

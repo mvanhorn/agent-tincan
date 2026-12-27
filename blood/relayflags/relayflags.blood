@@ -1,0 +1,409 @@
+/// The flags of `tincan relay`. `tincan relay install` takes and checks the
+/// same ones, so a service runs with exactly what the relay takes.
+namespace tincan.relayflags
+
+/// `Length` is a duration such as 1h30m and `List` may come several times,
+/// each time with several values between commas.
+@derive(std.Eq, Copy)
+pub enum Kind { Text, Number, Switch, Length, List }
+
+/// A flag, with its default as it is shown.
+pub struct Flag { pub name: str, pub kind: Kind, pub fallback: str, pub usage: str }
+
+/// Where `tincan relay-upgrade --from-github` finds this project's releases.
+pub const RELEASE_URL: str = "https://github.com/mvanhorn/agent-tincan/releases/download"
+
+/// Every flag of the relay, in no order that matters.
+const TABLE: [(str, Kind, str, str); 35] = [
+    ("listen", .Text, "", "bind this host tailnet IP (100.x.y.z) instead of starting tsnet"),
+    ("hostname", .Text, "tincan-relay", "tsnet node name"),
+    ("state-dir", .Text, "", "relay state: database, tsnet state, admin socket"),
+    ("port", .Number, "80", "port to serve the agent API on"),
+    ("admin", .List, "", "machine names allowed to run admin commands (e.g. macbook-pro-44,iphone182)"),
+    ("admin-login", .List, "", "if set, admin machines must also be owned by one of these Tailscale logins"),
+    ("admin-tag", .Text, "", "Tailscale tag granting admin commands without a relay restart (e.g. tag:tincan-admin)"),
+    ("no-auto-rebind", .Switch, "false", "do not re-admit rebuilt machines automatically; they need a new invite"),
+    ("urgent-per-hour", .Number, "5", "maximum urgent requests per sender per hour"),
+    ("reply-grace", .Length, "1m0s", "how long a reply may go unread before a webhook or email agent is woken to read it"),
+    ("wake-grace", .Length, "10m0s", "how long a webhook or email agent may go without checking in after a wake before it shows as unanswered and the relay sends the same wake again"),
+    ("urgent-wake-grace", .Length, "2m0s", "--wake-grace while an urgent request to the agent is queued, when shorter: how soon a silent webhook or email agent is woken again and the asker is told"),
+    ("urgent-claim-lease", .Length, "10m0s", "how long a claim on an urgent request lasts without a reply or progress note before it is requeued, the target woken again and the asker told (other requests keep 30m)"),
+    ("owner-notice-after", .Number, "3", "how many wakes in a row a webhook or email agent may leave unanswered before the owner is told, once per silent episode, through the approval policy's notify destination"),
+    ("task-zone", .Text, "America/Los_Angeles", "IANA time zone for task due dates"),
+    ("task-briefing", .Text, "07:00", "daily task briefing time (HH:MM), or off"),
+    ("task-briefing-zone", .Text, "", "IANA time zone for the daily task briefing (defaults to --task-zone)"),
+    ("task-nudge-after", .Length, "15m0s", "how long without new progress before nudging a task assignee"),
+    ("task-stall-after", .Length, "30m0s", "how long without new progress before a task host is asked to act"),
+    ("task-returned-close-after", .Length, "1h0m0s", "how long to wait for the asker to follow up on a task returned by a host"),
+    ("task-notice-ack-timeout", .Length, "10m0s", "how long after a task notice is claimed to wait for the host's acknowledgment before retrying"),
+    ("file-all-asks", .Text, "auto", "file teammate asks as tasks: auto (when a task host is named), on, or off"),
+    ("unanswered-question-after", .Length, "4h0m0s", "how long a clarification waits before an unfinished ask is filed or a quiet task is surfaced"),
+    ("notes-ttl", .Length, "720h0m0s", "how long a request to a notes-kind agent waits unanswered before it expires (other kinds keep 24h)"),
+    ("dist", .Text, "", "serve tincan release binaries (tincan_<os>_<arch>, checksums.txt, VERSION) from this directory for tincan upgrade"),
+    ("upgrade-exit", .Switch, "false", "after tincan relay-upgrade, exit with status 75 for a supervisor to restart the relay instead of re-executing it"),
+    ("release-url", .Text, "", "let tincan relay-upgrade --from-github download releases from <url>/<tag>/<file> (for this project: https://github.com/mvanhorn/agent-tincan/releases/download); off when empty"),
+    ("chatgpt-gateway", .Switch, "false", "serve the public ChatGPT MCP gateway through Tailscale Funnel (OAuth-protected)"),
+    ("gateway-hostname", .Text, "tincan-gateway", "tsnet node name for the Funnel gateway"),
+    ("gateway-listen", .Text, "", "serve the gateway on this plain-HTTP address instead of Funnel (put your own TLS proxy in front)"),
+    ("gateway-url", .Text, "", "public https URL of the gateway when using --gateway-listen"),
+    // Every command of tincan takes these two.
+    ("agent", .Text, "", "use the named agent's config (<config-dir>/<name>.json; overrides TINCAN_CONFIG)"),
+    ("config", .Text, "", "agent client config file (overrides TINCAN_CONFIG)"),
+    // Only `tincan relay install` takes these two.
+    ("binary", .Text, "", "tincan binary the service runs (default: this executable)"),
+    ("self-upgrade", .Switch, "false", "let tincan relay-upgrade update this relay: adds --dist <state-dir>/dist and --release-url https://github.com/mvanhorn/agent-tincan/releases/download unless you give them"),
+]
+const OF_INSTALL: u64 = 33
+
+/// Why the flags cannot be used, in Go's words.
+pub struct Bad { pub message: str }
+
+fn bad(message: str) -> Bad { Bad { message: message.clone() } }
+
+/// What a command line gave: each flag's value, whether it was set, and the
+/// words that are no flags. `help` is set by --help and -h.
+pub struct Given { flags: Vec<Flag>, values: Vec<str>, lists: Vec<Vec<str>>, was_set: Vec<bool>, pub rest: Vec<str>, pub help: bool }
+
+/// The flags with their defaults: the relay's, or with `install` also those of
+/// `tincan relay install`.
+pub fn defaults(install: bool) -> Given needs { std.sys.Env } {
+    let g = Given { flags: [], values: [], lists: [], was_set: [], rest: [], help: false }
+    for i in 0..(if install { TABLE.len() } else { OF_INSTALL }) {
+        let (name, kind, fallback, usage) = TABLE[i]
+        let value = if name == "state-dir" { default_state_dir() } else { fallback.clone() }
+        g.flags.push(Flag { name: name.clone(), kind, fallback: value.clone(), usage: usage.clone() })
+        g.values.push(value)
+        g.lists.push([])
+        g.was_set.push(false)
+    }
+    g
+}
+
+/// Every flag `g` takes, for a help text.
+pub fn Given.all(g: Given) -> Vec<Flag> {
+    let out: Vec<Flag> = []
+    for f in g.flags { out.push(Flag { name: f.name.clone(), kind: f.kind, fallback: f.fallback.clone(), usage: f.usage.clone() }) }
+    out
+}
+
+/// The folder the system keeps a user's settings in, or the current one.
+fn default_state_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if std.os.target() is .MacOs { return if home == "" { ".tincan-relay" } else { "$home/Library/Application Support/tincan-relay" } }
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if config.starts_with("/") { return "$config/tincan-relay" }
+    if config != "" || home == "" { ".tincan-relay" } else { "$home/.config/tincan-relay" }
+}
+
+fn place(g: Given, name: str) -> Option<u64> {
+    for i in 0..g.flags.len() { if g.flags[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Reads the words after `relay` or `relay install`. Which config file --agent
+/// and --config name is for the caller to settle, as for every other command.
+pub fn parse(args: Vec<str>, install: bool) -> Given needs { std.sys.Env } fails { Bad } {
+    let g = defaults(install)
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if word == "--" {
+            while i < args.len() { g.rest.push(args[i].clone()); i += 1 }
+            break
+        }
+        if word.len() < 2 || word.byte(0) != '-' { g.rest.push(word); continue }
+        if word.byte(1) != '-' {
+            // The one short flag is -h.
+            let at: u64 = 1
+            while at < word.len() {
+                if word.byte(at) != 'h' { fail bad("unknown shorthand flag: ${quote_char(word.byte(at).to_u32())} in -${std.bytes.to_str(std.bytes.of_str(word)[at..]) ?? ""}") }
+                g.help = true
+                at += 1
+            }
+            continue
+        }
+        let body = word[2..].clone()
+        if body.starts_with("-") || body.starts_with("=") { fail bad("bad flag syntax: $word") }
+        let end = body.find("=") catch { NotFound => body.len() }
+        let name = body[0..end].clone()
+        if name == "help" { g.help = if end == body.len() { true } else { switch_of("-h, --help", body[end + 1..].clone())? }; continue }
+        let .Some(at) = place(g, name) else { fail bad("unknown flag: --$name") }
+        if end < body.len() { g.set(name, body[end + 1..].clone())?; continue }
+        if g.flags[at].kind == .Switch { g.set(name, "true")?; continue }
+        if i == args.len() { fail bad("flag needs an argument: --$name") }
+        g.set(name, args[i])?
+        i += 1
+    }
+    if install && !g.help && g.rest.len() > 0 { fail bad("unknown command ${tincan.quote(g.rest[0])} for \"tincan relay install\"") }
+    g
+}
+
+/// `c` as Go's %q writes a character.
+fn quote_char(c: u32) -> str {
+    if c == '\'' { return "'\\''" }
+    if c == '"' { return "'\"'" }
+    let text = tincan.quote(std.text.from_scalar(c))
+    "'${text[1..text.len() - 1]}'"
+}
+
+/// Sets a flag as if the command line had it. A list grows.
+pub fn Given.set(mut g: Given, name: str, value: str) fails { Bad } {
+    let .Some(at) = place(g, name) else { fail bad("no such flag -$name") }
+    match g.flags[at].kind {
+        .Text => g.values[at] = value.clone(),
+        .Number => g.values[at] = "${number_of(name, value)?}",
+        .Switch => g.values[at] = "${switch_of(name, value)?}",
+        .Length => {
+            let .Some(n) = tincan.go_duration(value) else { fail wrong(name, value, "time: ${length_problem(value)}") }
+            g.values[at] = length_text(n)
+        },
+        .List => {
+            let more = list_of(name, value)?
+            for x in more { g.lists[at].push(x.clone()) }
+        },
+    }
+    g.was_set[at] = true
+}
+
+/// Whether the command line, or `set`, gave this flag.
+pub fn Given.is_set(g: Given, name: str) -> bool { if place(g, name) is .Some(at) { g.was_set[at] } else { false } }
+
+/// The value of a flag that is no list, as Go prints it.
+pub fn Given.text(g: Given, name: str) -> str { if place(g, name) is .Some(at) { g.values[at].clone() } else { "" } }
+
+fn wrong(name: str, value: str, why: str) -> Bad {
+    bad("invalid argument ${tincan.quote(value)} for \"${if name.starts_with("-") { name } else { "--$name" }}\" flag: $why")
+}
+
+fn switch_of(name: str, value: str) -> bool fails { Bad } {
+    match value {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => true,
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => false,
+        _ => fail wrong(name, value, "strconv.ParseBool: parsing ${tincan.quote(value)}: invalid syntax"),
+    }
+}
+
+/// A whole number as Go reads one in source text: 0x, 0o, 0b and 0 name another
+/// base, and _ may stand between digits.
+fn number_of(name: str, value: str) -> i64 fails { Bad } {
+    let syntax = wrong(name, value, "strconv.ParseInt: parsing ${tincan.quote(value)}: invalid syntax")
+    let less = value.starts_with("-")
+    let s = std.text.ascii_lower_str(if less || value.starts_with("+") { value[1..].clone() } else { value.clone() })
+    let base: u64 = 10
+    let i: u64 = 0
+    // An _ may follow the prefix, and otherwise only a digit.
+    let digit = false
+    if s.len() > 1 && s.byte(0) == '0' {
+        base = match s.byte(1) { 'x' => 16, 'o' => 8, 'b' => 2, _ => 0 }
+        if base == 0 { base = 8; i = 1 } else { i = 2 }
+        digit = true
+    }
+    if i == s.len() { fail syntax }
+    let n: u64 = 0
+    let over = false
+    while i < s.len() {
+        let c = s.byte(i)
+        i += 1
+        if c == '_' { if !digit || i == s.len() { fail syntax }; digit = false; continue }
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else { 99 }
+        if d >= base { fail syntax }
+        digit = true
+        if n > (18_446_744_073_709_551_615 - d) / base { over = true } else { n = n * base + d }
+    }
+    if over || n > tincan.LONGEST || n == tincan.LONGEST && !less { fail wrong(name, value, "strconv.ParseInt: parsing ${tincan.quote(value)}: value out of range") }
+    if n == tincan.LONGEST { return -9_223_372_036_854_775_807 - 1 }
+    if less { -n.to_i64() } else { n.to_i64() }
+}
+
+/// What Go says of a duration it cannot read.
+fn length_problem(text: str) -> str {
+    let s = std.bytes.of_str(text)
+    let whole = time_quote(s)
+    let at: u64 = if s.len() > 0 && (s[0] == '-' || s[0] == '+') { 1 } else { 0 }
+    while at < s.len() {
+        let from = at
+        let digits: u64 = 0
+        let dot = false
+        while at < s.len() && (s[at] >= '0' && s[at] <= '9' || s[at] == '.' && !dot) { if s[at] == '.' { dot = true } else { digits += 1 }; at += 1 }
+        if digits == 0 || tincan.go_duration("${std.bytes.to_str(s[from..at]) ?? ""}ns") is .None { return "invalid duration $whole" }
+        let unit = at
+        while at < s.len() && s[at] != '.' && !(s[at] >= '0' && s[at] <= '9') { at += 1 }
+        if at == unit { return "missing unit in duration $whole" }
+        match std.bytes.to_str(s[unit..at]) ?? "" {
+            "ns" | "us" | "µs" | "μs" | "ms" | "s" | "m" | "h" => {},
+            _ => return "unknown unit ${time_quote(s[unit..at])} in duration $whole",
+        }
+        // A number too long for its unit, before the next is looked at.
+        if tincan.go_duration(std.bytes.to_str(s[0..at]) ?? "") is .None { return "invalid duration $whole" }
+    }
+    "invalid duration $whole"
+}
+
+/// Go's time package has a quote of its own.
+fn time_quote(s: [u8]) -> str {
+    let out = std.text.Builder.new()
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s[i]
+        if c == '"' || c == '\\' { out.push_byte('\\'); out.push_byte(c) }
+        else if c >= 128 || c < 32 { out.push_str("\\x"); out.push_hex(c.to_u64(), 2, .Lower) }
+        else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+    out.finish()
+}
+
+/// Nanoseconds as Go prints a duration.
+pub fn length_text(ns: i64) -> str {
+    if ns == 0 { return "0s" }
+    let n: u64 = if ns == -9_223_372_036_854_775_807 - 1 { tincan.LONGEST } else if ns < 0 { (-ns).to_u64() } else { ns.to_u64() }
+    let less = if ns < 0 { "-" } else { "" }
+    if n < 1000 { return "$less${n}ns" }
+    if n < 1_000_000 { return "$less${n / 1000}${part_text(n % 1000, 3)}µs" }
+    if n < 1_000_000_000 { return "$less${n / 1_000_000}${part_text(n % 1_000_000, 6)}ms" }
+    let seconds = n / 1_000_000_000
+    let last = "${seconds % 60}${part_text(n % 1_000_000_000, 9)}s"
+    if seconds < 60 { return "$less$last" }
+    if seconds < 3600 { return "$less${seconds / 60}m$last" }
+    "$less${seconds / 3600}h${seconds / 60 % 60}m$last"
+}
+
+/// `n` as `digits` digits after a point, without zeros at the end.
+fn part_text(n: u64, digits: u64) -> str {
+    if n == 0 { return "" }
+    let s = "$n"
+    while s.len() < digits { s = "0$s" }
+    while s.ends_with("0") { s = s[0..s.len() - 1].clone() }
+    ".$s"
+}
+
+/// The values of one line of comma-separated text, read as Go's encoding/csv.
+fn list_of(name: str, value: str) -> Vec<str> fails { Bad } {
+    if value == "" { return [] }
+    let s = std.bytes.of_str(value)
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let line: u64 = 1
+    // Lines with nothing in them come before the first one that counts.
+    while at < s.len() && (s[at] == '\n' || s[at] == '\r' && at + 1 < s.len() && s[at + 1] == '\n') { at += if s[at] == '\n' { 1 } else { 2 }; line += 1 }
+    if at == s.len() { fail wrong(name, value, "EOF") }
+    let first = line
+    let start = at
+    while true {
+        let field = std.bytes.Bytes.new()
+        if at < s.len() && s[at] == '"' {
+            at += 1
+            while true {
+                if at == s.len() { fail wrong(name, value, "${record_at(first, line)}parse error on line $line, column ${at - start + 1}: extraneous or missing \" in quoted-field") }
+                if s[at] == '"' {
+                    if at + 1 < s.len() && s[at + 1] == '"' { field.push_byte('"'); at += 2; continue }
+                    at += 1
+                    break
+                }
+                if s[at] == '\r' && at + 1 < s.len() && s[at + 1] == '\n' { at += 1 }
+                field.push_byte(s[at])
+                if s[at] == '\n' { line += 1; start = at + 1 }
+                at += 1
+            }
+            if at < s.len() && s[at] != ',' && s[at] != '\n' && !(s[at] == '\r' && (at + 1 == s.len() || s[at + 1] == '\n')) {
+                fail wrong(name, value, "${record_at(first, line)}parse error on line $line, column ${at - start}: extraneous or missing \" in quoted-field")
+            }
+        } else {
+            while at < s.len() && s[at] != ',' && s[at] != '\n' {
+                if s[at] == '"' { fail wrong(name, value, "parse error on line $line, column ${at - start + 1}: bare \" in non-quoted-field") }
+                if s[at] == '\r' && (at + 1 == s.len() || s[at + 1] == '\n') { break }
+                field.push_byte(s[at])
+                at += 1
+            }
+        }
+        out.push(field.to_str() ?? "")
+        if at >= s.len() || s[at] != ',' { return out }
+        at += 1
+    }
+    out
+}
+
+fn record_at(first: u64, line: u64) -> str { if first == line { "" } else { "record on line $first; " } }
+
+/// The relay's settings, checked. Durations are in nanoseconds.
+pub struct Settings {
+    pub listen: str, pub hostname: str, pub state_dir: str, pub port: i64,
+    pub admins: Vec<str>, pub admin_logins: Vec<str>, pub admin_tag: str, pub no_auto_rebind: bool,
+    pub urgent_per_hour: i64, pub reply_grace: i64, pub wake_grace: i64, pub urgent_wake_grace: i64, pub urgent_claim_lease: i64, pub owner_notice_after: i64,
+    pub task_zone: str, pub task_briefing: str, pub task_briefing_zone: str,
+    pub task_nudge_after: i64, pub task_stall_after: i64, pub task_returned_close_after: i64, pub task_notice_ack_timeout: i64,
+    pub file_all_asks: str, pub unanswered_question_after: i64, pub notes_ttl: i64,
+    pub dist: str, pub upgrade_exit: bool, pub release_url: str,
+    pub chatgpt_gateway: bool, pub gateway_hostname: str, pub gateway_listen: str, pub gateway_url: str,
+}
+
+fn Given.number(g: Given, name: str) -> i64 { std.num.parse_i64(g.text(name)) ?? 0 }
+fn Given.length(g: Given, name: str) -> i64 { tincan.go_duration(g.text(name)) ?? 0 }
+fn Given.list(g: Given, name: str) -> Vec<str> { if place(g, name) is .Some(at) { g.lists[at].clone() } else { [] } }
+
+fn check_zone(flag: str, name: str) needs { std.sys.Fs } fails { Bad } {
+    if name == "" || name == "UTC" { return }
+    if name == "Local" { fail bad("--$flag: use an IANA time zone, not Local") }
+    if name.starts_with("/") || name.starts_with("\\") || name.contains("..") { fail bad("--$flag: time: invalid location name") }
+    if tincan.load_zone(name) is .None { fail bad("--$flag: unknown time zone $name") }
+}
+
+fn valid_clock(s: str) -> bool {
+    if s.len() != 5 || s.byte(2) != ':' { return false }
+    for i in [0u64, 1, 3, 4] { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    std.text.cmp(s, "24:00") == .Less && s.byte(3) < '6'
+}
+
+/// Checks the flags as the relay does before it starts, and gives them.
+pub fn Given.settings(g: Given) -> Settings needs { std.sys.Fs } fails { Bad } {
+    let s = Settings {
+        listen: g.text("listen"), hostname: g.text("hostname"), state_dir: g.text("state-dir"), port: g.number("port"),
+        admins: g.list("admin"), admin_logins: g.list("admin-login"), admin_tag: g.text("admin-tag"), no_auto_rebind: g.text("no-auto-rebind") == "true",
+        urgent_per_hour: g.number("urgent-per-hour"), reply_grace: g.length("reply-grace"), wake_grace: g.length("wake-grace"),
+        urgent_wake_grace: g.length("urgent-wake-grace"), urgent_claim_lease: g.length("urgent-claim-lease"), owner_notice_after: g.number("owner-notice-after"),
+        task_zone: g.text("task-zone"), task_briefing: g.text("task-briefing"), task_briefing_zone: g.text("task-briefing-zone"),
+        task_nudge_after: g.length("task-nudge-after"), task_stall_after: g.length("task-stall-after"),
+        task_returned_close_after: g.length("task-returned-close-after"), task_notice_ack_timeout: g.length("task-notice-ack-timeout"),
+        file_all_asks: g.text("file-all-asks"), unanswered_question_after: g.length("unanswered-question-after"), notes_ttl: g.length("notes-ttl"),
+        dist: g.text("dist"), upgrade_exit: g.text("upgrade-exit") == "true", release_url: g.text("release-url"),
+        chatgpt_gateway: g.text("chatgpt-gateway") == "true", gateway_hostname: g.text("gateway-hostname"), gateway_listen: g.text("gateway-listen"), gateway_url: g.text("gateway-url"),
+    }
+    let positive = [("unanswered-question-after", s.unanswered_question_after), ("notes-ttl", s.notes_ttl), ("wake-grace", s.wake_grace), ("urgent-wake-grace", s.urgent_wake_grace)]
+    if s.file_all_asks != "auto" && s.file_all_asks != "on" && s.file_all_asks != "off" { fail bad("--file-all-asks must be auto, on or off") }
+    if s.urgent_per_hour < 1 { fail bad("--urgent-per-hour must be at least 1, got ${s.urgent_per_hour}") }
+    for (name, ns) in positive { if ns <= 0 { fail bad("--$name must be positive, got ${length_text(ns)}") } }
+    if s.owner_notice_after < 1 { fail bad("--owner-notice-after must be at least 1, got ${s.owner_notice_after}") }
+    check_zone("task-zone", s.task_zone)?
+    check_zone("task-briefing-zone", s.task_briefing_zone)?
+    if s.task_briefing != "" && s.task_briefing != "off" && !valid_clock(s.task_briefing) { fail bad("--task-briefing must be a time in HH:MM format or off") }
+    if s.task_nudge_after <= 0 || s.task_stall_after <= s.task_nudge_after { fail bad("--task-nudge-after must be positive and shorter than --task-stall-after") }
+    if s.task_returned_close_after <= 0 { fail bad("--task-returned-close-after must be positive") }
+    if s.task_notice_ack_timeout <= 0 { fail bad("--task-notice-ack-timeout must be positive") }
+    if s.urgent_claim_lease <= 0 { fail bad("--urgent-claim-lease must be positive, got ${length_text(s.urgent_claim_lease)}") }
+    if s.release_url != "" && !s.release_url.starts_with("https://") { fail bad("--release-url must be an https URL, got ${tincan.quote(s.release_url)}") }
+    if s.admin_tag != "" && !s.admin_tag.starts_with("tag:") { fail bad("--admin-tag must look like tag:name, got ${tincan.quote(s.admin_tag)}") }
+    s
+}
+
+/// The flags that were set as a service's arguments, --name=value in the order
+/// of their names, so that a service keeps the relay's own defaults for the
+/// rest. The two flags of install stay out.
+pub fn Given.service_args(g: Given) -> Vec<str> fails { Bad } {
+    let names: Vec<str> = []
+    for i in 0..g.flags.len() { if g.was_set[i] && i < OF_INSTALL { names.push(g.flags[i].name.clone()) } }
+    names.sort()
+    let out: Vec<str> = []
+    for name in names {
+        let .Some(at) = place(g, name) else { continue }
+        if g.flags[at].kind == .List { for v in g.lists[at] { out.push("--$name=${list_word(v)}") } } else { out.push("--$name=${g.values[at]}") }
+    }
+    for a in out { if a.contains("\n") || a.contains("\r") || a.contains("\0") { fail bad("${tincan.quote(a)}: a service argument cannot hold a newline or NUL") } }
+    out
+}
+
+/// `v` written so that a list flag reads it back as one value.
+fn list_word(v: str) -> str {
+    if !v.contains(",") && !v.contains("\"") && !v.contains("\r") && !v.contains("\n") && tincan.trim_space(v) == v { return v.clone() }
+    "\"${v.replace("\"", "\"\"")}\""
+}

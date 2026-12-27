@@ -1,0 +1,184 @@
+{
+  "commands": {
+    "lease": [],
+    "lease acquire": [
+      "note",
+      "ttl"
+    ],
+    "lease list": [
+      "relay",
+      "socket"
+    ],
+    "lease release": [
+      "relay",
+      "socket"
+    ],
+    "onboard": [
+      "json",
+      "kind",
+      "offline",
+      "operator",
+      "owner",
+      "relay",
+      "section",
+      "socket"
+    ],
+    "room": [],
+    "room add": [
+      "relay",
+      "socket"
+    ],
+    "room create": [
+      "relay",
+      "socket"
+    ],
+    "room list": [
+      "all",
+      "relay",
+      "socket"
+    ],
+    "room post": [],
+    "room read": [
+      "after",
+      "limit"
+    ],
+    "room remove": [
+      "relay",
+      "socket"
+    ],
+    "schedules": [
+      "all",
+      "json",
+      "relay",
+      "socket"
+    ],
+    "search": [
+      "json",
+      "limit",
+      "relay",
+      "socket"
+    ],
+    "tasks": [
+      "all",
+      "closed",
+      "host",
+      "json",
+      "owner",
+      "relay",
+      "socket"
+    ],
+    "tasks add": [
+      "detail",
+      "detail-stdin",
+      "due",
+      "every",
+      "json",
+      "key",
+      "mine",
+      "owner",
+      "relay",
+      "socket",
+      "source",
+      "to"
+    ],
+    "tasks approve": [
+      "note",
+      "relay",
+      "socket"
+    ],
+    "tasks assign": [
+      "relay"
+    ],
+    "tasks briefing": [
+      "now",
+      "relay",
+      "socket"
+    ],
+    "tasks comment": [
+      "owner",
+      "relay",
+      "socket"
+    ],
+    "tasks decide": [
+      "reason",
+      "relay",
+      "result",
+      "to",
+      "words"
+    ],
+    "tasks done": [
+      "note",
+      "relay",
+      "socket"
+    ],
+    "tasks drop": [
+      "note",
+      "owner",
+      "relay",
+      "socket"
+    ],
+    "tasks due": [
+      "json",
+      "owner",
+      "relay",
+      "socket"
+    ],
+    "tasks host": [],
+    "tasks host clear": [
+      "relay",
+      "socket"
+    ],
+    "tasks host set": [
+      "relay",
+      "socket"
+    ],
+    "tasks reopen": [
+      "note",
+      "relay",
+      "socket"
+    ],
+    "tasks reset": [
+      "relay",
+      "socket"
+    ],
+    "tasks show": [
+      "host",
+      "json",
+      "owner",
+      "relay",
+      "socket"
+    ],
+    "tasks told": [],
+    "trace": [
+      "force",
+      "format",
+      "limit",
+      "out",
+      "pings",
+      "relay",
+      "socket"
+    ],
+    "unschedule": [
+      "relay",
+      "socket"
+    ]
+  },
+  "tools": [
+    "add_task",
+    "cancel_schedule",
+    "decide_task",
+    "get_task",
+    "lease",
+    "list_leases",
+    "list_rooms",
+    "list_schedules",
+    "list_tasks",
+    "onboard",
+    "room_post",
+    "room_read",
+    "search",
+    "tell_task_notices",
+    "trace",
+    "update_task"
+  ]
+}

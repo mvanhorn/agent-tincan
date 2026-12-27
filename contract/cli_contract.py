@@ -1,10 +1,10 @@
 """Runs the same commands through two tincan binaries and compares them.
 
 Usage: cli_contract.py GO_BINARY OTHER_BINARY RELAY_TEST_BINARY
-Covers the help of every command in inventory.json, usage errors, and one
+Covers the help of every command in inventory/, usage errors, and one
 conversation between two agents, each binary against its own fresh relay.
 """
-import atexit, hmac, http.server, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import atexit, glob, hmac, http.server, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 
 # Everything this run writes goes here and is removed when it ends.
 tempfile.tempdir = os.environ["TMPDIR"] = tempfile.mkdtemp(prefix="tincan-contract-")
@@ -79,7 +79,8 @@ class Runner:
 
 
 def help_text(run):
-    for name in ["", *sorted(json.load(open(here + "/inventory.json"))["commands"])]:
+    listed = [name for f in glob.glob(here + "/inventory/*.json") for name in json.load(open(f)).get("commands", {})]
+    for name in ["", *sorted(listed)]:
         run(*name.split(), "--help")
 
 
@@ -145,7 +146,7 @@ def everyday(run):
         out = run("ask", "instinct, grokbot,instinct", "both", "--wait", "1s", relay=m, code=2); g = re.search(r"group-\w+", out).group()
         run("get", g, relay=m, code=2, unordered=True); run("get", g, "--json", relay=m, code=2, unordered=True); run("inbox", relay=k, code=0); run("ask", "instinct,nobody", "partly", "--json", "--wait", "0s", "--urgent", "--project", "p", relay=m, code=2); run("ask", "instinct,nobody", "partly", "--notify", relay=m, code=1); run("ask", "instinct,grokbot", "all", "--notify", "--json", relay=m, code=0); run("get", "group-" + "A" * 26, relay=m, code=1)
         run("ask", "grokbot", "first", "--then", "instinct", "second", "--wait", "0s", relay=m, code=0); run("ask", "grokbot", "first", "--then", "instinct", "second", "--wait", "1s", "--json", relay=m, code=2)
-        run("ask", "instinct", "later", "--at", "2h", relay=m, code=0); run("ask", "instinct", "often", "--every", "1h30m", "--urgent", "--json", relay=m, code=0); run("schedules", relay=m, code=0); run("schedules", "--json", relay=m, code=0); run("schedules", "--json", relay=k, code=0); run("schedules", relay=k, code=0); run("unschedule", "1", relay=m, code=0); run("unschedule", "1", relay=m, code=1)
+        run("ask", "instinct", "later", "--at", "2h", relay=m, code=0); run("ask", "instinct", "far off", "--at", "2100000h", relay=m, code=0); run("ask", "instinct", "often", "--every", "1h30m", "--urgent", "--json", relay=m, code=0); run("schedules", relay=m, code=0); run("schedules", "--json", relay=m, code=0); run("schedules", "--json", relay=k, code=0); run("schedules", relay=k, code=0); run("unschedule", "1", relay=m, code=0); run("unschedule", "1", relay=m, code=1)
         # What Go refuses before it sends anything, and what the relay refuses.
         for args in [["ask", "a/b", "x"], ["ask", "instinct", "x", "--wait", "soon"], ["ask", "instinct", "x", "--project", "Bad Name"], ["ask", "instinct", "x", "--at", ""], ["ask", "instinct", "x", "--at", "soon"], ["ask", "instinct", "x", "--every", "1m"], ["ask", "instinct,grokbot", "x", "--at", "2h"], ["ask", "instinct", "x", "--then", "grokbot"], ["ask", "instinct", "x", "y", "z", "--then", "grokbot"], ["ask", "instinct", "x", "--notify", "--source", "mail"], ["ask", "instinct", "x", "--attach", "/nope"], ["ask", "instinct", ""], ["ask", "muse", "self"], ["ask", "a,b,c,d,e,f,g,h,i", "x"],
                      ["inbox", "--peek", "--held"], ["inbox", "--held", "--wait", "1s"], ["reply", "0" * 20, "x"], ["reply", "0" * 20, "x", "--status", "odd"], ["reply", "0" * 20, "x", "--status", "failed", "--needs-input"], ["reply", "0" * 20, " ", "--needs-input"], ["answer", "0" * 20, "x"], ["answer", "0" * 20, " "], ["progress", "0" * 20, "x"], ["cancel", "../x"], ["get", "a/b"], ["get", "x", "--wait"], ["get", "x", "--json=maybe"], ["unschedule", "x"], ["ping", "nobody"], ["ping", "instinct", "--wait", "0s"], ["wait", "--timeout", "x"], ["agents", "--nope"], ["agents", "extra"]]:
@@ -230,7 +231,7 @@ def team(run):
         for args in [["add"], ["add", "x", "--every", "1h"], ["add", "x", "--to", "a", "--mine"], ["add", "x", "--due", "never"], ["add", "x", "--source", "Bad One"], ["add", "x", "--detail", "a", "--detail-stdin"], ["show", "x"], ["show", "99"], ["show"], ["comment", "1"], ["due", "1", "never"], ["due", "99", "clear"], ["drop", "99"], ["decide", "1", "done"], ["decide", "1", "retry"], ["decide", "1", "complete"], ["decide", "1", "assign", "--words", "x"], ["decide", "1", "due", "--words", "x"], ["decide", "1", "odd", "--words", "x"], ["told"], ["assign", "1", "instinct"], ["done", "1"], ["nope"]]:
             run("tasks", *args, relay=m)
         run("room", "list", relay=m, code=0); run("room", "list", relay=k, code=0); run("room", "read", "launch", relay=m, code=0); run("room", "post", "launch", "hi", "@instinct", "é", relay=m, code=0); run("room", "read", "launch", "--after", "0", "--limit", "5", relay=i, code=0); run("room", "read", "launch", "--after", "9", relay=i, code=0); run("room", "read", "launch", relay=k, code=1); run("room", "post", "nope", "x", relay=m, code=1); run("room", "read", "launch", "--limit", "x", relay=m, code=1); run("room", relay=m)
-        run("lease", "list", relay=m, code=0); run("lease", "acquire", 'a "b"', "--ttl", "90m", "--note", "on é", relay=m, code=0); run("lease", "acquire", 'a "b"', relay=m, code=0); run("lease", "acquire", 'a "b"', relay=i, code=1); run("lease", "list", relay=i, code=0); run("lease", "acquire", "x", "--ttl", "0s", relay=m, code=1); run("lease", "acquire", "x", "--ttl", "1500ms", relay=m); run("lease", "release", 'a "b"', relay=m, code=0); run("lease", "release", "gone", relay=m, code=1)
+        run("lease", "list", relay=m, code=0); run("lease", "acquire", 'a "b"', "--ttl", "90m", "--note", "on é", relay=m, code=0); run("lease", "acquire", 'a "b"', relay=m, code=0); run("lease", "acquire", 'a "b"', relay=i, code=1); run("lease", "list", relay=i, code=0); run("lease", "acquire", "x", "--ttl", "0s", relay=m, code=1); run("lease", "acquire", "x", "--ttl", "1500ms", relay=m); run("lease", "acquire", "x", "--ttl", "2562047h47m16.5s", relay=m); run("tasks", "due", "1", "in", "2100000h", relay=m); run("lease", "release", 'a "b"', relay=m, code=0); run("lease", "release", "gone", relay=m, code=1)
         ids = [ident(run("ask", "instinct", "find <this> & that " + "é" * 60, "--wait", "0s", relay=m, code=0)) for _ in range(2)]; run("inbox", relay=i, code=0); run("progress", ids[0], "going", relay=i, code=0); run("reply", ids[0], "found it\nhere", relay=i, code=0)
         for args in [["find <this>"], ["find", "<this>", "--json"], ["found", "--limit", "1"], ["nothing like it"], ["nothing like it", "--json"]]: run("search", *args, relay=m, code=0)
         run("search", "x", "--limit", "0", relay=m, code=1); run("search", relay=m, code=1); trace = json.loads(run("search", "--json", "found it", relay=m, code=0))[0]["trace_id"]
@@ -259,16 +260,21 @@ bad = 0
 only = sys.argv[4:]
 for case in [help_text, usage, conversation, everyday, listening, unread, files, team, configs, moved]:
     if only and case.__name__ not in only: continue
-    logs = []
-    for binary in (go, other):
-        run = Runner(binary)
-        try:
-            case(run)
-        except Exception as e:
-            run.log.append((f"{binary} broke the case: {type(e).__name__}: {e}", None, "", ""))
-            bad += 1
-            print(f"FAIL {case.__name__}: {run.log[-1][0][:1500]}")
-        logs.append(run.log)
+    # Dates turn on the hour. When one passed between the programs, both go again.
+    for _ in range(2):
+        logs, broken, hour = [], [], time.time() // 3600
+        for binary in (go, other):
+            run = Runner(binary)
+            try:
+                case(run)
+            except Exception as e:
+                run.log.append((f"{binary} broke the case: {type(e).__name__}: {e}", None, "", ""))
+                broken.append(run.log[-1][0])
+            logs.append(run.log)
+        if logs[0] == logs[1] and not broken or time.time() // 3600 == hour: break
+    for why in broken:
+        bad += 1
+        print(f"FAIL {case.__name__}: {why[:1500]}")
     same = 0
     for a, b in zip(*logs):
         if a == b:

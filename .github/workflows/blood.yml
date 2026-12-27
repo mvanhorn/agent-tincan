@@ -66,18 +66,19 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       # A Linux program needs at least the glibc it was linked with, so it is
       # linked on Ubuntu 20.04. Its git is too old to fetch packages, which is
-      # why they are fetched above.
+      # why they are fetched above, and it has no curl for SQLite's source.
       - name: build for older Linux
         if: runner.os == 'Linux'
         run: |
+          make blood-sqlite-source
           docker build -q -t blood-focal - < blood/focal.Dockerfile
           docker run --rm -v "$PWD:$PWD" -v "$RUNNER_TEMP/blood:/opt/blood:ro" -w "$PWD" -e BLOOD_PKG_CACHE \
-            blood-focal make blood BLOOD=/opt/blood/blood VERSION=${{ steps.version.outputs.version }} BLOOD_PLATFORM=${{ matrix.platform }}
+            blood-focal make blood blood-test sqlite-driver shared-driver BLOOD=/opt/blood/blood VERSION=${{ steps.version.outputs.version }} BLOOD_PLATFORM=${{ matrix.platform }}
           sudo chown -R "$(id -u)" dist blood
           git diff --exit-code
       - name: build
         if: runner.os == 'macOS'
-        run: make blood VERSION=${{ steps.version.outputs.version }}
+        run: make blood blood-test sqlite-driver shared-driver VERSION=${{ steps.version.outputs.version }}
       - name: runs on the oldest systems it supports
         if: runner.os == 'Linux'
         run: |
@@ -85,18 +86,75 @@ jobs:
             got=$(docker run --rm -v "$PWD/dist:/dist:ro" "$image" "/dist/tincan-blood_${{ matrix.platform }}" version)
             echo "$image: $got"
             [ "$got" = "${{ steps.version.outputs.version }}" ]
+            # The hex is SELECT 1.
+            [ "$(echo "query 53454c4543542031" | docker run --rm -i -v "$PWD/dist:/dist:ro" "$image" /dist/sqlite/driver/driver create /tmp/x.db)" = $'ok\nrow i:1\nok' ]
           done
-      # The suites compare version strings too, so both programs get one.
-      - name: compare with Go
+      - name: compare SQLite with Go
         run: |
-          mkdir pair && cp "dist/tincan-blood_${{ matrix.platform }}" pair/tincan
-          CGO_ENABLED=0 go build -ldflags "-X main.Version=${{ steps.version.outputs.version }}" -o pair/tincan-go ./cmd/tincan
-          CGO_ENABLED=0 go test -c -o pair/testrelay ./internal/testrelay
-          VERSION=${{ steps.version.outputs.version }} contract/run.sh "$PWD/pair/tincan"
-          python3 blood/native_check.py pair/tincan pair/tincan-go pair/testrelay
-          python3 blood/trouble_check.py pair/tincan pair/tincan-go pair/testrelay
+          CGO_ENABLED=0 go test -c -o dist/sqlite/go.test ./contract
+          python3 contract/sqlite_contract.py dist/sqlite/go.test dist/sqlite/driver/driver
+      - name: compare the shared helpers with Go
+        run: |
+          CGO_ENABLED=0 go test -c -o dist/shared/go.test ./contract
+          CGO_ENABLED=0 go test -c -o dist/shared/services.test ./internal/cli
+          CGO_ENABLED=0 go build -o dist/shared/tincan ./cmd/tincan
+          python3 contract/shared_contract.py dist/shared dist/shared/driver/driver
       - uses: actions/upload-artifact@v4
         with:
           name: tincan-blood_${{ matrix.platform }}-${{ steps.version.outputs.version }}
           path: dist/tincan-blood_${{ matrix.platform }}
           if-no-files-found: error
+
+  # Every file in contract/suites is an area, compared with Go on its own.
+  areas:
+    name: areas
+    runs-on: ubuntu-24.04
+    outputs:
+      areas: ${{ steps.areas.outputs.areas }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: areas
+        run: echo "areas=$(cd contract/suites && printf '%s\n' * | jq -Rnc '[inputs]')" | tee -a "$GITHUB_OUTPUT"
+
+  compare:
+    name: ${{ matrix.area }} like Go (${{ matrix.platform }})
+    needs: [build, areas]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux_amd64, linux_arm64, darwin_arm64]
+        area: ${{ fromJSON(needs.areas.outputs.areas) }}
+        include:
+          - platform: linux_amd64
+            os: ubuntu-24.04
+          - platform: linux_arm64
+            os: ubuntu-24.04-arm
+          - platform: darwin_arm64
+            os: macos-15
+    env:
+      # The suites compare version strings too, so both programs get one.
+      VERSION: ${{ inputs.version || '0.0.1-dev' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: tincan-blood_${{ matrix.platform }}-${{ env.VERSION }}
+          path: dist
+      - name: put the program beside Go's
+        run: |
+          mkdir pair && cp "dist/tincan-blood_${{ matrix.platform }}" pair/tincan && chmod +x pair/tincan
+          CGO_ENABLED=0 go build -ldflags "-X main.Version=$VERSION" -o pair/tincan-go ./cmd/tincan
+      - name: compare with Go
+        run: AREA=${{ matrix.area }} contract/run.sh "$PWD/pair/tincan"
+      - name: check what the comparison cannot see
+        if: matrix.area == 'client'
+        run: |
+          CGO_ENABLED=0 go test -c -o pair/testrelay ./internal/testrelay
+          python3 blood/native_check.py pair/tincan pair/tincan-go pair/testrelay
+          python3 blood/trouble_check.py pair/tincan pair/tincan-go pair/testrelay

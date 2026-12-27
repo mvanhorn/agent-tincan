@@ -1,0 +1,61 @@
+namespace tincan.client
+
+// The commands every agent uses. ../cli.blood runs them.
+
+fn shape(name: str) -> Option<tincan.Shape> {
+    match name {
+        "agents" => .Some(tincan.Shape { takes: "relay", switches: "json", admin: true }),
+        "ask" => .Some(tincan.Shape { takes: "wait about parent project source then attach at every", switches: "urgent quiet notify json", least: 2, most: tincan.MANY }),
+        "get" => .Some(tincan.Shape { takes: "wait", switches: "json", least: 1, most: 1 }),
+        "inbox" => .Some(tincan.Shape { takes: "wait", switches: "json peek held" }),
+        "wait" => .Some(tincan.Shape { takes: "timeout", switches: "json" }),
+        "progress" => .Some(tincan.Shape { least: 2, most: tincan.MANY }),
+        "reply" => .Some(tincan.Shape { takes: "status attach", switches: "needs-input final", least: 2, most: tincan.MANY }),
+        "answer" => .Some(tincan.Shape { least: 2, most: tincan.MANY }),
+        "cancel" => .Some(tincan.Shape { least: 1, most: 1 }),
+        "watch" => .Some(tincan.Shape { least: 1, most: 1 }),
+        "ping" => .Some(tincan.Shape { takes: "wait", switches: "json", least: 1, most: 1 }),
+        "attachment get" => .Some(tincan.Shape { takes: "output", least: 1, most: 1 }),
+        "hook claude-code" => .Some(tincan.Shape { switches: "tasks" }),
+        _ => .None,
+    }
+}
+
+fn run(name: str, g: tincan.Given, mut h: tincan.Handover) -> Option<u8> needs { tincan.Main } {
+    // Go files a T3 Code thread's ask, so its late reply finds the thread.
+    if name == "ask" && tincan.env_or("T3CODE_THREAD_ID").trim() != "" { return .None }
+    let hook = name == "hook claude-code"
+    let until: u64 = 0
+    if hook { until = std.sys.Clock.now() + tincan.HOOK_TIMEOUT_MS * 1_000_000 }
+    if name == "wait" || name == "ping" {
+        let .Some(d) = tincan.wait_of(g, if name == "wait" { "timeout" } else { "wait" }, if name == "wait" { 0 } else { tincan.MINUTE }) else { return .None }
+        if name == "ping" && d <= 0 { return .None }
+        if d > 0 { until = std.sys.Clock.now() + d.to_u64() }
+    }
+    tincan.with_relay(g, tincan.Calls { until, names_held: names_held(name, g), hook }, mut h) { c =>
+        if hook { tincan.hook_command(c, g) } else { try call(c, name, g) }
+    }
+}
+
+fn names_held(name: str, g: tincan.Given) -> bool {
+    match name {
+        "get" | "wait" => !tincan.on(g, "json"),
+        "inbox" => !tincan.on(g, "json") && !tincan.on(g, "held"),
+        "ping" | "attachment get" | "hook claude-code" => false,
+        _ => true,
+    }
+}
+
+fn call(c: tincan.Caller, name: str, g: tincan.Given) -> tincan.End needs { tincan.Work } fails { tincan.ToolError } {
+    match name {
+        "agents" => tincan.agents_command(c, g)?,
+        "ask" => tincan.ask_command(c, g)?,
+        "get" => tincan.get_command(c, g)?,
+        "inbox" => tincan.inbox_command(c, g)?,
+        "wait" => tincan.wait_command(c, g)?,
+        "ping" => tincan.ping_command(c, g)?,
+        "reply" => tincan.reply_command(c, g)?,
+        "attachment get" => tincan.attachment_command(c, g)?,
+        _ => tincan.tool_command(c, name, g)?,
+    }
+}
