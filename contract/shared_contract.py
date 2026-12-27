@@ -1,17 +1,17 @@
 """Compares the Blood helpers several areas use with the Go program's packages.
 
-Usage: shared_contract.py GO_TEST BLOOD_DRIVER    make shared-contract builds both
+Usage: shared_contract.py GO_TEST GO_TINCAN BLOOD_DRIVER    make shared-contract builds all three
 
-GO_TEST is TestShared in shared_test.go and BLOOD_DRIVER is shared_driver/ here.
-Both answer the same JSON jobs, one a line. No job reaches a service manager, a
+GO_TEST is TestShared in shared_test.go, GO_TINCAN the Go program and
+BLOOD_DRIVER is shared_driver/ here. The first and the last answer the same JSON jobs, one a line. No job reaches a service manager, a
 relay or the network outside loopback.
 """
-import atexit, base64, json, os, random, re, shutil, subprocess, sys, tempfile
+import atexit, concurrent.futures, json, os, plistlib, random, re, shutil, subprocess, sys, tempfile
 
 tempfile.tempdir = os.environ["TMPDIR"] = os.path.realpath(tempfile.mkdtemp(prefix="tincan-contract-"))
 atexit.register(shutil.rmtree, tempfile.tempdir, ignore_errors=True)
 
-go, blood = map(os.path.abspath, sys.argv[1:3])
+go, tincan, blood = map(os.path.abspath, sys.argv[1:4])
 HOME = os.path.join(tempfile.tempdir, "home")
 os.mkdir(HOME)
 ENV = {"HOME": HOME, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": tempfile.tempdir, "TINCAN_SHARED": "1"}
@@ -236,7 +236,75 @@ def passes():
     compare("pass", jobs, a, b)
 
 
-for case in sys.argv[3:] or ["policies", "rules", "passes"]:
+# The relay's flags, read by the Go program's `relay install` in a HOME of its
+# own. It writes a service file and starts nothing.
+
+def service_file(home):
+    if sys.platform == "darwin": return f"{home}/Library/LaunchAgents/com.agenttincan.relay.plist"
+    return f"{home}/.config/systemd/user/tincan-relay.service"
+
+
+def service_words(path):
+    "The arguments of a service file after `tincan relay`."
+    if sys.platform == "darwin":
+        with open(path, "rb") as f: words = plistlib.load(f)["ProgramArguments"]
+        return words[words.index("relay") + 1:]
+    with open(path) as f: line = next(l for l in f if l.startswith("ExecStart="))
+    words = re.findall(r'"((?:[^"\\]|\\.)*)"', line[len("ExecStart="):])[1:]
+    return [re.sub(r"\\(.)", r"\1", w).replace("%%", "%").replace("$$", "$") for w in words]
+
+
+def go_flags(args):
+    home = tempfile.mkdtemp()
+    p = subprocess.run([tincan, "relay", "install", *args], env={**ENV, "HOME": home}, cwd="/", capture_output=True, timeout=60)
+    if p.returncode: out = {"problem": p.stderr.decode().removeprefix("tincan: ").rstrip("\n")}
+    elif not os.path.exists(service_file(home)): out = {"help": True}
+    else: out = {"args": [w.replace(home, HOME) for w in service_words(service_file(home))]}
+    shutil.rmtree(home)
+    return out
+
+
+WORDS = {
+    "string": ["", "x", "a b", "/x/é", "--port", "a=b", "tag:ops", "07:30", "24:00", "7:00", "off", "on", "auto", "UTC", "Local", "Europe/Paris", "europe/none", "../x", "/etc", "https://a.example/x", "http://a.example", "a\nb", "a\rb", '"q" & <x> \\ $HOME %h', "'"],
+    "int": ["0", "5", "-1", "+7", "007", "0x1F", "0b11", "0o17", "08", "1_000", "_1", "1_", "1__0", "0_7", "0x_f", "", "x", "1.5", " 1", "9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809", "99999999999999999999999", "0x", "é", "-", "0b2", "0x1g"],
+    "": ["=true", "=false", "=1", "=T", "=yes", "=", "", "", ""],
+    "duration": ["1m", "0", "0s", "-5m", "1h30m", "90s", "1.5h", "1500ms", "10us", "10µs", "3ns", "2540400h10m10s", "2562047h47m16.854775807s", "-2562047h47m16.854775808s", "9999999h", "", "x", "5", "1d", "1hé", '1"', "1\x01s", ".s", "1h 2m", "1.0000000001s", "99999999999999999999s", "1h-2m", "+1m"],
+    "strings": ["a", "a,b", "", '"a,b"', '"a""b",c', 'a"b', '"a', '"a"b', "a b , c", " a", "a,", ",", "\n", "a\nb", '"a\nb"', '"a\nb', '"a\nb"c', "\r\n\na", "a\r\n", "a\rb", "é", '"a"\r', '"\r\n"', "tab\t"],
+}
+
+
+def flags():
+    r = random.Random(44)
+    [table] = ask("blood", [{"op": "flagtable", "text": "install"}]); [relay] = ask("blood", [{"op": "flagtable", "text": "relay"}])
+    for rows, command in [(table, ["relay", "install"]), (relay, ["relay"])]:
+        shown = subprocess.run([tincan, *command, "--help"], env=ENV, capture_output=True, text=True, timeout=60).stdout
+        want = sorted(" ".join(l.split()) for l in re.findall(r"^ +(?:-h, )?--.*", shown, re.M) if "--help " not in l)
+        def row(name, kind, fallback, usage):
+            tail = {"string": f' (default "{fallback}")', "strings": "", "": ""}.get(kind, f" (default {fallback})") if fallback else ""
+            return " ".join(f"--{name} {kind} {usage}{tail}".split())
+        got = sorted(row(*x) for x in rows)
+        check("flag table", got == want, "\n".join(sorted(set(got) ^ set(want))))
+    kinds = {n: k for n, k, _, _ in table if n not in ("binary", "self-upgrade", "state-dir", "dist", "agent", "config")}
+    def one(n, v): return [f"--{n}{v}"] if not kinds[n] else r.choice([[f"--{n}={v}"], [f"--{n}", v]])
+    cases = [[]] + [one(n, v) for n, k in kinds.items() for v in WORDS[k] if "\0" not in v]
+    cases += [["x"], ["--"], ["--", "x"], ["--nope"], ["--nope=1"], ["---x"], ["--=x"], ["-p"], ["-p", "1"], ["-hx"], ["-é"], ["-'"], ["-h"], ["--help"], ["--help=x"], ["--port"], ["--admin"], ["-"], ["--port", "--"], [""],
+              ["--state-dir", "/x/y"], ["--state-dir="], ["--dist=/d"], ["--admin=a", "--admin", "b,c", "--admin=", "--admin-login=d"], ["--task-nudge-after=30m"], ["--task-stall-after=15m"], ["--task-stall-after=15m1s"], ["--agent", "a"], ["--config=/c d.json"], ["--config="], ["--no-auto-rebind", "false"]]
+    good = {"string": [], "int": ["5", "0x1F"], "": ["", "=false"], "duration": ["45m", "1.5h", "90s"], "strings": ["a,b", '"c,d"', "e", ""]}
+    while len(cases) < 900:
+        words = []
+        for _ in range(r.randrange(2, 7)):
+            n = r.choice(list(kinds)); k = kinds[n]
+            words += one(n, r.choice(WORDS[k] if r.random() < .08 or not good[k] and r.random() < .3 else good[k] or ["off"]))
+        cases.append(words)
+    with concurrent.futures.ThreadPoolExecutor(4) as pool: a = list(pool.map(go_flags, cases))
+    jobs = [{"op": "flags", "args": c} for c in cases]
+    b = ask("blood", jobs)
+    print(f"flags: {len(cases)} command lines, {sum('args' in x for x in a)} of them good")
+    check("flags", 200 < sum("args" in x for x in a) < 700, "the command lines are all alike")
+    compare("flags", jobs, a, b)
+
+
+for case in sys.argv[4:] or ["policies", "rules", "passes", "flags"]:
     globals()[case]()
 print(f"shared: {checks} checks, {failures} failed")
 sys.exit(failures > 0)

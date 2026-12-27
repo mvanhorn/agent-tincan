@@ -36,6 +36,8 @@ fn run(mut state: State, job: std.json.Value) -> str needs { Needs } {
         "policy" => policy(mut state, job)
         "rules" => rules(mut state, job)
         "pass" => pass(tincan.field(job, "text"))
+        "flags" => flags(job)
+        "flagtable" => flag_table(tincan.field(job, "text") == "install")
         _ => "{\"error\":\"no such job\"}"
     }
 }

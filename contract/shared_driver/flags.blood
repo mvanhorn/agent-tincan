@@ -1,0 +1,24 @@
+namespace driver
+
+/// The arguments a relay service gets from the words after `tincan relay
+/// install`, or the refusal.
+fn flags(job: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs } {
+    let got = try {
+        let given = tincan.relayflags.parse(strs(job, "args"), true)?
+        if given.help { return "{\"help\":true}" }
+        let settings = given.settings()?
+        given.set("state-dir", settings.state_dir)?
+        given.service_args()?
+    }
+    match got { .Ok(args) => "{\"args\":${std.json.encode(args)}}", .Err(e) => "{\"problem\":${js(e.message)}}" }
+}
+
+/// Every flag, as a help text needs it.
+fn flag_table(install: bool) -> str needs { std.sys.Env } {
+    let rows: Vec<str> = []
+    for f in tincan.relayflags.defaults(install).all() {
+        let kind = match f.kind { .Text => "string", .Number => "int", .Switch => "", .Length => "duration", .List => "strings" }
+        rows.push("[${js(f.name)},${js(kind)},${js(f.fallback)},${js(f.usage)}]")
+    }
+    "[${std.text.join(rows, ",")}]"
+}
