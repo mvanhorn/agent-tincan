@@ -43,6 +43,27 @@ fn is_space(c: u32) -> bool {
     (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
 }
 
+/// `s` without white space at its ends, Unicode's included.
+fn trim_space(s: str) -> str {
+    let from: u64 = s.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let n: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if !is_space(c) { if from == s.len() { from = at }; to = at + n }
+        at += n
+    }
+    if to == 0 { "" } else { s[from..to].clone() }
+}
+
+/// Whether `want` is what `data` has at `at`.
+fn has_prefix(data: [u8], at: u64, want: str) -> bool {
+    let w = std.bytes.of_str(want)
+    if data.len() < at + w.len() { return false }
+    for i in 0..w.len() { if data[at + i] != w[i] { return false } }
+    true
+}
+
 /// `s` with every run of white space made one space and none at the ends.
 fn one_line(s: str) -> str {
     let b = std.text.Builder.new()

@@ -248,19 +248,6 @@ fn add_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
     ok()
 }
 
-/// `s` without white space at its ends, Unicode's included.
-fn trim_space(s: str) -> str {
-    let from: u64 = s.len()
-    let to: u64 = 0
-    let at: u64 = 0
-    for c in s.chars() {
-        let n: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
-        if !is_space(c) { if from == s.len() { from = at }; to = at + n }
-        at += n
-    }
-    if to == 0 { "" } else { s[from..to].clone() }
-}
-
 fn decide_command(c: Caller, g: Given, id: i64) -> End needs { Work } fails { ToolError } {
     let d = g.pos[1].clone()
     let words = value(g, "words")
