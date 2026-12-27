@@ -241,7 +241,7 @@ type recordedRelay struct {
 	queued  map[*client.Relay][]envelope.Request
 }
 
-func startRecordedRelay(t *testing.T, dir string, open func(relayFlags) relay.Recorder) *recordedRelay {
+func startRecordedRelay(t *testing.T, dir string, open func(context.Context, relayFlags) relay.Recorder) *recordedRelay {
 	t.Helper()
 	r := &recordedRelay{t: t, dir: dir, queued: map[*client.Relay][]envelope.Request{}, net: newLoopTailnet(t)}
 	gln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -459,7 +459,7 @@ func TestRecordingReplays(t *testing.T) {
 
 	// Before the recording: a team, a sign-in, an unused invite, an ask that
 	// was emailed, one whose webhook is unanswered, and a schedule.
-	past := startRecordedRelay(t, dir, func(relayFlags) relay.Recorder { return relay.Recorder{Tap: outsideTap{relay.Recorder{}, world}} })
+	past := startRecordedRelay(t, dir, func(context.Context, relayFlags) relay.Recorder { return relay.Recorder{Tap: outsideTap{relay.Recorder{}, world}} })
 	ctx := t.Context()
 	admin := past.as("laptop", "")
 	for name, machine := range map[string]string{"alpha": "laptop", "beta": "server", "hook": "box", "post": "box", "careful": "server"} {
@@ -501,8 +501,8 @@ func TestRecordingReplays(t *testing.T) {
 
 	// The recording.
 	var rec *relay.Recording
-	now := startRecordedRelay(t, dir, func(f relayFlags) relay.Recorder {
-		r := oldRecorder(f)
+	now := startRecordedRelay(t, dir, func(ctx context.Context, f relayFlags) relay.Recorder {
+		r := oldRecorder(ctx, f)
 		rec, _ = r.Tap.(*relay.Recording)
 		if rec == nil {
 			t.Error("the relay started without a recording")

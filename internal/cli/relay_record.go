@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"context"
 	"log"
 	"slices"
 	"strings"
@@ -15,9 +16,9 @@ import (
 // openRecorder copies the relay's state and starts recording what it does
 // next (contract/relay/record.md). When it cannot, the relay runs without a
 // recording. Tests replace it.
-var openRecorder = func(f relayFlags) relay.Recorder {
+var openRecorder = func(ctx context.Context, f relayFlags) relay.Recorder {
 	flags, hidden := recordedFlags(f)
-	rec, err := relay.OpenRecording(relay.RecordOptions{StateDir: f.stateDir, Version: Version, Flags: flags, HiddenFlags: hidden})
+	rec, err := relay.OpenRecording(ctx, relay.RecordOptions{StateDir: f.stateDir, Version: Version, Flags: flags, HiddenFlags: hidden})
 	if err != nil {
 		log.Printf("recording is off, and the relay runs without it: %v", err)
 		return relay.Recorder{}

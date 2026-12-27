@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mvanhorn/agent-tincan/internal/identity"
@@ -52,12 +53,19 @@ func recordState(t *testing.T, files map[string]string) string {
 
 func openRecording(t *testing.T, o RecordOptions) *Recording {
 	t.Helper()
-	r, err := OpenRecording(o)
+	r, err := OpenRecording(t.Context(), o)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(r.Close)
 	return r
+}
+
+// settle waits until what was handed over so far is written.
+func (r *Recording) settle() {
+	done := make(chan struct{})
+	r.record(0, func() { close(done) })
+	<-done
 }
 
 func recordedLines(t *testing.T, r *Recording) []map[string]any {
@@ -373,29 +381,26 @@ func TestRecordingIsPrivate(t *testing.T) {
 // Reaching the size limit, the free-space reserve or a failed write ends the
 // recording with the reason, and the relay goes on answering.
 func TestRecordingStopsAndTheRelayDoesNot(t *testing.T) {
-	free := int64(1 << 40)
+	var free atomic.Int64
+	free.Store(1 << 40)
 	for _, tc := range []struct {
 		name, reason string
 		opts         RecordOptions
-		during       func(*Recording)
+		during       func()
 	}{
-		{"size limit", "size limit", RecordOptions{}, func(r *Recording) { r.max = r.size + 2000 }},
-		{"disk reserve", "disk reserve", RecordOptions{Reserve: 1 << 30, FreeBytes: func(string) (int64, error) { return free, nil }}, func(*Recording) { free = 1<<30 - 1 }},
-		{"failed write", "failed", RecordOptions{}, func(r *Recording) {
-			ro, err := os.Open(os.DevNull)
-			if err != nil {
-				t.Fatal(err)
-			}
-			r.f.Close()
-			r.f = ro
-		}},
+		{"size limit", "size limit", RecordOptions{MaxBytes: 1 << 20}, func() {}},
+		{"disk reserve", "disk reserve", RecordOptions{Reserve: 1 << 30, FreeBytes: func(string) (int64, error) { return free.Load(), nil }}, func() { free.Store(1<<30 - 1) }},
+		{"failed write", "failed", RecordOptions{Create: func(string) (io.WriteCloser, error) { return &failingFile{good: 1}, nil }}, func() {}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.opts.StateDir = recordState(t, nil)
 			r := openRecording(t, tc.opts)
 			h := r.Handler("tailnet", "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok") }))
-			tc.during(r)
-			for i := range 20 {
+			tc.during()
+			for i := 0; r.on.Load() || i < 20; i++ {
+				if i == 100000 {
+					t.Fatal("still recording")
+				}
 				w := httptest.NewRecorder()
 				h.ServeHTTP(w, httptest.NewRequest("GET", "/healthz", nil))
 				r.Timed("sweep")
@@ -403,13 +408,11 @@ func TestRecordingStopsAndTheRelayDoesNot(t *testing.T) {
 					t.Fatalf("request %d: %q", i, w.Body)
 				}
 			}
-			if r.f != nil {
-				t.Fatal("still recording")
-			}
-			lines := recordedLines(t, r)
+			r.Close()
 			if tc.name == "failed write" {
 				return // nothing more could be written
 			}
+			lines := recordedLines(t, r)
 			if last := lines[len(lines)-1]; last["type"] != "end" || last["reason"] != tc.reason {
 				t.Fatalf("last line %v, want reason %q", last, tc.reason)
 			}
@@ -420,17 +423,30 @@ func TestRecordingStopsAndTheRelayDoesNot(t *testing.T) {
 	}
 }
 
+// failingFile takes good writes and then none.
+type failingFile struct{ good int }
+
+func (f *failingFile) Write(p []byte) (int, error) {
+	if f.good--; f.good < 0 {
+		return 0, errors.New("disk failed")
+	}
+	return len(p), nil
+}
+func (f *failingFile) Close() error { return nil }
+
 // Each start makes a recording with a state copy of its own, and all of them
 // count toward the limit.
 func TestRecordingAfterARestart(t *testing.T) {
 	dir := recordState(t, nil)
 	first := openRecording(t, RecordOptions{StateDir: dir})
 	first.Timed("sweep")
+	first.settle()
 	before := filesUnder(t, first.Dir()) // no Close: the relay was killed
 	second := openRecording(t, RecordOptions{StateDir: dir})
 	if first.Dir() == second.Dir() {
 		t.Fatal("the second start wrote to the first recording")
 	}
+	first.settle()
 	if second.size <= first.size {
 		t.Fatalf("the second start counts %d bytes, the first alone had %d", second.size, first.size)
 	}
@@ -440,7 +456,7 @@ func TestRecordingAfterARestart(t *testing.T) {
 		}
 	}
 	all, _ := treeSize(filepath.Join(dir, RecordingsDir))
-	if _, err := OpenRecording(RecordOptions{StateDir: dir, MaxBytes: all + 1}); err == nil {
+	if _, err := OpenRecording(t.Context(), RecordOptions{StateDir: dir, MaxBytes: all + 1}); err == nil {
 		t.Fatal("a start past the limit records")
 	}
 	if left, _ := os.ReadDir(filepath.Join(dir, RecordingsDir)); len(left) != 2 {
@@ -520,7 +536,7 @@ func TestStateCopyFails(t *testing.T) {
 				tc.damage(dir)
 			}
 			tc.opts.StateDir = dir
-			r, err := OpenRecording(tc.opts)
+			r, err := OpenRecording(t.Context(), tc.opts)
 			if err == nil || r != nil {
 				t.Fatalf("recording %v, error %v", r, err)
 			}

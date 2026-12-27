@@ -299,7 +299,7 @@ func replay(t *testing.T, dir string) (replayed, []string) {
 	defer func() {
 		openRelayNet, openGatewayNet, listenAdmin, openRecorder = oldNet, oldGateway, oldAdmin, oldRecorder
 	}()
-	openRecorder = func(relayFlags) relay.Recorder { return relay.Recorder{Tap: p} }
+	openRecorder = func(context.Context, relayFlags) relay.Recorder { return relay.Recorder{Tap: p} }
 	openRelayNet = func(context.Context, relayFlags, string) (net.Listener, relayResolver, func(), error) {
 		ln := newIdleListener()
 		return ln, replayTailnet{p}, func() { ln.Close() }, nil

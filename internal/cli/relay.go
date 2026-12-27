@@ -569,7 +569,7 @@ func runRelay(ctx context.Context, f relayFlags) error {
 	if err != nil {
 		return err
 	}
-	rec := openRecorder(f)
+	rec := openRecorder(ctx, f)
 	defer rec.Close()
 	st, err := store.Open(filepath.Join(f.stateDir, "relay.db"))
 	if err != nil {

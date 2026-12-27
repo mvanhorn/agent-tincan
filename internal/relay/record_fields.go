@@ -32,6 +32,7 @@ const (
 	kindSession      = "session"
 	kindState        = "state"
 	kindPage         = "page"
+	kindSignature    = "signature" // never introduced: see ruleSignature
 )
 
 // Rules for a listed field that is not simply plain or a secret.
@@ -228,7 +229,8 @@ var knownPaths = strings.Fields(`
 	/register /authorize /token /mcp /.well-known/agent-card.json /a2a/{} /a2a/{}/.well-known/agent-card.json
 `)
 
-func knownPath(path string) bool {
+// knownPath is the route path belongs to.
+func knownPath(path string) (string, bool) {
 	parts := strings.Split(path, "/")
 next:
 	for _, p := range knownPaths {
@@ -241,7 +243,7 @@ next:
 				continue next
 			}
 		}
-		return true
+		return p, true
 	}
-	return false
+	return "", false
 }
