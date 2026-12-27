@@ -23,15 +23,23 @@ Recording stops, and the relay keeps running, when:
 - everything under `recordings/` together would pass 2 GiB
 - less than 5 GiB would be left free on the disk
 - a write fails
+- the disk falls behind: more than 64 MiB wait to be written
+- there are more than 32 MiB of secrets to look for
 - the recorder itself fails
+
+A request never waits for the recorder. The relay's own goroutines hand over
+what they saw, and one goroutine redacts and writes it. What waits is in
+memory only. A relay that is stopping gives the disk 5 seconds for the rest,
+then logs `the recording is cut short` and ends.
 
 The log then says `recording stopped (<reason>: <detail>); the relay keeps
 running`. Recording does not resume until the relay is started again.
 
 If the state copy fails or is incomplete, if there is no room for it, or if
 another relay answers on the state directory's admin socket, nothing is
-recorded. What was copied is deleted, the log says `recording is off, and the
-relay runs without it: <why>`, and the relay starts as usual.
+recorded. The same goes for a relay that is told to stop during the copy.
+What was copied is deleted, the log says `recording is off, and the relay
+runs without it: <why>`, and the relay starts as usual.
 
 ### A restart
 
@@ -42,12 +50,17 @@ start. The earlier recording is left as it is:
 
 - after an ordinary stop it ends with an `end` line
 - after a crash or a kill it has none, its last line may be incomplete, and
-  requests that were still open are missing
+  what was still open or waiting to be written is missing
 
 An earlier recording can still be replayed up to where it ends. The relay
 never deletes one. All of them count toward the 2 GiB, so a relay that keeps
 restarting runs out of room for recordings and keeps serving. Delete the ones
 that are not needed by hand.
+
+The exception is a directory whose name ends in
+`.partial`: its state copy was cut short by a kill, and until a copy is
+finished its `relay.db` holds secrets as they are. The next start that
+records deletes it. If no such start follows, delete it by hand.
 
 ### Why 2 GiB
 
@@ -144,17 +157,22 @@ requests.
 | `kind` | `webhook`, `email`, `push` or `callback` |
 | `at`, `end` | when it started and when the answer or failure came |
 | `method`, `url`, `headers`, `body` | what was sent |
-| `status`, `answer_headers`, `answer` | what came back |
-| `error` | the send failed: `timeout`, `canceled` or `failed` |
+| `status`, `answer_headers`, `answer` | what came back; of the body, only what the relay read |
+| `error` | the send failed: `timeout`, `canceled` or `failed`; with a `status`, while the body was read |
 | `detail` | what the failure said, with secrets replaced |
 | `hidden` | how many fields were left out |
+
+A send the relay follows a redirect with is a `send` line of its own.
+`end` is when the relay was done with the answer. For a body it did not want,
+such as a push service's, there is no `answer`. When the relay stops reading
+in the middle of a JSON body, the part it read is `opaque`.
 
 Each poll for email replies is `send` lines of kind `email` with method GET.
 
 `stopping` has `at`, when the relay was told to stop.
 
-`end` is last: `at` and `reason` (`stopped`, `size limit`, `disk reserve` or
-`failed`).
+`end` is last: `at` and `reason` (`stopped`, `size limit`, `disk reserve`,
+`queue full` or `failed`).
 
 ## Bodies
 
@@ -171,8 +189,9 @@ A body is one of:
 
 Web pages, program downloads, encrypted push messages, and bodies that are
 not the format they claim are `opaque`. So is plain text that another server
-answers a send with. `cut` is true for an answer over
-4 MiB, which is recorded up to that point as `opaque`.
+answers a send with. `cut` is true for a relay's answer over 4 MiB and for an
+answer to a send over 8 MiB, the most the relay reads of one. Such a body is
+`opaque`.
 
 ## What is written
 
@@ -190,11 +209,23 @@ left out without being counted.
 So a new field is hidden until somebody adds it. Each listed field is either
 plain or a secret of a named kind, with three exceptions: a tool's schema is
 written as its `sha256`, `taskPushNotificationConfig` as an empty object, and
-the signature on a send as `tincan-test-signature`. A secret's value is replaced by its
-stand-in. The same secret has the same stand-in everywhere, and it is also
-replaced wherever it turns up inside a plain field, such as a message that
-quotes a join code. Values under 8 characters are replaced only in their own
-field.
+the signature on a send as `tincan-test-signature`. A secret's value is
+replaced by its stand-in. The same secret has the same stand-in everywhere,
+and it is also replaced wherever it turns up inside a plain field, such as a
+message that quotes a join code. Values under 8 characters are replaced only
+in their own field.
+
+What the relay keeps out of its own logs when a webhook repeats it is kept
+out here too, by the same code: an address and its parts, bearer and signing
+keys, a signing key without its prefix or decoded, and the signature just
+sent. Where a send is redirected to counts as an address.
+
+Anyone can reach the public gateway, so values that come through it, and
+one-time values, are remembered only up to 20,000 of them and 16 MiB. The one
+not used for longest is forgotten, and gets a new stand-in if it comes again.
+Such a value over 4 KiB is written as `tincan-test-<kind>-too-long`. A text
+made so that searching it would take too long is written as
+`tincan-unlisted`.
 
 The recording still holds private messages, attachments, email addresses,
 machine names and logins. Treat it like the relay's database. A secret that
@@ -250,7 +281,13 @@ In the copy, these are replaced by their stand-ins:
 
 - in `wake.json`: addresses, bearer tokens, HMAC and signing secrets, mail keys
 - in `relay.db`: callback addresses and signing secrets, push endpoints and
-  keys, PKCE challenges, node keys of join requests
+  keys, PKCE challenges, node keys and matching codes of join requests, and
+  sign-in redirect addresses that have a query
+
+`wake.json` is written with the stand-ins in it, never as it was. The matching
+code of a join request is no credential, but the recording has a stand-in for
+it, and the two must agree. Invite codes from before the relay stored them as
+hashes are deleted, as the relay itself does when it opens the database.
 
 ### Secrets that stay in the copy
 
@@ -262,14 +299,17 @@ In the copy, these are replaced by their stand-ins:
 | `push-vapid-key` | the relay serves its public half |
 | hashes of tokens and codes in `relay.db` | they decide who is signed in; the values behind them are random and not recoverable |
 | messages, replies, tasks and attachments | they are the state |
+| names, logins, machine names and addresses, email addresses | they are the state |
+| host names of wake addresses in the audit log | the log is chained by hashes, so changing it would break the chain |
+| subscription and client ids, sign-in redirect addresses without a query | the recording has them as they are |
 
 Someone with the copy and a way onto the tailnet could pass for this relay to
 its agents, or check a guess at an open invite code.
 
 Deleted rows can outlive their deletion inside a database file. In the copy
-they are cleared from every table that holds a secret in the clear, and from
-all free pages. In other tables, a page still in use can hold parts of rows
-deleted earlier, such as an old message.
+they are cleared from every table where something is replaced, from the
+invites, and from all free pages. In other tables, a page still in use can
+hold parts of rows deleted earlier, such as an old message.
 
 The copy is protected the way the live state is: readable only by the account
 that runs the relay, on the same disk. Keep it there. Do not put it in a
@@ -289,6 +329,7 @@ work stops, or after 14 days:
 3. Start the relay on the copy with `flags`, a clock set to `recording.at`,
    and stand-ins for Tailscale and for every HTTP client. It resumes old
    wakes and schedules at once, so the stand-ins must be in place first.
+   Keep the redirect and timeout rules of the clients they replace.
 4. Send each request at its `at`, from its `from`, on its `surface`. A
    request that was held is still open when later ones arrive. Hang up at
    `end` when it is `gone`.
@@ -302,8 +343,21 @@ The relay makes up ids, codes and tokens, so a replay's differ from the
 recording's. Line up each answer and each send with the recorded one: where
 the recording has an id or a stand-in and the replay has something else, that
 is what to put in later requests and answers. A stand-in the relay did not
-make up is sent as it is. A tag in an email sent before the recording began
-is made again from `email-tag-key`, the request, the agent and the round.
+make up is sent as it is. Accept a new value only in the fields and places
+where the relay makes one, and only in the shape it gives it; everything else
+must be the same, words in messages included. A tag in an email sent before
+the recording began is made again from `email-tag-key`, the request, the agent
+and the round.
+
+Check each signature on a send with the stand-in for its key: webhook and
+callback signatures with the key set for that address, a push token with
+`push-vapid-key`. Report headers the recording does not have. A header that is
+in no list is only counted in `hidden`.
+
+A recording that was cut off replays to its last line. Requests are numbered
+as they arrive and written as they end, so the first missing number, or the
+newest request, tells from when on something may be missing. Differences after
+that moment are not certain.
 
 Rows written at the same moment may come in another order, which also changes
 the hashes that chain the audit log. Check that chain by itself.
