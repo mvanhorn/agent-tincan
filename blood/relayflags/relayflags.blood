@@ -89,7 +89,7 @@ pub fn Given.all(g: Given) -> Vec<Flag> {
 /// The folder the system keeps a user's settings in, or the current one.
 fn default_state_dir() -> str needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? ""
-    if tincan.PLATFORM.starts_with("darwin") { return if home == "" { ".tincan-relay" } else { "$home/Library/Application Support/tincan-relay" } }
+    if std.os.target() is .MacOs { return if home == "" { ".tincan-relay" } else { "$home/Library/Application Support/tincan-relay" } }
     let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
     if config.starts_with("/") { return "$config/tincan-relay" }
     if config != "" || home == "" { ".tincan-relay" } else { "$home/.config/tincan-relay" }

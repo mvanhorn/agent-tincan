@@ -7,7 +7,7 @@ GO_FOLDER holds go.test (TestShared in shared_test.go), services.test
 shared_driver/ here. The tests and the driver answer the same JSON jobs, one a
 line. No job reaches a service manager, a relay or the network outside loopback.
 """
-import atexit, concurrent.futures, http.server, json, os, plistlib, random, re, shutil, socket, ssl, stat, subprocess, sys, tempfile, threading, time
+import atexit, concurrent.futures, http.server, json, os, plistlib, random, re, shlex, shutil, socket, ssl, stat, subprocess, sys, tempfile, threading, time
 
 tempfile.tempdir = os.environ["TMPDIR"] = os.path.realpath(tempfile.mkdtemp(prefix="tincan-contract-"))
 atexit.register(shutil.rmtree, tempfile.tempdir, ignore_errors=True)
@@ -512,7 +512,19 @@ def starts():
                 check("service starts", ran == (old["ProgramArguments"][1:], old["EnvironmentVariables"]["PATH"]), (old, ran)); count += 1
         last = {k: v for k, v in tree(home).items() if k in first and k not in ("ran", "path")}
         check("services taken back", last == first, "a plist is not as Go wrote it")
-    # systemd has no such step: installing again is the refresh, checked for every kind of value in installs.
+    else:
+        # systemd has no launcher, so installing again is the refresh.
+        flags = ["--admin=a", '--admin="b,c"', "--hostname=$5 & 100% \\\\ %h", f"--state-dir={home}/s t"]
+        subprocess.run([tincan, "relay", "install", "--binary", bin, *flags], env={**ENV, "HOME": home}, check=True, capture_output=True, timeout=60)
+        path = service_file(home); first = tree(home)
+        with open(path) as f: unit = f.read()
+        line = next(l for l in unit.split("\n") if l.startswith("ExecStart="))
+        mould = re.sub('"PATH=[^"\n]*"', '"PATH=__PATH__"', unit.replace(line, 'ExecStart="__TINCAN_BINARY__" relay__ARGS__'))
+        [got] = ask("blood", [{"op": "install", "home": home, "binary": bin, "unit": os.path.basename(path), "systemd": mould, "args": flags}])
+        check("service keeps its settings", got.get("path") == path and tree(home) == first, got)
+        env = re.search('"PATH=([^"\n]*)"', unit)[1]
+        ran = run([w.replace("%%", "%").replace("$$", "$") for w in shlex.split(line[len("ExecStart="):])], {"PATH": env})
+        check("service starts", ran == (["relay", *flags], env), ran); count += 1
     print(f"starts: {count} services started")
 
 

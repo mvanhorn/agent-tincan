@@ -62,7 +62,7 @@ fn public_program(program: str) -> str needs { std.sys.Fs } {
 /// Writes `d` for this machine and neither loads nor starts it. Writing a
 /// service again replaces its file.
 pub fn install(d: Definition, t: Target) -> Installed needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failed } {
-    let system = if t.system != "" { t.system.clone() } else if tincan.PLATFORM.starts_with("darwin") { "darwin" } else { "linux" }
+    let system = if t.system != "" { t.system.clone() } else if std.os.target() is .MacOs { "darwin" } else { "linux" }
     let home = if t.home != "" { t.home.clone() } else { std.sys.Env.var("HOME") ?? "" }
     if home == "" { fail failed("$$HOME is not defined") }
     let binary = if t.binary != "" { t.binary.clone() } else { own_program()? }
