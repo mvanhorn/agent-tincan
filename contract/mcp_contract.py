@@ -3,7 +3,7 @@
 Usage: mcp_contract.py GO_BINARY OTHER_BINARY RELAY_TEST_BINARY
 Each binary gets a fresh loopback relay, so state cannot leak between them.
 """
-import atexit, json, os, re, select, shutil, subprocess, sys, tempfile, time
+import atexit, concurrent.futures, http.server, itertools, json, os, re, select, shutil, subprocess, sys, tempfile, threading, time
 
 # Everything this run writes goes here and is removed when it ends.
 tempfile.tempdir = os.environ["TMPDIR"] = tempfile.mkdtemp(prefix="tincan-contract-")
@@ -262,6 +262,35 @@ def burst(b, r):
     b = "".join(json.dumps(l, ensure_ascii=False) + "\n" for l in lines).encode(); cut = b.index("é".encode()) + 1
     h.raw(b[:cut]); time.sleep(.2); h.raw(b[cut:])
     return sorted((json.dumps(h.read(), sort_keys=True) for _ in range(3))) + [h.close()]
+class Replies(http.server.BaseHTTPRequestHandler):
+    "A stand-in relay that has a new reply at every look."
+    protocol_version = "HTTP/1.1"; n = itertools.count()
+    def log_message(self, *a): pass
+    def go(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0)); o = {}
+        if self.path.startswith("/v1/poll"): o = {"requests": [], "replies": [{"status": "answered", "request": {"id": f"r{next(self.n)}", "to": "b", "kind": "ask"}, "reply": {"from": "b", "status": "answered", "body": "x", "generation": 1}}]}
+        d = json.dumps(o).encode(); self.close_connection = True
+        try: self.send_response(200); self.send_header("Content-Length", str(len(d))); self.send_header("Connection", "close"); self.end_headers(); self.wfile.write(d)
+        except OSError: pass
+    do_GET = do_POST = do_PUT = do_DELETE = go
+class Server(http.server.ThreadingHTTPServer): request_queue_size = 256; daemon_threads = True
+def crowd(b, r):
+    # Calls that end together must not end the session, also while replies are
+    # shown. A race here shows in most runs, not in all.
+    s = Server(("127.0.0.1", 0), Replies); threading.Thread(target=s.serve_forever, daemon=True).start()
+    def session(_):
+        h = Host(b, f"http://127.0.0.1:{s.server_port}"); h.hello(); n = 1
+        try:
+            for _ in range(150):
+                calls = [("check_inbox", {}) if i % 3 == 0 else ("lease", {"action": "none", "resource": "x"}) for i in range(24)]
+                h.raw("".join(json.dumps({"jsonrpc": "2.0", "id": (n := n + 1), "method": "tools/call", "params": {"name": t, "arguments": a}}) + "\n" for t, a in calls).encode())
+                for _ in calls:
+                    if isinstance(got := h.read(), str): return got
+            return "lived"
+        except BrokenPipeError: return "<eof>"
+        finally: h.p.kill(); h.p.wait()
+    with concurrent.futures.ThreadPoolExecutor(4) as pool: got = list(pool.map(session, range(4)))
+    s.shutdown(); return got
 def record(b, r):
     h = Host(b, r.instinct); h.hello(); h.ask("tools/list"); h.tool("list_agents"); h.close(); time.sleep(.2)
     ls = h.launches()
@@ -271,7 +300,7 @@ def no_relay(b, r):
     p = subprocess.run([b, "mcp"], env=e, input="", capture_output=True, text=True, timeout=30); return [p.returncode, p.stdout, p.stderr]
 only = sys.argv[4:]
 bad = 0
-for t in [handshake, versions, discover, modern, framed, errors, conversation, everyday, files, attachments, groups, follow_on, team, tasks, parallel, burst, record, no_relay]:
+for t in [handshake, versions, discover, modern, framed, errors, conversation, everyday, files, attachments, groups, follow_on, team, tasks, parallel, burst, crowd, record, no_relay]:
     if only and t.__name__ not in only: continue
     got = []
     for b in (go, other):

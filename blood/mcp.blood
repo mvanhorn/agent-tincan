@@ -307,13 +307,14 @@ fn run_later(pool: Pool, name: str, id: str) {
 /// Whether the relay takes a key on a send. One that cannot say gets sends
 /// without one, as an older relay needs.
 fn send_keys(c: Caller, pool: Pool) -> bool needs { Net } {
-    let now = std.sys.Clock.now()
     let known: Option<bool> = pool.told.with { mut told =>
+        // Under the lock, so that the last answer is not from later.
+        let now = std.sys.Clock.now()
         if told.keyed_at is .Some(at) { if now - at < KEYS_RECHECK_NS { .Some(told.keyed) } else { .None } } else { .None }
     }
     if known is .Some(k) { return k }
     let ok = (try capable(c, "idempotency_key")) is .Ok(.Ok(true))
-    pool.told.with { mut told => told.keyed = ok; told.keyed_at = .Some(now) }
+    pool.told.with { mut told => told.keyed = ok; told.keyed_at = .Some(std.sys.Clock.now()) }
     ok
 }
 

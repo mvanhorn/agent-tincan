@@ -229,8 +229,9 @@ const FIND_TIMEOUT_MS: u64 = 60_000
 /// FIND_EVERY_NS. Only Go can search the tailnet for it. It saves what it
 /// finds in the config, where this and every later process reads it.
 fn find_relay(c: Caller) needs { Net, std.sys.Process } {
-    let now = std.sys.Clock.now()
     let due = c.looked.with { mut at =>
+        // Under the lock, so that the last look is not from later.
+        let now = std.sys.Clock.now()
         let ok = if at is .Some(t) { now - t >= FIND_EVERY_NS } else { true }
         if ok { at = .Some(now) }
         ok
