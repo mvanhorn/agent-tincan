@@ -1,0 +1,30 @@
+name: Proxy sandbox events client
+
+on:
+  push:
+    paths:
+      - 'examples/proxy-sandbox/tincan_events_client.py'
+      - 'examples/proxy-sandbox/test_tincan_events_client.py'
+      - '.github/workflows/proxy-sandbox.yml'
+  pull_request:
+    paths:
+      - 'examples/proxy-sandbox/tincan_events_client.py'
+      - 'examples/proxy-sandbox/test_tincan_events_client.py'
+      - '.github/workflows/proxy-sandbox.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    timeout-minutes: 3
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -u -m unittest discover -v -s examples/proxy-sandbox -p 'test_tincan_events_client.py'

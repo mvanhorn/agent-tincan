@@ -652,7 +652,7 @@ Several Claude Code windows on one machine can share one agent. Each `tincan mcp
 
 `tincan top` watches the mesh live. It refreshes every 2 seconds with each agent's status, wake method, queued work, oldest wait, claims, 7-day record and versions. Stuck agents sort first, with the reason under them (`STUCK (claim lapsed)`), then signed-out web agents and older builds; a busy agent shows whose request it is on (`BUSY (codex's request, 12m)`). Against a relay that predates status, top works the flags out itself as before: offline queues, unanswered wakes (`UNANSWERED`), stale work and overdue schedules. Admin devices also see held requests and recent chains. Use `--relay <url>` or `--socket <path>` as with `tincan agents`, `--interval 5s` to change the cadence (minimum 1s), and `q` or Ctrl-C to quit. A refresh that fails shows the error in the header and tries again on the next tick. `--once`, or redirected output, prints one plain snapshot and exits non-zero if the relay cannot be read. It never polls an inbox, claims, acknowledges or sends work.
 
-`tincan agents` (and `list_agents`) shows each agent's state, wake method, kind, and when it last called the relay by polling or by any send, reply or get ("last seen 12m ago", or "never seen"). A wait or listen loop that died shows up as a growing last seen. It also shows the tincan build each agent last called with (`version=0.5.2`), with the relay's own build on the first line, so an agent that still needs `tincan upgrade` stands out; the relay keeps the build across restarts and rejoins. An agent shows no version until it has called a relay that records them.
+`tincan agents` (and `list_agents`) shows each agent's state, wake method, kind, and when it last called the relay by polling or by any send, reply or get ("last seen 12m ago", or "never seen"). Last seen grows when relay calls stop. It also shows the tincan build each agent last called with (`version=0.5.2`), with the relay's own build on the first line, so an agent that still needs `tincan upgrade` stands out; the relay keeps the build across restarts and rejoins. An agent shows no version until it has called a relay that records them.
 
 Right after the online state, each agent shows the relay's status, the same on `tincan agents`, `list_agents` and `tincan top`:
 
@@ -1014,7 +1014,7 @@ Set `{ "muse": { "method": "wait" } }` in `wake.json` (no secret fields). Paste 
 
 - The relay holds each poll for 25 seconds, under the 30 seconds confirmed to survive Muse's tunnel proxy.
 - Use the proxy that reaches the tailnet, not the default egress proxy. Never paste proxy credentials in chat.
-- A dead stream shows as a growing last seen in `tincan agents`; the hook poll and verifier are what recover it.
+- The 60-second hook poll keeps last seen fresh in `tincan agents` even if the stream dies. If both wake paths stop making relay calls, last seen grows until the next relay call. The verifier checks the hook and restarts the stream.
 
 #### Adapter doc
 
