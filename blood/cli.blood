@@ -218,7 +218,7 @@ struct Calls { until: u64 = 0, names_held: bool = false, hook: bool = false }
 /// Runs `body` with a caller for the relay and config `g` names, or returns
 /// `.None` when Go must run the command.
 fn with_relay(g: Given, how: Calls, mut h: Handover, body: Caller -> Result<End, ToolError>) -> Option<u8> needs { Work, std.sys.Env, std.sys.FsSys } {
-    for v in ["TINCAN_PROXY", "HTTP_PROXY", "http_proxy"] { if env_or(v) != "" { return .None } }
+    if names_proxy() { return .None }
     let chosen = chosen_config(g) catch { NeedsGo { .. } => return .None }
     let path = if chosen != "" { chosen } else { config_path() catch { NeedsGo { .. } => return .None } }
     let over = value(g, "relay")
@@ -358,7 +358,10 @@ fn ask_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
     }
     if targets.len() > 1 {
         let sent = send_group(c, a, targets, paths)?
-        return say_group(if notify { sent } else { wait_group(c, sent, wait) }, json, notify)
+        if notify { return say_group(sent, json, true) }
+        let got = wait_group(c, sent, wait)
+        tincan.t3.note_group(c.asker, got)
+        return say_group(got, json, false)
     }
     if then != "" {
         match checked_capabilities(c)? {
@@ -380,6 +383,7 @@ fn ask_command(c: Caller, g: Given) -> End needs { Work } fails { ToolError } {
         return ok()
     }
     let state = match await_ask(c, sent, wait, look) { .Ok(s) => s.clone(), .Err(d) => return oops(d) }
+    tincan.t3.note_ask(c.asker, state)
     if json { return say_result(state, target) }
     let text = if field(state, "status") == "held" { "${held_note(id)}${if task_of(state) != 0 { "Filed as task #${task_of(state)}.\n" } else { "" }}" } else { ask_text(state, target, std.sys.Clock.wall().ns) }
     if then != "" { text.push("${then_note(then, field(state, "status"))}\n") }

@@ -1,0 +1,280 @@
+namespace tincan.t3
+
+// `tincan t3 serve`: the team's asks become T3 Code threads, and what becomes
+// of the threads goes back to the team.
+
+const SESSION: str = "t3-serve"
+const EVERY_MS: i64 = 3000
+const LONGEST_PAUSE_S: i64 = 30
+/// How many events, and looks at threads, are kept for another try.
+const MOST_LATE: u64 = 256
+const MOST_SEEN: u64 = 2048
+
+/// What the bridge uses.
+bundle Running = { Stay, tincan.Work, std.sys.Env }
+
+/// The files the bridge keeps.
+struct Places { state: str, routes: str, auth: str }
+
+/// What a new thread gets when the ask does not say.
+struct Usual { project: str, provider: str, model: str, mode: str }
+
+/// An event of the kind `kind` that could not be dealt with yet.
+struct Event { kind: str, event: std.json.Value }
+
+/// What is left for another try. An event's cursor is kept back meanwhile, so
+/// that T3 Code sends it again to a bridge that starts anew.
+struct Late {
+    events: Vec<Event>,
+    /// The kinds of events that are being tried again.
+    trying: Vec<str>,
+    /// Threads to look at, with the run that was over before.
+    looks: Vec<(str, str)>,
+}
+
+struct Seen { ids: Set<str>, order: Vec<str> }
+
+struct Bridge {
+    c: tincan.Caller, s: Server, at: Places, usual: Usual,
+    /// Who is told that the sign-in ends soon, "" for nobody.
+    notify: str,
+    /// Held while the end of a run or a question is dealt with, so that it is
+    /// told once.
+    turn: std.sync.Mutex<()>,
+    /// The asks whose message is on its way to T3 Code.
+    sending: std.sync.Mutex<Set<str>>,
+    seen: std.sync.Mutex<Seen>,
+    late: std.sync.Mutex<Late>,
+    /// The late replies T3 Code would not take yet.
+    tries: std.sync.Mutex<Map<str, Tries>>,
+}
+
+fn new_bridge(move c: tincan.Caller, move s: Server, at: Places, usual: Usual, notify: str) -> Bridge {
+    Bridge {
+        c: move c, s: move s, at: at.clone(), usual: usual.clone(), notify: notify.clone(), turn: std.sync.Mutex.new(()), sending: std.sync.Mutex.new(Set.new<str>()),
+        seen: std.sync.Mutex.new(Seen { ids: Set.new<str>(), order: [] }), late: std.sync.Mutex.new(Late { events: [], trying: [], looks: [] }), tries: std.sync.Mutex.new(Map.new<str, Tries>()),
+    }
+}
+
+fn close_bridge(move b: Bridge) {
+    let Bridge { c, s, at: _, usual: _, notify: _, turn, sending, seen, late, tries } = move b
+    tincan.close_caller(move c)
+    close_server(move s)
+    std.sync.Mutex.into_inner(move turn)
+    let _ = std.sync.Mutex.into_inner(move sending)
+    let _ = std.sync.Mutex.into_inner(move seen)
+    let _ = std.sync.Mutex.into_inner(move late)
+    let _ = std.sync.Mutex.into_inner(move tries)
+}
+
+/// Runs the bridge for good.
+fn run_bridge(b: Bridge) needs { Running } {
+    recover_sends(b)
+    scope {
+        let tasks = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork { keep_trying(b) })
+        for kind in [SETTLED.clone(), NEEDS_INPUT.clone(), INPUT_RESOLVED.clone(), PR_WAKE.clone()] { tasks.push_linear(fork { follow_events(b, kind) }) }
+        take_asks(b)
+        std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+// The team's side.
+
+fn relay_words(b: Bridge, e: tincan.CallError) -> str { match e { .Refused { code, message, .. } => tincan.refusal_text(b.c, code, message), _ => tincan.call_error_text(e) } }
+
+/// Answers an ask of a teammate's.
+fn answer(b: Bridge, id: str, text: str, status: str) needs { Running } fails { Trouble } {
+    if status == "needs_input" {
+        let refused = tincan.needs_input_refused(b.c) catch { _ => fail plain(tincan.call_error_text(.Unsent)) }
+        if refused is .Some(d) { fail plain(d.text) }
+    }
+    let m = members()
+    m.always("body", text)
+    m.always("status", status)
+    let _ = tincan.relay_call(b.c, "POST", "/v1/requests/${tincan.path_id(id)}/reply", m.done(), tincan.API_TIMEOUT_MS) catch { e => fail plain(relay_words(b, e)) }
+}
+
+/// `answer`, for an ask that is not tried again.
+fn say_once(b: Bridge, id: str, text: str, status: str) needs { Running } { let _ = try answer(b, id, text, status) }
+
+/// Tells whoever asked how far their ask is.
+fn progress(b: Bridge, id: str, text: str) needs { Running } fails { Trouble } {
+    let can = tincan.relay_call(b.c, "GET", "/v1/capabilities", "", tincan.API_TIMEOUT_MS) catch { e => fail plain("check relay capabilities: ${relay_words(b, e)}") }
+    if !tincan.flag(can.body, "progress") { fail plain("this relay does not support progress notes (upgrade the relay)") }
+    let _ = tincan.tell_relay(b.c, "POST", "/v1/requests/${tincan.path_id(id)}/progress", tincan.object([("note", std.json.encode(text))]), tincan.API_TIMEOUT_MS) catch { e => fail plain(relay_words(b, e)) }
+}
+
+/// Sends a teammate something of the bridge's own, whose replies go nowhere.
+fn notify(b: Bridge, to: str, text: str, kind: str) needs { Running } fails { Trouble } {
+    let keyed = (tincan.capable(b.c, "idempotency_key") catch { _ => .Ok(false) }) is .Ok(true)
+    let ask = tincan.Ask { to: to.clone(), body: text.clone(), kind: kind.clone(), parent: "", urgent: false, quiet: false, project: "", source: "", about: "", group: "", then_to: "", then_body: "", files: [] }
+    let sent = tincan.send_ask(b.c, ask, keyed) catch { _ => fail plain(tincan.call_error_text(.Unsent)) }
+    match sent {
+        .Ok(a) => { let _ = try add_route(b.at.routes, Route { id: tincan.field(a.body, "id"), to: to.clone(), notice: true }) },
+        .Err(d) => fail plain(d.text),
+    }
+}
+
+/// Takes what the relay has for the bridge, as it comes.
+fn take_asks(b: Bridge) needs { Running } {
+    let wait: i64 = 1
+    let orphans = Map.new<str, u64>()
+    while true {
+        let got = try tincan.relay_call(b.c, "GET", "/v1/poll?hold=25&replies=take&task_host=1", "", tincan.API_TIMEOUT_MS + 25_000)
+        if got is .Ok(a) { if !tincan.takeable(a.body) { got = .Err(.Lost) } }
+        match got {
+            .Err(e) => {
+                log("t3 bridge: relay poll failed: ${relay_words(b, e)}")
+                if e is .Unsent { tincan.find_relay(b.c) }
+                pause(wait * 1000)
+                wait = std.num.min(wait * 2, LONGEST_PAUSE_S)
+            },
+            .Ok(a) => {
+                wait = 1
+                let asks = listed(a.body, ["requests"])
+                for q in asks { take_ask(b, tincan.field(q, "id")) }
+                // Replies that are not due yet are in the next answer again.
+                if take_replies(b, listed(a.body, ["replies"]), mut orphans) && asks.is_empty() { pause(2000) }
+            },
+        }
+    }
+}
+
+// T3 Code's side.
+
+fn cursor_of(b: Bridge, kind: str) -> str needs { std.sys.Fs } {
+    let s = state_now(b.at.state) catch { Trouble { .. } => return "" }
+    for (k, c) in s.cursors { if k == kind { return c.clone() } }
+    ""
+}
+
+/// Keeps how far the events called `kind` are dealt with, unless some before
+/// that are not.
+fn keep_cursor(b: Bridge, kind: str, cursor: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if cursor == "" || is_behind(b, kind) { return }
+    let _ = try update_state(b.at.state) { mut s =>
+        let at = s.cursors.len()
+        for i in 0..s.cursors.len() { if s.cursors[i].0 == kind { at = i } }
+        if at < s.cursors.len() { s.cursors[at] = (kind.clone(), cursor.clone()) } else { s.cursors.push((kind.clone(), cursor.clone())) }
+    }
+}
+
+fn is_behind(b: Bridge, kind: str) -> bool {
+    b.late.with { mut l =>
+        let some = l.trying.contains(kind)
+        for e in l.events { if e.kind == kind { some = true } }
+        some
+    }
+}
+
+/// Listens for the events called `kind`, and reads those it missed whenever the
+/// connection ends.
+fn follow_events(b: Bridge, kind: str) needs { Running } {
+    let wait: i64 = 1
+    while true {
+        let ended = try listen(b.s, kind, cursor_of(b, kind), 0) { said =>
+            match said {
+                .Active { cursor } => { wait = 1; keep_cursor(b, kind, cursor) },
+                .Event { event } => { if take_event(b, kind, event) { keep_cursor(b, kind, tincan.field(event, "cursor")) } },
+                .Beat { cursor } => keep_cursor(b, kind, cursor),
+            }
+            true
+        }
+        catch_up(b, kind)
+        let .Err(e) = ended else { continue }
+        if e.kind == .Auth {
+            log("t3 bridge: T3 auth rejected on $kind (${e.text}); run tincan t3 auth")
+            pause(LONGEST_PAUSE_S * 1000)
+            continue
+        }
+        log("t3 bridge: stream $kind ended (${e.text}); reconnecting in ${tincan.go_seconds(wait)}")
+        pause(wait * 1000)
+        wait = std.num.min(wait * 2, LONGEST_PAUSE_S)
+    }
+}
+
+/// Deals with an event, or keeps it for later and says so with false.
+fn take_event(b: Bridge, kind: str, event: std.json.Value) -> bool needs { Running } {
+    if on_event(b, kind, event) { return true }
+    let id = tincan.field(event, "eventId")
+    b.late.with { mut l =>
+        for e in l.events { if id != "" && e.kind == kind && tincan.field(e.event, "eventId") == id { return } }
+        l.events.push(Event { kind: kind.clone(), event: event.clone() })
+        l.events = newest(l.events)
+    }
+    false
+}
+
+fn newest(all: Vec<Event>) -> Vec<Event> { all[(if all.len() > MOST_LATE { all.len() - MOST_LATE } else { 0 })..].to_vec() }
+
+/// Reads the events after the last one that was dealt with, a few pages at most.
+fn catch_up(b: Bridge, kind: str) needs { Running } {
+    let cursor = cursor_of(b, kind)
+    for _ in 0..5 {
+        let p = members()
+        p.always("name", kind)
+        p.raw("arguments", "{}")
+        p.text("cursor", cursor)
+        p.count("maxEvents", 50)
+        let page = rpc(b.s, "events/poll", kind, p, CALL_MS) catch { e => { log("t3 bridge: poll catch-up ($kind) failed: ${e.text}"); return } }
+        let all = true
+        let last = ""
+        for e in listed(page, ["events"]) { if !take_event(b, kind, e) { all = false } else if all && tincan.field(e, "cursor") != "" { last = tincan.field(e, "cursor") } }
+        let next = if all && tincan.field(page, "cursor") != "" { tincan.field(page, "cursor") } else { last }
+        if next != "" && !is_behind(b, kind) { cursor = next; keep_cursor(b, kind, cursor) }
+        if !all || !tincan.flag(page, "hasMore") { return }
+    }
+}
+
+// What is tried again.
+
+fn keep_trying(b: Bridge) needs { Running } {
+    let k = Keeping { file: .None, checked: .None }
+    take_signin(b, mut k)
+    mind_signin(b, mut k)
+    while true {
+        pause(EVERY_MS)
+        take_signin(b, mut k)
+        recover_sends(b)
+        retry_events(b)
+        let looks = b.late.with { mut l => std.mem.take(mut l.looks) }
+        for (thread, before) in looks { look_at(b, thread, before) }
+        bring_others_replies(b)
+        mind_signin(b, mut k)
+    }
+}
+
+fn retry_events(b: Bridge) needs { Running } {
+    let all = b.late.with { mut l =>
+        let all = std.mem.take(mut l.events)
+        for e in all { l.trying.push(e.kind.clone()) }
+        all
+    }
+    if all.is_empty() { return }
+    let left: Vec<Event> = []
+    let good: Vec<(str, str)> = []
+    for e in all {
+        if !on_event(b, e.kind, e.event) { left.push(e.clone()); continue }
+        let cursor = tincan.field(e.event, "cursor")
+        if cursor != "" { good.push((e.kind.clone(), cursor)) }
+    }
+    b.late.with { mut l =>
+        for e in l.events { left.push(e.clone()) }
+        l.events = newest(left)
+        l.trying = []
+    }
+    // Not kept for a kind with an event that is still left.
+    for (kind, cursor) in good { keep_cursor(b, kind, cursor) }
+}
+
+/// Has `thread` looked at again soon.
+fn look_later(b: Bridge, thread: str, before: str) {
+    b.late.with { mut l =>
+        for x in l.looks { if x.0 == thread && x.1 == before { return } }
+        if l.looks.len() >= MOST_LATE { l.looks = l.looks[1..].to_vec() }
+        l.looks.push((thread.clone(), before.clone()))
+    }
+}

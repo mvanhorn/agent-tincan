@@ -1,0 +1,67 @@
+namespace tincan.t3
+
+// The sign-in while the bridge runs: a new one is taken from the file, one that
+// ends is renewed, and the owner is told when it cannot be.
+
+const CHECK_NS: u64 = 15 * 60 * 1_000_000_000
+const RENEW_NS: i64 = 24 * tincan.HOUR
+const TELL_NS: i64 = 5 * 24 * tincan.HOUR
+
+/// The sign-in's file as it was last read, and when its end was last looked at.
+struct Keeping { file: Option<std.sys.Stat>, checked: Option<u64> }
+
+fn file_now(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(st) => .Some(st), .Err(_) => .None } }
+
+/// Uses the sign-in in the file, if that has changed.
+fn take_signin(b: Bridge, mut k: Keeping) needs { Running } {
+    let path = b.at.auth.clone()
+    let .Some(now) = file_now(path) else { return }
+    if k.file is .Some(was) { if was.inode == now.inode && was.dev == now.dev && was.modified == now.modified && was.len == now.len { return } }
+    k.file = .Some(now)
+    let a = load_auth(path) catch { e => { log("t3 bridge: ignore unreadable updated auth file $path: ${e.text}"); return } }
+    if a.origin != "" && !std.text.eq_fold(a.origin, b.s.origin) {
+        log("t3 bridge: auth file $path changed origin from ${b.s.origin} to ${a.origin}; restart tincan t3 serve to switch T3 servers")
+        return
+    }
+    if !use_token(b.s, a.token) { return }
+    let ceiling = tincan.field(call_tool_within(b.s, "orchestrator_capabilities", members(), LOOK_MS) catch { Trouble { .. } => std.json.Value.Null }, "runtimeMode")
+    if ceiling == "" { ceiling = a.ceiling.clone() }
+    log("t3 bridge: reloaded T3 credentials from $path${if ceiling == "" { "" } else { " (mode ceiling: $ceiling)" }}")
+}
+
+/// Has every later call use `token`. False when it is the one in use.
+fn use_token(s: Server, token: str) -> bool {
+    let fresh = tincan.trim_space(token)
+    s.token.with { mut t => if tincan.trim_space(t) == fresh { false } else { t = fresh.clone(); true } }
+}
+
+/// Renews a sign-in in its last day. When its end is near all the same, tells
+/// the agent that was named for it, once a day.
+fn mind_signin(b: Bridge, mut k: Keeping) needs { Running } {
+    let since = std.sys.Clock.now()
+    if k.checked is .Some(at) { if since - at < CHECK_NS { return } }
+    k.checked = .Some(since)
+    let path = b.at.auth.clone()
+    let a = load_auth(path) catch { Trouble { .. } => return }
+    let .Some(ends) = tincan.set_time(a.expires) else { return }
+    let now = std.sys.Clock.wall()
+    let left = ends - now.ns
+    if a.refresh != "" && left <= RENEW_NS {
+        match try renew(a) {
+            .Err(e) => log("t3 bridge: OAuth refresh_token attempt failed: ${e.text}"),
+            .Ok(next) => if (try save_auth(path, next)) is .Ok(_) {
+                let _ = use_token(b.s, next.token)
+                k.file = file_now(path)
+                log("t3 bridge: rotated T3 OAuth token via refresh_token (new expiry ${whole_second(next.expires)})")
+                return
+            },
+        }
+    }
+    if b.notify == "" || left > TELL_NS { return }
+    let today = std.time.format_date(std.time.utc(now).date)
+    if (try state_now(b.at.state)) is .Ok(st) { if st.alerted == today { return } }
+    let when = whole_second(a.expires)
+    let text = if left <= 0 { "T3 Code token in $path expired at $when. Renew it with: tincan t3 auth" } else { "T3 Code token in $path expires in ${hours_text(left)} ($when). Renew it anytime with: tincan t3 auth" }
+    notify(b, b.notify, text, "ask") catch { e => { log("t3 bridge: failed to send token expiry alert to ${b.notify}: ${e.text}"); return } }
+    let _ = try update_state(b.at.state) { mut s => s.alerted = today.clone() }
+}

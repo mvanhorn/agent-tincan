@@ -535,6 +535,7 @@ fn ask_tool(c: Caller, args: std.json.Value, keyed: bool) -> Done needs { Work }
     if notify { return done(notify_text(a.to, sent)) }
     let now = std.sys.Clock.wall().ns
     let state = match await_ask(c, sent, wait, wait > 0) { .Ok(s) => s.clone(), .Err(d) => return d.clone() }
+    tincan.t3.note_ask(c.asker, state)
     let text = ask_text(state, node(sent, "target"), now)
     if !then.is_null() { text.push("\n${then_note(a.then_to, field(state, "status"))}") }
     let d = done(text)

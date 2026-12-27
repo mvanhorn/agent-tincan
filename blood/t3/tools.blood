@@ -1,0 +1,153 @@
+namespace tincan.t3
+
+// What the bridge does with T3 Code's threads.
+
+/// The most of a thread's text that is passed on.
+const LONGEST_TEXT: u64 = 16_000
+
+/// Whether T3 Code says that a thread is no more. It says so in words only.
+fn is_gone(e: Trouble) -> bool {
+    let l = std.text.lower(e.text)
+    l.contains("not found") || l.contains("deleted") || l.contains("unknown thread")
+}
+
+/// The first `n` bytes of `s`. Go cuts bytes, so a character can be cut in two,
+/// and what is left of it reads as unknown.
+fn cut_bytes(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let at = s.floor_char_boundary(n)
+    let out = s[0..at].clone()
+    for _ in at..n { out.push("\u{FFFD}") }
+    out
+}
+
+fn shortened(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { "${cut_bytes(s, most)}\n... (truncated)" } }
+
+/// A thread as T3 Code shows it: `about` it, its last runs and its messages.
+struct Reading { about: std.json.Value, runs: Vec<std.json.Value>, items: Vec<std.json.Value> }
+
+fn read_thread(s: Server, thread: str, limit: i64) -> Reading needs { Wire } fails { Trouble } {
+    let a = members()
+    a.always("threadId", thread)
+    a.always("view", "messages")
+    a.count("limit", limit)
+    a.count("maxCharsPerItem", 20_000)
+    let v = call_tool(s, "t3_thread_read", a)?
+    Reading { about: tincan.node(v, "thread"), runs: listed(v, ["recentRuns"]), items: listed(v, ["items"]) }
+}
+
+fn Reading.running(r: Reading) -> bool {
+    tincan.field(r.about, "activeRunId") != "" || ["running", "starting", "preparing", "queued"].to_vec().contains(std.text.lower(tincan.field(r.about, "status")))
+}
+
+/// The run that is on, else the last one, "" when it had none.
+fn Reading.run(r: Reading) -> str {
+    for k in ["activeRunId", "latestRunId"] { if tincan.field(r.about, k) != "" { return tincan.field(r.about, k) } }
+    if r.runs.is_empty() { "" } else { tincan.field(r.runs[0], "runId") }
+}
+
+fn Reading.outcome(r: Reading) -> str {
+    let said = if r.runs.is_empty() { "" } else { tincan.trim_space(tincan.field(r.runs[0], "status")) }
+    if said == "" { "completed" } else { said }
+}
+
+/// The last thing the agent in the thread said.
+fn Reading.said(r: Reading) -> str {
+    let last = ""
+    for i in r.items {
+        let text = tincan.trim_space(tincan.field(i, "text"))
+        if text != "" && (tincan.field(i, "type") == "assistant_message" || tincan.field(i, "createdBy") == "agent") { last = text }
+    }
+    last
+}
+
+/// How a run ended, for the teammate who asked or watches.
+fn Reading.summary(r: Reading, outcome: str, note: str) -> str {
+    let out = ""
+    let text = r.said()
+    if text != "" { out.push("${shortened(text, LONGEST_TEXT)}\n\n") }
+    let title = tincan.field(r.about, "title")
+    let link = shown(tincan.field(r.about, "threadId"), tincan.field(r.about, "link"))
+    out.push("T3 thread (${if outcome == "" { "completed" } else { outcome.clone() }}): ${if title == "" { link } else { "$title ($link)" }}")
+    if tincan.trim_space(note) != "" { out.push("\nWatch note: ${tincan.trim_space(note)}") }
+    out
+}
+
+/// A thread's link, or its id when it has none.
+fn shown(thread: str, link: str) -> str { if tincan.trim_space(link) == "" { thread.clone() } else { tincan.trim_space(link) } }
+
+/// Sends a message to a thread. T3 Code takes one of the same `key` once.
+fn send_message(s: Server, thread: str, text: str, how: str, key: str) needs { Wire } fails { Trouble } {
+    let a = members()
+    a.always("threadId", thread)
+    a.always("message", text)
+    a.always("mode", if how == "" { "auto" } else { how.clone() })
+    a.always("clientRequestId", key)
+    tell_tool(s, "t3_thread_send", a)?
+}
+
+/// What T3 Code says under `key` of a thread it has just made.
+fn made(v: std.json.Value, key: str) -> str { if tincan.field(v, key) == "" { tincan.field(tincan.node(v, "thread"), key) } else { tincan.field(v, key) } }
+
+/// The questions of a thread that anyone may answer. What only the owner can
+/// allow is not among them.
+fn open_questions(s: Server, thread: str) -> Vec<str> needs { Wire } fails { Trouble } {
+    let a = members()
+    a.always("action", "list")
+    a.always("threadId", thread)
+    tincan.texts(call_tool(s, "t3_pending_request", a)?, "requestIds")
+}
+
+fn question_text(s: Server, thread: str, id: str) -> str needs { Wire } fails { Trouble } {
+    let a = members()
+    a.always("action", "read")
+    a.always("threadId", thread)
+    a.always("requestId", id)
+    let v = call_tool(s, "t3_pending_request", a)?
+    let parts: Vec<str> = []
+    for q in listed(v, ["questions"]) {
+        let head = tincan.field(q, "header")
+        let part = "${if head == "" { "" } else { "$head: " }}${tincan.field(q, "question")}"
+        let n: u64 = 0
+        for o in listed(q, ["options"]) {
+            n += 1
+            let more = tincan.field(o, "description")
+            part.push("\n$n. ${tincan.field(o, "label")}${if more == "" { "" } else { " - $more" }}")
+        }
+        parts.push(part)
+    }
+    if parts.is_empty() { shortened(std.json.encode(v), 2000) } else { std.text.join(parts, "\n\n") }
+}
+
+fn answer_question(s: Server, thread: str, id: str, answer: str) needs { Wire } fails { Trouble } {
+    let a = members()
+    a.always("action", "respond")
+    a.always("threadId", thread)
+    a.always("requestId", id)
+    a.raw("answers", tincan.object([("answer", std.json.encode(answer))]))
+    tell_tool(s, "t3_pending_request", a)?
+}
+
+/// Gives T3 Code a file, and returns what a thread's first message names it by.
+fn upload(s: Server, name: str, mime: str, data: Vec<u8>) -> str needs { Wire } fails { Trouble } {
+    let file = members()
+    file.always("type", if std.text.lower(mime).starts_with("image/") { "image" } else { "file" })
+    file.always("name", name)
+    file.always("mimeType", mime)
+    file.raw("sizeBytes", "${data.len()}")
+    let a = members()
+    a.raw("upload", file.done())
+    let v = call_tool(s, "t3_attachment_prepare_upload", a)?
+    let to = tincan.field(v, "uploadUrl")
+    if to == "" {
+        let path = tincan.field(v, "relativeUrl")
+        while path.starts_with("/") { path = path[1..].clone() }
+        if tincan.field(v, "relativeUrl") != "" { to = "${s.origin}/$path" }
+    }
+    // The sign-in goes with the file.
+    same_origin(s.origin, to) catch { e => fail plain("attachment upload URL rejected: ${e.text}") }
+    let r = send_bytes("POST", to, [("Authorization", "Bearer ${s.token.with { mut t => t.clone() }}"), ("Content-Type", mime.clone())], data.clone(), CALL_MS, LONGEST_ANSWER) catch { e => fail plain("upload attachment bytes: ${e.text}") }
+    if r.status < 200 || r.status >= 300 { fail plain("upload attachment returned HTTP ${r.status}") }
+    file.always("id", tincan.field(v, "attachmentId"))
+    file.done()
+}

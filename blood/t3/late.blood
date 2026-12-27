@@ -1,0 +1,298 @@
+namespace tincan.t3
+
+// Late replies: a reply to an ask that a T3 Code thread sent and no longer
+// waits for goes back into that thread. T3 Code gets each under a key of its
+// own, so that one sent twice is taken once.
+
+/// How long an asker that still waits has to take its reply first.
+const GRACE_NS: i64 = 5 * tincan.SECOND
+/// How long, and how many times, a reply of no known ask is kept. The ask may
+/// still be on its way to the file.
+const ORPHAN_NS: i64 = 30 * tincan.SECOND
+const ORPHAN_LOOKS: u64 = 3
+const FIRST_WAIT_S: i64 = 5
+const LONGEST_WAIT_S: i64 = 600
+
+/// A reply that T3 Code would not take yet.
+@derive(Copy)
+struct Tries { failed: u64 = 0, next: i64 = 0, told: i64 = 0, forwarded: i64 = 0 }
+
+/// Why T3 Code did not take a message, by what can be done about it.
+@derive(std.Eq)
+enum Refusal { NotNow, Never { code: str }, Gone }
+
+/// The code in a refusal of T3 Code's orchestrator, in small letters, or "".
+fn refusal_code(text: str) -> str {
+    if !text.contains("OrchestratorMcpFailure") { return "" }
+    let parts = text.split("\"code\"")
+    for i in 1..parts.len() {
+        let value = tincan.trim_space(parts[i])
+        if !value.starts_with(":") { continue }
+        value = tincan.trim_space(value[1..])
+        if !value.starts_with("\"") { continue }
+        let end: u64 = 1
+        while end < value.len() && (tincan.is_letter(value.byte(end)) || tincan.is_digit(value.byte(end)) || value.byte(end) == '_' || value.byte(end) == '.' || value.byte(end) == '-') { end += 1 }
+        if end > 1 && end < value.len() && value.byte(end) == '"' { let code = value[1..end].clone(); return low(code) }
+    }
+    ""
+}
+
+fn refusal_of(e: Trouble) -> Refusal {
+    let code = refusal_code(e.text)
+    if ["runtime_mode_escalation_denied", "permission_denied", "forbidden", "access_denied", "invalid_argument", "invalid_params", "invalid_input", "validation_failed"].to_vec().contains(code) { return .Never { code } }
+    if code == "thread_not_found" || code == "" && is_gone(e) { .Gone } else { .NotNow }
+}
+
+fn why_never(code: str) -> str {
+    if code == "runtime_mode_escalation_denied" { "the bridge token's runtime-mode ceiling is below the thread's mode; run `tincan t3 auth --full-access` and choose Full access on T3 Code's approval page (check with `tincan t3 doctor`)" } else { "T3 Code refused the call and a retry will not change that" }
+}
+
+fn is_due(b: Bridge, id: str) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    b.tries.with { mut all => now >= (all.get(id) ?? Tries {}).next }
+}
+
+/// How long to wait after `failed` tries, in seconds.
+fn wait_after(failed: u64) -> i64 {
+    let s = FIRST_WAIT_S
+    for _ in 1..failed { s = std.num.min(s * 2, LONGEST_WAIT_S) }
+    s
+}
+
+/// Has `id` tried again later. It is logged the first time, and then at most
+/// every ten minutes.
+fn try_later(b: Bridge, id: str, what: str, e: Trouble) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let now = std.sys.Clock.wall().ns
+    let (t, tell) = b.tries.with { mut all =>
+        let t = all.get(id) ?? Tries {}
+        t.failed += 1
+        t.next = now + wait_after(t.failed) * tincan.SECOND
+        let tell = t.told == 0 || now - t.told >= LONGEST_WAIT_S * tincan.SECOND
+        if tell { t.told = now }
+        let _ = all.insert(id.clone(), t)
+        (t, tell)
+    }
+    if tell { log("t3 bridge: $what failed (attempt ${t.failed}, next retry in ${tincan.go_seconds(wait_after(t.failed))}): ${e.text}") }
+}
+
+fn forget_tries(b: Bridge, id: str) { b.tries.with { mut all => let _ = all.remove(id) } }
+
+/// A reply as the relay gives it, with the ask it is to.
+struct Reply { id: str, to: str, status: str, from: str, said: str, text: str, generation: i64, at: Option<i64> }
+
+/// The reply in what the relay says of an ask, or `.None` when there is none.
+fn reply_in(v: std.json.Value) -> Option<Reply> {
+    let r = tincan.node(v, "reply")
+    if r.is_null() { return .None }
+    let ask = tincan.node(v, "request")
+    .Some(Reply { id: tincan.field(ask, "id"), to: tincan.field(ask, "to"), status: tincan.field(v, "status"), from: tincan.field(r, "from"), said: tincan.field(r, "status"), text: tincan.field(r, "body"), generation: tincan.num(r, "generation"), at: tincan.set_time(tincan.field(r, "created_at")) })
+}
+
+/// The generation of a reply. A relay too old to count them has one.
+fn Reply.turn(r: Reply) -> i64 { if r.generation <= 0 { 1 } else { r.generation } }
+
+fn Reply.is_fresh(r: Reply) -> bool needs { std.sys.Clock } { if r.at is .Some(at) { std.sys.Clock.wall().ns - at < GRACE_NS } else { false } }
+
+/// What marks a reply read.
+fn Reply.ack(r: Reply) -> str {
+    let id = std.json.encode(r.id)
+    if r.generation == 0 { "{\"ids\":[$id]}" } else { "{\"ids\":null,\"acks\":[{\"id\":$id,\"generation\":${r.generation}}]}" }
+}
+
+/// A reply as the thread that asked reads it.
+fn late_text(r: Reply, route: Route) -> str {
+    let about = tincan.trim_space(route.snippet)
+    "Agent Tincan reply from ${if r.from == "" { r.to.clone() } else { r.from.clone() }} (request ${r.id}, status ${r.said}):${if about == "" { "" } else { "\nRe: ${tincan.quote(about)}" }}\n\n${shortened(tincan.trim_space(r.text), LONGEST_TEXT)}"
+}
+
+fn hand_to_thread(b: Bridge, r: Reply, route: Route) needs { Wire } fails { Trouble } { send_message(b.s, route.thread, late_text(r, route), "auto", "tincan-reply-${r.id}-g${r.turn()}")? }
+
+/// Marks one of the bridge's own replies read, and says why not when it could
+/// not.
+fn mark_read(b: Bridge, r: Reply) -> str needs { Running } { if tincan.ack_replies(b.c, r.ack()) is .Some(e) { relay_words(b, e) } else { "" } }
+
+/// Deals with the replies the relay has for the bridge's own agent. True when
+/// some are left for the next look.
+fn take_replies(b: Bridge, list: Vec<std.json.Value>, mut orphans: Map<str, u64>) -> bool needs { Running } {
+    let left = false
+    for v in list { if reply_in(v) is .Some(r) { if !take_reply(b, r, mut orphans) { left = true } } }
+    left
+}
+
+/// False when the reply is to be looked at again.
+fn take_reply(b: Bridge, r: Reply, mut orphans: Map<str, u64>) -> bool needs { Running } {
+    let key = "${r.id}:${r.turn()}"
+    let found = find_route(b.at.routes, r.id) catch { e => { log("t3 bridge: lookup route for reply ${r.id} failed: ${e.text}"); return false } }
+    let .Some(route) = found else {
+        let looks = (orphans.get(key) ?? 0) + 1
+        let old = if r.at is .Some(at) { std.sys.Clock.wall().ns - at >= ORPHAN_NS } else { true }
+        if looks < ORPHAN_LOOKS || !old { let _ = orphans.insert(key, looks); return false }
+        log("t3 bridge: acking unmatched reply ${r.id} (no T3 thread route after $looks polls)")
+        let _ = orphans.remove(key)
+        let _ = mark_read(b, r)
+        return true
+    }
+    let _ = orphans.remove(key)
+    if route.notice || route.done || route.undeliverable || route.thread == "" { let _ = mark_read(b, r); return true }
+    if r.is_fresh() { return false }
+    // The thread has it already, and only the relay was not told.
+    if route.delivered >= r.turn() { let _ = mark_read(b, r); return true }
+    if !is_due(b, r.id) { return false }
+    hand_to_thread(b, r, route) catch { e => {
+        match refusal_of(e) {
+            .NotNow => { try_later(b, r.id, "deliver late reply ${r.id} to thread ${route.thread}", e); return false },
+            .Gone => log("t3 bridge: originating thread ${route.thread} gone for reply ${r.id}; acking"),
+            // Unread, it would be in every answer of the relay's from now on.
+            .Never { code } => {
+                let _ = try change_route(b.at.routes, r.id) { mut x => x.undeliverable = true; x.reason = code.clone(); x.forward = false }
+                log("t3 bridge: giving up on late reply ${r.id} to thread ${route.thread} ($code: ${why_never(code)}); acked, read it with `tincan get ${r.id}`: ${e.text}")
+            },
+        }
+        forget_tries(b, r.id)
+        let _ = mark_read(b, r)
+        return true
+    } }
+    forget_tries(b, r.id)
+    note_delivered(b, r, false)
+    let why = mark_read(b, r)
+    if why != "" { log("t3 bridge: ack reply ${r.id} failed (marked delivered so retry will not double-send): $why") }
+    true
+}
+
+fn note_delivered(b: Bridge, r: Reply, over: bool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let _ = try change_route(b.at.routes, r.id) { mut x => x.delivered = std.num.max(x.delivered, r.turn()); if over { x.done = true } }
+}
+
+// Asks that other agents sent from T3 Code threads, with configs of their own.
+// The bridge asks the relay for each of them by its id and never looks at
+// those agents' inboxes.
+
+/// The file an ask's config is in, or `.None` when it is none the bridge may
+/// read: only those beside its own files or in the system's config folder.
+fn allowed_config(routes: str, given: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = whole_path(given)
+    if path == "" { return .None }
+    let st = try std.sys.Fs.lstat(path)
+    if st is .Ok(x) { if x.kind == .Symlink { path = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return .None } } }
+    let dir = tincan.parent_dir(path)
+    let real = std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => dir.clone() }
+    let usual = tincan.default_config_path() catch { tincan.NeedsGo { .. } => "" }
+    for file in [routes.clone(), usual] {
+        if file == "" { continue }
+        let ours = whole_path(tincan.parent_dir(file))
+        if real == (std.sys.Fs.resolve(ours) catch { std.sys.IoError { .. } => ours.clone() }) { return .Some(path) }
+    }
+    .None
+}
+
+/// What the relay in the config at `path` says of the ask `id`, or `.None`.
+fn others_ask(path: str, id: str) -> Option<std.json.Value> needs { Running } {
+    let config = relay_config(path) catch { Trouble { .. } => return asked_by_go(path, id) }
+    let c = tincan.new_caller(config, "", "", 0)
+    let got = try tincan.relay_call(c, "GET", "/v1/requests/${tincan.path_id(id)}?wait=0", "", tincan.API_TIMEOUT_MS)
+    tincan.close_caller(move c)
+    match got { .Ok(a) => .Some(a.body.clone()), .Err(_) => .None }
+}
+
+/// `others_ask` for a relay that only the Go program reaches.
+fn asked_by_go(path: str, id: str) -> Option<std.json.Value> needs { Running } {
+    let cmd = std.sys.command(tincan.go_path())
+    cmd.args = ["get", id.clone(), "--json"]
+    cmd.env = .Some(tincan.helper_env("", path))
+    cmd.timeout_ns = 60 * 1_000_000_000
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    let v = std.json.Value.parse_bytes(out.stdout) catch { std.json.Bad { .. } => return .None }
+    .Some(tincan.node(v, "result"))
+}
+
+fn mark_others_read(path: str, r: Reply) needs { Running } {
+    // The Go program has marked it read by asking for it.
+    let config = relay_config(path) catch { Trouble { .. } => return }
+    let c = tincan.new_caller(config, "", "", 0)
+    let _ = tincan.ack_replies(c, r.ack())
+    tincan.close_caller(move c)
+}
+
+fn plain_url(url: str) -> str { std.text.lower(tincan.trim_slashes(tincan.trim_space(url))) }
+
+/// Whether the config at `path` is for the bridge's own relay, so that its
+/// agent is reached there.
+fn same_relay(b: Bridge, path: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let ours = plain_url(b.c.base.with { mut x => x.clone() })
+    let theirs = named_relay(path)
+    if theirs == "" || plain_url(theirs) == ours { return true }
+    let v = read_object(path) catch { Trouble { .. } => return false }
+    for u in tincan.texts(v, "relay_urls") { if plain_url(u) == ours { return true } }
+    false
+}
+
+/// Brings the late replies to other agents' asks back to their threads.
+fn bring_others_replies(b: Bridge) needs { Running } {
+    let waiting = waiting_routes(b.at.routes, b.c.config.agent) catch { Trouble { .. } => return }
+    for w in waiting {
+        if !is_due(b, w.id) { continue }
+        let .Some(path) = allowed_config(b.at.routes, w.config) else { continue }
+        let .Some(v) = others_ask(path, w.id) else { continue }
+        let .Some(r) = reply_in(v) else { continue }
+        // Read again: the thread may have had its answer just now.
+        let now = find_route(b.at.routes, w.id) catch { Trouble { .. } => continue }
+        let .Some(route) = now else { continue }
+        if route.done || r.is_fresh() { continue }
+        r.id = w.id.clone()
+        let over = ["answered", "failed", "declined", "cancelled", "expired"].to_vec().contains(r.status)
+        if route.delivered >= r.turn() {
+            mark_others_read(path, r)
+            if over { note_delivered(b, r, true) }
+            continue
+        }
+        if route.undeliverable { give_up(b, path, r, route, if route.reason == "" { "permanent" } else { route.reason.clone() }, "refused earlier"); continue }
+        hand_to_thread(b, r, route) catch { e => {
+            match refusal_of(e) {
+                .NotNow => try_later(b, r.id, "deliver external late reply ${r.id} to thread ${route.thread}", e),
+                .Never { code } => give_up(b, path, r, route, code, e.text),
+                .Gone => {
+                    forget_tries(b, r.id)
+                    log("t3 bridge: originating thread ${route.thread} gone for external reply ${r.id}; acking")
+                    let _ = try change_route(b.at.routes, r.id) { mut x => x.done = true }
+                    mark_others_read(path, r)
+                },
+            }
+            continue
+        } }
+        forget_tries(b, r.id)
+        note_delivered(b, r, over)
+        mark_others_read(path, r)
+    }
+}
+
+/// Deals with a reply T3 Code will never take: it goes to the inbox of the
+/// agent that asked. Each step is saved before the next, so that one that fails
+/// is made again without a second notification.
+fn give_up(b: Bridge, path: str, r: Reply, route: Route, code: str, why: str) needs { Running } {
+    let id = r.id.clone()
+    let to = route.from.clone()
+    let gave = "t3 bridge: giving up on external late reply $id to thread ${route.thread} ($code: ${why_never(code)})"
+    let here = to != "" && same_relay(b, path)
+    if !route.undeliverable || !here {
+        change_route(b.at.routes, id) { mut x => x.undeliverable = true; x.reason = code.clone(); x.forward = here } catch { e => { try_later(b, id, "save route for undeliverable reply $id", e); return } }
+    }
+    if !here {
+        forget_tries(b, id)
+        log(if to == "" { "$gave; no asking agent recorded, read it with `tincan get $id`: $why" } else { "$gave; $to uses a different relay than the bridge, so not forwarding across relays; read it with `TINCAN_CONFIG=${route.config} tincan get $id`: $why" })
+        return
+    }
+    let forwarded = b.tries.with { mut all => (all.get(id) ?? Tries {}).forwarded }
+    if forwarded < r.turn() {
+        let text = "T3 Code refused to deliver this reply into T3 thread ${route.thread} ($code), so the T3 bridge forwarded it here instead.\n\n${late_text(r, route)}"
+        notify(b, to, text, "notify") catch { e => { try_later(b, id, "forward to $to for undeliverable reply $id", e); return } }
+        b.tries.with { mut all =>
+            let t = all.get(id) ?? Tries {}
+            t.forwarded = std.num.max(t.forwarded, r.turn())
+            let _ = all.insert(id.clone(), t)
+        }
+        log("$gave; forwarded it to $to's Tincan inbox: $why")
+    }
+    change_route(b.at.routes, id) { mut x => x.forward = false } catch { e => { try_later(b, id, "save route for undeliverable reply $id", e); return } }
+    forget_tries(b, id)
+    mark_others_read(path, r)
+}

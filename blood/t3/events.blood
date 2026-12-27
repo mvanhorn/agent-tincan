@@ -1,0 +1,150 @@
+namespace tincan.t3
+
+// The events T3 Code sends as they happen: one kind to an answer of /mcp that
+// stays open, as server-sent events that hold JSON-RPC notifications.
+
+/// The most that may come without the end of a line.
+const LONGEST_EVENT: u64 = 4_194_304
+const BEAT_MS: u64 = 15_000
+
+/// What T3 Code says on a stream.
+enum Said {
+    /// It sends the events from `cursor` on.
+    Active { cursor: str },
+    Event { event: std.json.Value },
+    Beat { cursor: str },
+}
+
+/// The lines of a stream that are not a whole event yet.
+struct Lines { held: std.bytes.Bytes, data: Vec<str> }
+
+/// What a stream uses.
+bundle Stay = { Wire, std.sys.Net, std.sys.Poll }
+
+/// Tells `told` of the events called `name` after `cursor`, until it returns
+/// false. Every other end is a failure. T3 Code speaks at least every `BEAT_MS`,
+/// and one that is silent for three times that is given up. `limit_ms` is for
+/// the whole stream, 0 for none.
+fn listen(s: Server, name: str, cursor: str, limit_ms: u64, told: Said -> bool) needs { Stay } fails { Trouble } {
+    let p = members()
+    p.always("name", name)
+    p.raw("arguments", "{}")
+    // A look at whether events come at all asks for them sooner.
+    p.raw("heartbeatMs", "${if limit_ms == 0 { BEAT_MS } else { 5000 }}")
+    p.text("cursor", cursor)
+    let url = "${s.origin}/mcp"
+    let lines = Lines { held: std.bytes.Bytes.new(), data: [] }
+    if low(url).starts_with("https://") {
+        let r = tincan.curl.open(tincan.curl.Request { method: "POST", url: url.clone(), headers: call_headers(s, "events/stream", name), body: std.bytes.of_str(message(s, "events/stream", p)), timeout_ms: limit_ms }) catch { e => fail unopened(name, url, e.message) }
+        let ended = try {
+            let takes = streams(r.status, r.header("Content-Type"), r.header("Location"), name, url)?
+            let quiet: u64 = 0
+            loop {
+                match r.read(mut lines.held, 1000) catch { e => fail unread_stream(name, e.message) } {
+                    .End => { if takes { lines.end(told)? } else { fail not_a_stream(lines, r.status, r.header("Content-Type"), name) }; break },
+                    .Quiet => { quiet += 1; if quiet * 1000 > BEAT_MS * 3 { fail stalled(name) } },
+                    .Data => { quiet = 0; if takes && !lines.take(told)? { break }; if !takes && lines.held.len() >= 4096 { fail not_a_stream(lines, r.status, r.header("Content-Type"), name) } },
+                }
+            }
+        }
+        r.close()
+        return ended?
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(message(s, "events/stream", p))
+    let req = request("POST", url, call_headers(s, "events/stream", name), move bytes, http.ClientTimeout { connect_ms: CALL_MS, headers_ms: limit_ms, total_ms: limit_ms, idle_ms: BEAT_MS * 3 })?
+    // Without TLS: http is only for this machine.
+    provide { http.TlsNone, http.DnsLookup } {
+        let r = http.HttpStream.open(req, http.StreamConfig { allow_http: true, allow_private_ips: true }) catch { e => fail unopened(name, url, why_unheard(url, e)) }
+        let kind = r.header("Content-Type") ?? ""
+        let ended = try {
+            let takes = streams(r.status(), kind, r.header("Location") ?? "", name, url)?
+            loop {
+                let got = r.next_chunk() catch { e => fail if e is .Request { kind: .Timeout { phase: .Idle }, .. } { stalled(name) } else { unread_stream(name, why_unheard(url, e)) } }
+                let .Some(chunk) = got else { if takes { lines.end(told)? } else { fail not_a_stream(lines, r.status(), kind, name) }; break }
+                lines.held.push_bytes(chunk)
+                if takes && !lines.take(told)? { break }
+                if !takes && lines.held.len() >= 4096 { fail not_a_stream(lines, r.status(), kind, name) }
+            }
+        }
+        http.HttpStream.close(move r)
+        ended?
+    }
+}
+
+fn unopened(name: str, url: str, why: str) -> Trouble { plain("open events/stream ($name): ${unheard("POST", url, why).text}") }
+fn unread_stream(name: str, why: str) -> Trouble { plain("read events/stream ($name): $why") }
+fn stalled(name: str) -> Trouble { plain("events/stream ($name) heartbeat stalled") }
+
+/// Whether an answer is a stream of events and not one of another kind, whose
+/// body says why.
+fn streams(status: u16, kind: str, location: str, name: str, url: str) -> bool fails { Trouble } {
+    if status == 401 || status == 403 { fail turned_away(status) }
+    if redirects(status) && location != "" { fail unopened(name, location, "redirects are not allowed on T3 MCP requests") }
+    status == 200 && low(kind).contains("text/event-stream")
+}
+
+fn not_a_stream(l: Lines, status: u16, kind: str, name: str) -> Trouble {
+    if (try std.json.Value.parse_bytes(l.held.view_range(0, std.num.min(l.held.len(), 4096)))) is .Ok(v) { if told_error(v) is .Some(e) { return e } }
+    plain("events/stream ($name) returned HTTP $status (${low(kind)})")
+}
+
+/// Takes the whole lines that have come. False when `told` wants no more.
+fn Lines.take(mut l: Lines, told: Said -> bool) -> bool fails { Trouble } {
+    let from: u64 = 0
+    loop {
+        let n = l.held.len()
+        let end = std.bytes.find_byte(l.held.view_range(0, n), from, n, '\n')
+        if end == n { break }
+        let line = std.text.from_utf8_lossy(l.held.view_range(from, end))
+        from = end + 1
+        if !l.line(line, told)? { return false }
+    }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(l.held.view_range(from, l.held.len()))
+    l.held = rest
+    if l.held.len() > LONGEST_EVENT { fail plain("T3 Code sent an event that is too long") }
+    true
+}
+
+/// The stream is over, which may be in the middle of a line.
+fn Lines.end(mut l: Lines, told: Said -> bool) fails { Trouble } {
+    let last = std.text.from_utf8_lossy(l.held.view_range(0, l.held.len()))
+    if last != "" && !l.line(last, told)? || !l.line("", told)? { return }
+    fail plain("EOF")
+}
+
+fn Lines.line(mut l: Lines, raw: str, told: Said -> bool) -> bool fails { Trouble } {
+    let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+    if line.starts_with("data:") { l.data.push(line[(if line.starts_with("data: ") { 6u64 } else { 5 })..].clone()) }
+    if line != "" || l.data.is_empty() { return true }
+    let text = std.text.join(l.data, "\n")
+    l.data = []
+    let .Some(said) = notified(text)? else { return true }
+    told(said)
+}
+
+/// What a notification says, or `.None` for one of a kind that is not known.
+fn notified(text: str) -> Option<Said> fails { Trouble } {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail plain("decode SSE notification: it is not valid JSON") }
+    if told_error(v) is .Some(e) { fail e }
+    let p = tincan.node(v, "params")
+    let over = "T3 event stream terminated"
+    let method = tincan.field(v, "method")
+    for kind in ["active", "event", "heartbeat"] {
+        if method == "notifications/events/$kind" && (v.get_view("params") is .None || !p.is_object() && !p.is_null()) { fail plain("decode events/$kind: it is not valid JSON") }
+    }
+    match method {
+        "notifications/events/active" => .Some(.Active { cursor: tincan.field(p, "cursor") }),
+        "notifications/events/event" => .Some(.Event { event: p }),
+        "notifications/events/heartbeat" => .Some(.Beat { cursor: tincan.field(p, "cursor") }),
+        "notifications/events/error" => fail told_error(p) ?? plain("T3 event stream reported an error"),
+        "notifications/events/terminated" => fail plain(if told_error(p) is .Some(e) { "$over: ${e.text}" } else { over }),
+        _ => .None,
+    }
+}
+
+/// Whether T3 Code can send the events called `name`.
+fn try_events(s: Server, name: str, limit_ms: u64) needs { Stay } fails { Trouble } {
+    let active = false
+    listen(s, name, "", limit_ms) { said => if said is .Active { .. } { active = true }; !active }?
+}

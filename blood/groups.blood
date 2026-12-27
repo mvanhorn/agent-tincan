@@ -236,6 +236,7 @@ fn group_text(g: Group, now: i64) -> str needs { std.sys.Clock } {
 
 /// What the ask and get_reply tools say about a group.
 fn group_result(c: Caller, g: Group) -> Done needs { Work } {
+    tincan.t3.note_group(c.asker, g)
     let d = done(group_text(g, std.sys.Clock.wall().ns))
     let filed: Vec<str> = []
     for m in g.members {

@@ -1,0 +1,209 @@
+namespace tincan.t3
+
+// What happens in a thread, and who is told: the asks it works on and the
+// teammates who watch it. Each of these runs with the bridge's `turn` held.
+
+/// Something that happened in a thread.
+struct Milestone { kind: str, thread: str, run: str = "", outcome: str = "", request: str = "", resolution: str = "", detail: str = "" }
+
+fn is_seen(b: Bridge, id: str) -> bool { id != "" && b.seen.with { mut s => s.ids.contains(id) } }
+
+fn note_seen(b: Bridge, id: str) {
+    if id == "" || is_seen(b, id) { return }
+    b.seen.with { mut s =>
+        let _ = s.ids.insert(id.clone())
+        s.order.push(id.clone())
+        if s.order.len() > MOST_SEEN { let _ = s.ids.remove(s.order[0]); s.order = s.order[1..].to_vec() }
+    }
+}
+
+/// Deals with an event of the kind `kind`. False when it must be tried again.
+fn on_event(b: Bridge, kind: str, event: std.json.Value) -> bool needs { Running } {
+    let id = tincan.field(event, "eventId")
+    if is_seen(b, id) { return true }
+    let v = tincan.node(event, "data")
+    if event.get_view("data") is .None || !v.is_object() && !v.is_null() { log("t3 bridge: decode milestone $id: it is not valid JSON"); note_seen(b, id); return true }
+    let m = Milestone {
+        kind: tincan.field(v, "type"), thread: tincan.field(v, "threadId"), run: tincan.field(v, "runId"), outcome: tincan.field(v, "outcome"), request: tincan.field(v, "requestId"),
+        resolution: tincan.field(v, "resolution"), detail: tincan.field(v, "detail"),
+    }
+    if m.kind == "" { m.kind = kind.clone() }
+    let done = m.thread == "" || b.turn.with { mut _ => on_milestone(b, m, id) }
+    if done { note_seen(b, id) }
+    done
+}
+
+fn on_milestone(b: Bridge, m: Milestone, id: str) -> bool needs { Running } {
+    let st = state_now(b.at.state) catch { e => { log("t3 bridge: read state for event $id failed: ${e.text}"); return false } }
+    match m.kind {
+        "thread.run_settled" => on_settled(b, st, m, id),
+        "thread.needs_input" => on_needs_input(b, st, m, id),
+        "thread.input_resolved" => { on_input_resolved(b, st, m); true },
+        "pr.watch_wake" => on_pr_wake(b, st, m, id),
+        _ => true,
+    }
+}
+
+/// Looks at a thread by itself, for what happened before the bridge had saved
+/// that somebody waits for it. `before` is the run whose end is old news.
+fn look_at(b: Bridge, thread: str, before: str) needs { Running } {
+    let done = b.turn.with { mut _ => look(b, thread, before) }
+    if !done { look_later(b, thread, before) }
+}
+
+fn look(b: Bridge, thread: str, before: str) -> bool needs { Running } {
+    let r = read_thread(b.s, thread, 10) catch { e => return is_gone(e) }
+    let st = state_now(b.at.state) catch { Trouble { .. } => return false }
+    if tincan.num(r.about, "pendingRequestCount") > 0 { return on_needs_input(b, st, Milestone { kind: NEEDS_INPUT, thread: thread.clone() }, "") }
+    if r.running() { return true }
+    let run = r.run()
+    if before != "" { if run == "" || run == before { return true } }
+    else if watches_on(st, thread).is_empty() && r.runs.is_empty() && r.said() == "" { return true }
+    on_settled(b, st, Milestone { kind: SETTLED, thread: thread.clone(), run, outcome: r.outcome() }, "")
+}
+
+fn watches_on(st: State, thread: str) -> Vec<Watch> {
+    for (k, list) in st.watches { if k == thread { return list.clone() } }
+    []
+}
+
+fn wants(w: Watch, event: str) -> bool { w.events.is_empty() || w.events.contains(event) }
+
+/// Takes off the watches that have had their one answer.
+fn drop_done(b: Bridge, thread: str, done: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if done.is_empty() { return }
+    let _ = try update_state(b.at.state) { mut s => let _ = drop_watches(mut s, thread) { w => done.contains(watch_key(w)) } }
+}
+
+/// Changes the ask `id`, if it is there.
+fn change_task(b: Bridge, id: str, change: (mut Task) -> ()) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let now = tincan.now_text()
+    let _ = try update_state(b.at.state) { mut s =>
+        for i in 0..s.tasks.len() { if s.tasks[i].0 == id { change(mut s.tasks[i].1); s.tasks[i].1.updated = now.clone() } }
+    }
+}
+
+fn task_done(b: Bridge, id: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } { change_task(b, id) { mut t => t.done = true } }
+
+/// Answers the asks a run's end is the answer to, and tells who watches.
+fn on_settled(b: Bridge, st: State, m: Milestone, event: str) -> bool needs { Running } {
+    let asks: Vec<Task> = []
+    for (_, t) in st.tasks { if !t.done && !t.sending && t.thread == m.thread && (t.ignore == "" || t.ignore != m.run) { asks.push(t.clone()) } }
+    let watches = watches_on(st, m.thread)
+    if asks.is_empty() && watches.is_empty() { return true }
+    let got = try read_thread(b.s, m.thread, 10)
+    let gone = if got is .Err(e) {
+        if !is_gone(e) { log("t3 bridge: read settled thread ${m.thread} failed (will retry): ${e.text}"); return false }
+        "T3 thread ${m.thread} no longer exists: ${e.text}"
+    } else { "" }
+    let r = match got { .Ok(x) => x.clone(), .Err(_) => Reading { about: .Null, runs: [], items: [] } }
+    let status = if gone != "" || m.outcome != "" && m.outcome != "completed" { "failed" } else { "answered" }
+    let all = true
+    let run = r.run()
+    for t in asks {
+        if t.ignore != "" && t.ignore == run { continue }
+        answer(b, t.id, if gone == "" { r.summary(m.outcome, "") } else { gone.clone() }, status) catch { e => {
+            log(if gone == "" { "t3 bridge: reply to ask ${t.id} failed (will retry): ${e.text}" } else { "t3 bridge: reply gone thread for ask ${t.id} failed: ${e.text}" })
+            all = false
+            continue
+        } }
+        task_done(b, t.id)
+    }
+    // What tells this end from another one of the same thread.
+    let mark = if event != "" { event.clone() } else if m.run != "" { "run:${m.run}" } else if run != "" { "run:$run" } else { "thread:${m.thread}:items:${r.items.len()}" }
+    let done: Vec<str> = []
+    for w in watches {
+        if !wants(w, SETTLED) { continue }
+        let text = if gone == "" { r.summary(m.outcome, w.note) } else { gone.clone() }
+        if w.once && w.ask != "" {
+            answer(b, w.ask, text, status) catch { e => {
+                if gone == "" { log("t3 bridge: reply to watch ask ${w.ask} failed (will retry): ${e.text}") }
+                all = false
+                continue
+            } }
+            done.push(watch_key(w))
+            continue
+        }
+        let key = "watch-settled:${watch_key(w)}:$mark"
+        if gone != "" || !is_seen(b, key) {
+            notify(b, w.notify, text, "ask") catch { e => {
+                if gone == "" { log("t3 bridge: notify ${w.notify} for settled thread ${m.thread} failed (will retry): ${e.text}") }
+                all = false
+                continue
+            } }
+            if gone == "" { note_seen(b, key) }
+        }
+        if w.once || gone != "" { done.push(watch_key(w)) }
+    }
+    drop_done(b, m.thread, done)
+    all
+}
+
+/// Passes a thread's question on. What T3 Code asks the owner to allow is only
+/// told of: nobody allows it from here.
+fn on_needs_input(b: Bridge, st: State, m: Milestone, event: str) -> bool needs { Running } {
+    let asks: Vec<Task> = []
+    for (_, t) in st.tasks { if !t.done && !t.sending && t.thread == m.thread { asks.push(t.clone()) } }
+    let watches = watches_on(st, m.thread)
+    if asks.is_empty() && watches.is_empty() { return true }
+    // T3 Code leaves out of this list what only the owner may allow.
+    let got = try open_questions(b.s, m.thread)
+    if got is .Err(e) { if !is_gone(e) { log("t3 bridge: list pending requests for ${m.thread} failed (will retry): ${e.text}"); return false } }
+    let open = match got { .Ok(list) => list.clone(), .Err(_) => [] }
+    let id = if m.request == "" && !open.is_empty() { open[0].clone() } else { m.request.clone() }
+    let asked = id != "" && open.contains(id)
+    let question = ""
+    if asked { question = question_text(b.s, m.thread, id) catch { Trouble { .. } => "T3 thread ${m.thread} asked a question (request $id)." } }
+    let all = true
+    for t in asks {
+        let link = shown(m.thread, t.link)
+        if asked {
+            if t.question == id { continue }
+            answer(b, t.id, "T3 thread $link needs your answer:\n\n$question", "needs_input") catch { e => { log("t3 bridge: post needs_input for ${t.id} failed (will retry): ${e.text}"); all = false; continue } }
+            change_task(b, t.id) { mut x => x.question = id.clone() }
+        } else {
+            if t.told { continue }
+            progress(b, t.id, "T3 thread $link is paused waiting for the owner to approve a permission prompt directly in T3 Code (permission prompts are never approved over Agent Tincan).") catch { e => {
+                log("t3 bridge: post permission notice for ${t.id} failed (will retry): ${e.text}")
+                all = false
+                continue
+            } }
+            change_task(b, t.id) { mut x => x.told = true }
+        }
+    }
+    let mark = if event != "" { event.clone() } else if id != "" { "req:$id" } else { "thread:${m.thread}:perm" }
+    for w in watches {
+        let key = "watch-input:${watch_key(w)}:$mark"
+        if !wants(w, NEEDS_INPUT) || is_seen(b, key) { continue }
+        let text = if asked { "Watched T3 thread ${m.thread} needs input (reply via `thread: ${m.thread}`):\n\n$question" } else { "Watched T3 thread ${m.thread} is waiting for owner permission approval directly in T3 Code (cannot be approved over Agent Tincan)." }
+        notify(b, w.notify, text, "ask") catch { e => { log("t3 bridge: notify ${w.notify} for needs_input on ${m.thread} failed (will retry): ${e.text}"); all = false; continue } }
+        note_seen(b, key)
+    }
+    all
+}
+
+fn on_input_resolved(b: Bridge, st: State, m: Milestone) needs { Running } {
+    for (_, t) in st.tasks {
+        if t.done || t.thread != m.thread || !t.told { continue }
+        let _ = try progress(b, t.id, "T3 thread ${shown(m.thread, t.link)} input resolved (${m.resolution}); continuing.")
+        change_task(b, t.id) { mut x => x.told = false }
+    }
+}
+
+fn on_pr_wake(b: Bridge, st: State, m: Milestone, event: str) -> bool needs { Running } {
+    let watches = watches_on(st, m.thread)
+    if watches.is_empty() { return true }
+    let got = try read_thread(b.s, m.thread, 3)
+    if got is .Err(e) { if !is_gone(e) { log("t3 bridge: read thread ${m.thread} for pr.watch_wake failed (will retry): ${e.text}"); return false } }
+    let about = match got { .Ok(r) => r.about.clone(), .Err(_) => std.json.Value.Null }
+    let text = "PR watch woke T3 thread ${shown(m.thread, tincan.field(about, "link"))} (${tincan.field(about, "title")})."
+    if m.detail != "" { text.push("\n${m.detail}") }
+    let all = true
+    for w in watches {
+        let key = if event == "" { "" } else { "watch-pr:${watch_key(w)}:$event" }
+        if !wants(w, PR_WAKE) || is_seen(b, key) { continue }
+        notify(b, w.notify, text, "ask") catch { e => { log("t3 bridge: notify ${w.notify} for pr.watch_wake on ${m.thread} failed (will retry): ${e.text}"); all = false; continue } }
+        note_seen(b, key)
+    }
+    all
+}

@@ -1,0 +1,165 @@
+namespace tincan.t3
+
+// tincan t3 auth: gets a sign-in for T3 Code, checks it and saves it.
+
+fn auth_command(g: tincan.Given) needs { tincan.Main } fails { Trouble } {
+    let need = required_mode(g)?
+    let config = bridge_config(tincan.value(g, "config"))
+    if config.note != "" { tincan.say("${config.note}\n") }
+    let origin = origin_for(tincan.value(g, "t3-url"), t3_home(tincan.value(g, "t3-home")), "")?
+    let path = beside(config.path, AUTH_FILE)
+    tincan.say("Authorizing $origin -> $path\n")
+    let file = tincan.value(g, "token-file")
+    let auth = if file != "" { Signin { origin: origin.clone(), token: load_token(from_home(file))?, source: "token-file", issued: tincan.now_text() } } else { approve(g, origin)? }
+    let s = open_server(auth.origin, auth.token)
+    let checked = try {
+        let v = check_signin(s) catch { e => fail plain("T3 Code accepted login but events/list failed: ${e.text}") }
+        (v, try capabilities(s))
+    }
+    close_server(move s)
+    let (seen, caps) = checked?
+    if caps is .Ok(v) { auth.ceiling = tincan.field(v, "runtimeMode") }
+    if caps is .Err(e) {
+        tincan.complain("Warning: could not read the token's runtime-mode ceiling (orchestrator_capabilities: ${e.text}); `tincan t3 serve` records it on start.")
+        if need != "" { fail plain("could not verify T3 runtime-mode ceiling for required mode ${tincan.quote(need)} (orchestrator_capabilities failed: ${e.text}); credentials were not saved") }
+    }
+    if need != "" && !mode_allowed(auth.ceiling, need) {
+        let had = if tincan.trim_space(auth.ceiling) == "" { "unknown" } else { auth.ceiling.clone() }
+        fail plain("T3 Code granted mode ceiling ${tincan.quote(had)}, narrower than required ${tincan.quote(need)}; credentials were not saved. Re-run `tincan t3 auth --full-access --config ${config.path}` in a browser and choose Full access on T3 Code's approval page (CLI --token-file tokens are always clamped to approval-required)")
+    }
+    auth.config = whole_path(config.path)
+    auth.agent = config_agent(config.path)
+    save_auth(path, auth)?
+    let info = tincan.node(tincan.node(seen, "_meta"), "io.modelcontextprotocol/serverInfo")
+    let name = tincan.field(info, "name")
+    tincan.say("Authorized with ${if tincan.trim_space(name) == "" { "T3 Code" } else { name }} (${tincan.field(info, "version")}) at ${auth.origin} (${tincan.items(seen, "events")} MCP event types available).\nSaved private credentials to $path.\n")
+    if auth.ceiling != "" { tincan.say("Mode ceiling: ${auth.ceiling}.\n") }
+    if mode_below(auth.ceiling, "full-access") {
+        tincan.say("Warning: T3 Code clamped this token to ${auth.ceiling}. The bridge cannot send into full-access threads (runtime_mode_escalation_denied), so late replies to them fall back to the asker's Tincan inbox.\nRun `tincan t3 auth --full-access --config ${config.path}` in a browser and choose Full access on T3 Code's approval page.\n")
+    }
+    if tincan.on(g, "no-restart") { return }
+    let said = restart_service(config.path) catch { e => "Note: saved credentials, but could not restart the T3 bridge service ${e.text}" }
+    if said != "" { tincan.say("$said\n") }
+}
+
+/// What T3 Code says of itself and its events to one with a good sign-in.
+fn check_signin(s: Server) -> std.json.Value needs { Wire } fails { Trouble } { rpc(s, "events/list", "", members(), CALL_MS)? }
+
+/// Has the owner approve this program in a browser, here or on another device.
+fn approve(g: tincan.Given, origin: str) -> Signin needs { tincan.Main } fails { Trouble } {
+    let host = tincan.trim_space(tincan.value(g, "listen-host"))
+    let away = tincan.on(g, "remote-approve")
+    if away && host == "" { host = tailnet_address() catch { e => fail plain("--remote-approve needs a Tailscale IPv4 address (${e.text}); pass --listen-host <ip> explicitly") } }
+    sign_in(origin, host) { page =>
+        tincan.say("Open this URL to approve Agent Tincan in T3 Code (pick Full access for unattended threads):\n  $page\n")
+        if host != "" && origin.starts_with("http://") {
+            tincan.say("Note: T3 Code is listening on loopback ($origin). If approving from another device on Tailscale, open T3 over Tailscale Serve (--t3-url https://<host>) or open the URL on this Mac.\n")
+        }
+        let code = pairing_code()
+        if code != "" { tincan.say("Sign-in code (if T3 asks to pair this browser): $code\n") }
+        if !away && !tincan.on(g, "no-browser") { open_browser(page) }
+    }?
+}
+
+fn open_browser(page: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    // Not waited for, as some openers stay for as long as the browser does.
+    cmd.args = ["-c", "\"$$0\" \"$$1\" >/dev/null 2>&1 &", if std.os.target() is .MacOs { "open" } else { "xdg-open" }, page.clone()]
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+/// This machine's address on the tailnet.
+fn tailnet_address() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } fails { Trouble } {
+    if std.sys.which("tailscale", .BinaryOnly) is .Some(program) {
+        for line in output_of(program, ["ip", "-4"], [], 3000).split("\n") {
+            let ip = tincan.trim_space(line)
+            if (try std.sys.Ipv4Addr.parse(ip)) is .Ok(_) { return ip }
+        }
+    }
+    for ip in std.sys.Net.local_addrs() catch { e => fail plain(tincan.os_reason(e)) } {
+        let b = std.sys.Ipv4Addr.octets(ip)
+        if b[0] == 100 && b[1] >= 64 && b[1] < 128 { return std.sys.Ipv4Addr.text(ip) }
+    }
+    fail plain("no 100.64.0.0/10 Tailscale interface found")
+}
+
+/// What a program prints, "" when it fails or takes longer than `limit_ms`.
+fn output_of(program: str, args: Vec<str>, more: Vec<(str, str)>, limit_ms: u64) -> str needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    if !more.is_empty() {
+        let env: Vec<str> = []
+        for (k, v) in std.sys.Env.vars() { env.push("$k=$v") }
+        for (k, v) in more { env.push("$k=$v") }
+        cmd.env = .Some(env)
+    }
+    cmd.timeout_ns = limit_ms * 1_000_000
+    let out = std.sys.Process.run_status(cmd) catch { _ => return "" }
+    if out.timed_out || !(out.status is .Code { code: 0 }) { "" } else { "${out.stdout}\n${out.stderr}" }
+}
+
+/// A code to pair a browser with, from a T3 Code on this machine, or "".
+fn pairing_code() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let make = ["auth", "pairing", "create"]
+    let tries: Vec<(str, Vec<str>, Vec<(str, str)>)> = []
+    let node = tincan.trim_space(tincan.env_or("T3_ACP_MCP_NODE"))
+    let entry = tincan.trim_space(tincan.env_or("T3_ACP_MCP_ENTRYPOINT"))
+    if node != "" && entry != "" { tries.push((node, [entry, make[0].clone(), make[1].clone(), make[2].clone()], [])) }
+    if std.sys.which("t3", .BinaryOnly) is .Some(p) { tries.push((p, make.to_vec(), [])) }
+    if std.os.target() is .MacOs {
+        for app in ["T3 Code (Nightly)", "T3 Code (Beta)", "T3 Code"] {
+            let program = "/Applications/$app.app/Contents/MacOS/$app"
+            // The server is inside this archive, which the app reads as a folder.
+            let archive = "/Applications/$app.app/Contents/Resources/app.asar"
+            if is_file(program) && is_file(archive) { tries.push((program, ["$archive/apps/server/dist/bin.mjs", make[0].clone(), make[1].clone(), make[2].clone()], [("ELECTRON_RUN_AS_NODE", "1")])) }
+        }
+    }
+    for (program, args, more) in tries {
+        let code = code_in(output_of(program, args, more, 15_000))
+        if code != "" { return code }
+    }
+    ""
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    s.kind != .Dir
+}
+
+/// The code in what T3 Code printed, with when it ends.
+fn code_in(out: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let code = ""
+    let ends = ""
+    let lone = ""
+    for raw in out.split("\n") {
+        let line = tincan.trim_space(raw)
+        if line == "" || line.contains("://") { continue }
+        let words = tincan.one_line(line).split(" ")
+        let at = line.find(":") catch { NotFound => line.len() }
+        if at < line.len() {
+            let label = low(tincan.trim_space(line[0..at]))
+            let value = tincan.trim_space(line[at + 1..])
+            if label.starts_with("expires") { if ends == "" && value != "" { ends = local_minute(value) }; continue }
+            if code == "" && (label == "token" || label.ends_with(" token") || label == "code" || label.ends_with(" code")) {
+                let first = tincan.one_line(value).split(" ")[0].clone()
+                if first.len() >= 4 { code = first }
+                continue
+            }
+        }
+        if words.len() == 1 && words[0].len() >= 6 { lone = words[0].clone() }
+    }
+    if code == "" { code = lone }
+    if code == "" || ends == "" { code } else { "$code (expires $ends)" }
+}
+
+/// A time as this machine's clock shows it, or `text` when it is not one.
+fn local_minute(text: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(ns) = tincan.moment(text) else { return text.clone() }
+    let named = std.sys.Env.var("TZ")
+    let zone = if named is .Some(n) { tincan.load_zone(if n.starts_with(":") { n[1..].clone() } else { n.clone() }) } else {
+        match try std.sys.Fs.read("/etc/localtime") { .Ok(data) => tincan.read_zone(data), .Err(_) => Option<tincan.Zone>.None }
+    }
+    let at = if zone is .Some(z) { tincan.offset_at(z, ns / tincan.SECOND) } else { tincan.Offset { seconds: 0, name: "UTC" } }
+    let t = std.time.format_rfc3339(std.time.Timestamp { ns: ns + at.seconds * tincan.SECOND })
+    "${t[0..10]} ${t[11..16]} ${at.name}"
+}

@@ -1,0 +1,66 @@
+namespace tincan.t3
+
+/// `tincan t3 serve`. Its threads may not ask the system for the environment, so
+/// they get what it is now.
+fn serve_command(g: tincan.Given) needs { Running, std.sys.Signals } fails { Trouble } {
+    provide { std.sys.Env.Fixed(std.sys.Env.snapshot()) } { serve(g)? }
+}
+
+/// Runs the bridge until a signal ends it.
+fn serve(g: tincan.Given) needs { Running, std.sys.Signals } fails { Trouble } {
+    let mode = launch_mode(g, "full-access")?
+    let path = bridge_config(tincan.value(g, "config")).path
+    let _ = read_object(path) catch { e => fail plain("load $path: ${if e.text.starts_with(path) { "it is not valid JSON" } else { e.text.clone() }}") }
+    if named_relay(path) == "" { fail plain("no relay configured in $path: join first with TINCAN_CONFIG=$path tincan join <code> --relay <relay url>\nIf this machine is an agent that was joined before and lost its config (for example after a rebuild), run `tincan rejoin --relay <relay url>` yourself (add --proxy <url> if you reach the relay through a proxy). An admin device that never joined does not need this: pass --relay <url> instead.") }
+    let config = relay_config(path)?
+    let c = tincan.new_caller(config, SESSION, "", 0)
+    c.hint = config.relay.clone()
+    tincan.learn_relay(c)
+    let s = ready_server(g, path, config.agent) catch { e => { tincan.close_caller(move c); fail e } }
+    note_ceiling(s, path, mode)
+    // Before the threads, which on Linux must inherit it.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => { tincan.close_caller(move c); close_server(move s); fail plain("watch signals: ${tincan.os_reason(e)}") } }
+    log("t3 bridge: serving as ${config.agent} against T3 Code at ${s.origin} (runtimeMode=$mode)")
+    let at = Places { state: beside(path, STATE_FILE), routes: beside(path, ROUTES_FILE), auth: beside(path, AUTH_FILE) }
+    let b = new_bridge(move c, move s, at, Usual { project: tincan.value(g, "default-project"), provider: tincan.value(g, "default-provider"), model: tincan.value(g, "default-model"), mode }, tincan.trim_space(tincan.value(g, "notify-expiry")))
+    scope {
+        let work = fork { run_bridge(b) }
+        while (std.sys.Signals.wait(signals, .None) catch { std.sys.IoError { .. } => .None }) is .None {}
+        // Held to the end of the process, so that none of these files is left
+        // half written.
+        let held = std.Vec.new_linear<std.os.Fd>()
+        for file in [at.state.clone(), at.routes.clone(), at.auth.clone()] { match try lock_file(file) { .Ok(fd) => held.push_linear(move fd), .Err(_) => {} } }
+        std.sys.Process.exit(0)
+        std.Vec.drain_with(move held) { move fd => std.sys.Fs.close_quiet(move fd) }
+        std.tasks.Task.join_ok(move work)
+    }
+    std.sys.Signals.close(move signals) catch { _ => {} }
+    close_bridge(move b)
+}
+
+/// The T3 Code server to work with. A sign-in from before it named its agent
+/// gets that added, by which asks are told to be the bridge's.
+fn ready_server(g: tincan.Given, path: str, agent: str) -> Server needs { Running } fails { Trouble } {
+    let file = beside(path, AUTH_FILE)
+    let a = load_auth(file) catch { e => fail plain("load T3 auth ($file): ${e.text} (run tincan t3 auth first)") }
+    if a.config == "" || a.agent == "" {
+        a.config = whole_path(path)
+        if agent != "" { a.agent = agent.clone() }
+        let _ = try save_auth(file, a)
+    }
+    open_server(origin_for(tincan.value(g, "t3-url"), t3_home(tincan.value(g, "t3-home")), a.origin)?, a.token)
+}
+
+/// Keeps the highest runtime mode T3 Code lets the sign-in use, and warns when
+/// that is less than the threads get.
+fn note_ceiling(s: Server, path: str, mode: str) needs { Running } {
+    let caps = call_tool_within(s, "orchestrator_capabilities", members(), LOOK_MS) catch { e => { log("t3 bridge: could not read runtime-mode ceiling: ${e.text}"); return } }
+    let ceiling = tincan.field(caps, "runtimeMode")
+    if ceiling == "" { return }
+    let file = beside(path, AUTH_FILE)
+    let _ = save_ceiling(file, s.token.with { mut t => t.clone() }, ceiling) catch { e => { log("t3 bridge: save runtime-mode ceiling to $file failed: ${e.text}"); false } }
+    let want = if mode == "inherit" { "full-access" } else { mode.clone() }
+    if mode_below(ceiling, want) {
+        log("t3 bridge: WARNING token runtime-mode ceiling is $ceiling, below the $want threads it dispatches and watches; sends into those threads fail with runtime_mode_escalation_denied and late replies fall back to the asker's Tincan inbox. Run `tincan t3 auth --full-access --config $path` and choose Full access on T3 Code's approval page.")
+    }
+}

@@ -1,0 +1,230 @@
+namespace tincan.t3
+
+// Signing in to T3 Code in a browser: OAuth 2.1 with PKCE, for a client that
+// T3 Code registers on the spot. The browser brings the code back to a port of
+// this machine's. No error here holds a code or a token, or what a server says.
+
+const SIGN_IN_MS: u64 = 15_000
+const LONGEST_METADATA: u64 = 1_048_576
+const APPROVAL_NS: u64 = 900_000_000_000
+
+fn json_at(method: str, url: str, headers: Vec<(str, str)>, body: str) -> std.json.Value needs { Wire } fails { Trouble } {
+    let r = send(method, url, headers, body, SIGN_IN_MS, LONGEST_METADATA)?
+    let good = if method == "GET" { r.status == 200 } else { r.status >= 200 && r.status < 300 }
+    if !good { fail plain("HTTP ${r.status} from $url") }
+    std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => fail plain("it is not valid JSON") }
+}
+
+fn server_metadata(origin: str) -> std.json.Value needs { Wire } fails { Trouble } {
+    json_at("GET", "$origin/.well-known/oauth-authorization-server", [("Accept", "application/json")], "")?
+}
+
+fn within_origin(what: str, origin: str, url: str) fails { Trouble } { same_origin(origin, url) catch { e => fail plain("$what endpoint: ${e.text}") } }
+
+/// `pairs` as a form or a query.
+fn form(pairs: Vec<(str, str)>) -> str {
+    let out: Vec<str> = []
+    for (k, v) in pairs { out.push("${tincan.query_text(k)}=${tincan.query_text(v)}") }
+    std.text.join(out, "&")
+}
+
+/// The names and values in a query, without those that cannot be read.
+fn asked_for(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in query.split("&") {
+        if part == "" || part.contains(";") { continue }
+        let at = part.find("=") catch { NotFound => part.len() }
+        let k = ""
+        let v = ""
+        let read = try { std.enc.push_percent_decode_form(mut k, part[0..at])?; if at < part.len() { std.enc.push_percent_decode_form(mut v, part[at + 1..])? } }
+        if read is .Ok(_) { out.push((k, v)) }
+    }
+    out
+}
+
+fn first_value(pairs: Vec<(str, str)>, name: str) -> str {
+    for (k, v) in pairs { if k == name { return v.clone() } }
+    ""
+}
+
+/// What T3 Code gives for a code or a refresh token. `what` is the failed step
+/// in Go's words, then the answer's name.
+fn token_from(url: str, pairs: Vec<(str, str)>, step: str, refused: str, answer: str, short: str) -> std.json.Value needs { Wire } fails { Trouble } {
+    let headers = [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")].to_vec()
+    let r = send("POST", url, headers, form(pairs), SIGN_IN_MS, LONGEST_METADATA) catch { e => fail plain("$step: ${e.text}") }
+    if r.status != 200 { fail plain("$refused failed: HTTP ${r.status}") }
+    let v = std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => fail plain("decode $answer: it is not valid JSON") }
+    if tincan.trim_space(tincan.field(v, "access_token")) == "" { fail plain("$short contained no access_token") }
+    v
+}
+
+/// When a token given now ends, "" when T3 Code does not say.
+fn ends_at(v: std.json.Value, now: i64) -> str {
+    let n = tincan.num(v, "expires_in")
+    if n <= 0 || n > tincan.LAST_MOMENT / tincan.SECOND - now / tincan.SECOND { "" } else { std.time.format_rfc3339(std.time.Timestamp { ns: now + n * tincan.SECOND }) }
+}
+
+/// Signs in to the server at `origin`. `show` gets the page to approve it on.
+fn sign_in(origin: str, host: str, show: |str| -> ()) -> Signin needs { Wire, std.sys.Net } fails { Trouble } {
+    let resource = json_at("GET", "$origin/.well-known/oauth-protected-resource/mcp", [("Accept", "application/json")], "") catch { e => fail plain("discover T3 OAuth resource metadata: ${e.text}") }
+    let other = tincan.texts(resource, "authorization_servers")
+    let server = if !other.is_empty() && other[0] != "" { origin_of(other[0]) catch { e => fail plain("invalid T3 authorization server URL: ${e.text}") } } else { origin.clone() }
+    let about = server_metadata(server) catch { e => fail plain("discover T3 OAuth server metadata: ${e.text}") }
+    let page = tincan.field(about, "authorization_endpoint")
+    let tokens = tincan.field(about, "token_endpoint")
+    let register = tincan.field(about, "registration_endpoint")
+    within_origin("authorization", server, page)?
+    within_origin("token", server, tokens)?
+    if register != "" { within_origin("registration", server, register)? }
+    let door = open_door(host) catch { e => fail plain("listen for OAuth callback: ${e.text}") }
+    let got = try {
+        let back = "http://${door.address}/callback"
+        let client = "agent-tincan"
+        if register != "" {
+            let ask = "{\"client_name\":\"Agent Tincan\",\"grant_types\":[\"authorization_code\"],\"redirect_uris\":[${std.json.encode(back)}],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}"
+            let v = json_at("POST", register, [("Content-Type", "application/json"), ("Accept", "application/json")], ask) catch { e => fail plain("register T3 OAuth client: ${e.text}") }
+            client = tincan.field(v, "client_id")
+            if tincan.trim_space(client) == "" { fail plain("T3 OAuth registration returned empty client_id") }
+        }
+        let proof = std.enc.base64_str(random(32)?, .UrlNoPad)
+        let state = std.enc.hex_str(random(16)?)
+        let about_what = tincan.field(resource, "resource")
+        if about_what == "" { about_what = "$origin/mcp" }
+        show(approval_page(page, [
+            ("response_type", "code"), ("client_id", client.clone()), ("redirect_uri", back.clone()), ("scope", "orchestration:read orchestration:operate"), ("state", state.clone()),
+            ("code_challenge", std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(proof)), .UrlNoPad)), ("code_challenge_method", "S256"), ("resource", about_what.clone()),
+        ]))
+        let code = wait_for_code(door, state)?
+        let v = token_from(tokens, [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", back), ("client_id", client.clone()), ("code_verifier", proof), ("resource", about_what)],
+            "exchange T3 OAuth code", "T3 OAuth token exchange", "T3 OAuth token response", "T3 OAuth token response")?
+        let now = std.sys.Clock.wall()
+        Signin {
+            origin: origin.clone(), token: tincan.field(v, "access_token"), refresh: tincan.trim_space(tincan.field(v, "refresh_token")), token_url: tokens.clone(), source: "oauth",
+            client, scope: tincan.field(v, "scope"), issued: std.time.format_rfc3339(now), expires: ends_at(v, now.ns),
+        }
+    }
+    close_door(move door)
+    got?
+}
+
+fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Trouble } { std.sys.Random.bytes(n) catch { _ => fail plain("this machine gives no random numbers") } }
+
+/// The approval page with `add` in its query, in the order Go writes one.
+fn approval_page(page: str, add: Vec<(str, str)>) -> str {
+    let at = page.find("?") catch { NotFound => page.len() }
+    let all: Vec<(str, str)> = []
+    if at < page.len() { for (k, v) in asked_for(page[at + 1..]) { if first_value(add, k) == "" { all.push((k.clone(), v.clone())) } } }
+    for (k, v) in add { all.push((k.clone(), v.clone())) }
+    all.sort_by({ a, b => std.text.cmp(a.0, b.0) })
+    "${page[0..at]}?${form(all)}"
+}
+
+/// Asks for a new token with the refresh token of `a`. The old one stays valid
+/// when this fails.
+fn renew(a: Signin) -> Signin needs { Wire } fails { Trouble } {
+    if tincan.trim_space(a.refresh) == "" { fail plain("no refresh_token stored") }
+    let origin = origin_of(a.origin)?
+    let url = tincan.trim_space(a.token_url)
+    if url == "" { url = tincan.field(server_metadata(origin) catch { e => fail plain("discover token endpoint for refresh: ${e.text}") }, "token_endpoint") }
+    same_origin(origin, url)?
+    let pairs: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", a.refresh.clone())]
+    if a.client != "" { pairs.push(("client_id", a.client.clone())) }
+    pairs.push(("resource", "$origin/mcp"))
+    let v = token_from(url, pairs, "refresh T3 OAuth token", "T3 OAuth token refresh", "refresh response", "T3 OAuth refresh response")?
+    let now = std.sys.Clock.wall()
+    let next = a.clone()
+    next.token = tincan.field(v, "access_token")
+    let again = tincan.trim_space(tincan.field(v, "refresh_token"))
+    if again != "" { next.refresh = again }
+    let scope = tincan.field(v, "scope")
+    if scope != "" { next.scope = scope }
+    next.token_url = url
+    next.issued = std.time.format_rfc3339(now)
+    let ends = ends_at(v, now.ns)
+    if ends != "" { next.expires = ends }
+    next
+}
+
+/// Where the browser comes back to.
+linear struct Door { fd: std.os.Fd, address: str }
+
+/// A browser that has come, and what it has said so far.
+linear struct Visit { fd: std.os.Fd, said: std.bytes.Bytes, since: u64 }
+
+fn open_door(host: str) -> Door needs { std.sys.Net, std.sys.Dns } fails { Trouble } {
+    let name = if host == "" { "127.0.0.1" } else { host.clone() }
+    let text = if (try std.sys.IpAddr.parse(name)) is .Ok(_) { name.clone() } else {
+        let found = std.sys.Dns.resolve(name) catch { _ => fail plain("listen tcp: lookup $name: no such host") }
+        if found.is_empty() { fail plain("listen tcp: lookup $name: no such host") }
+        found[0].clone()
+    }
+    let ip = std.sys.IpAddr.parse(text) catch { _ => fail plain("listen tcp: lookup $name: no such host") }
+    let shown = if text.contains(":") { "[$text]" } else { text.clone() }
+    let to = match ip { .V4(v4) => std.sys.SocketAddr.V4 { ip: v4, port: 0 }, .V6(v6) => std.sys.SocketAddr.V6 { ip: v6, port: 0 } }
+    let fd = std.sys.Net.listen(to, std.sys.ListenOptions {}) catch { e => fail plain("listen tcp $shown:0: bind: ${if e.kind is .Other { .. } { "can't assign requested address" } else { tincan.os_reason(e) }}") }
+    let port = try { std.sys.Net.set_nonblocking(fd, true)?; std.sys.Net.local_port(fd)? }
+    match port {
+        .Ok(n) => Door { fd, address: "$shown:$n" },
+        .Err(e) => { std.sys.Net.close(move fd) catch { _ => {} }; fail plain("listen tcp $shown:0: ${tincan.os_reason(e)}") },
+    }
+}
+
+fn close_door(move d: Door) needs { std.sys.Net } {
+    let Door { fd, address: _ } = move d
+    std.sys.Net.close(move fd) catch { _ => {} }
+}
+
+/// Answers whoever comes until one brings the code, or says why there is none.
+/// A browser may open a connection and say nothing on it, so none is waited for.
+fn wait_for_code(d: Door, state: str) -> str needs { std.sys.Net, std.sys.Clock } fails { Trouble } {
+    let end = std.sys.Clock.now() + APPROVAL_NS
+    let visits: Vec<Visit> = []
+    let got: Option<Result<str, Trouble>> = .None
+    while got is .None {
+        let now = std.sys.Clock.now()
+        if now > end { got = .Some(.Err(plain("waiting for T3 Code OAuth approval: context deadline exceeded"))); break }
+        if (try std.sys.Net.accept_nonblocking(d.fd)) is .Ok(fd) {
+            std.sys.Net.set_nonblocking(fd, true) catch { _ => {} }
+            visits.push_linear(Visit { fd, said: std.bytes.Bytes.new(), since: now })
+        }
+        let staying: Vec<Visit> = []
+        for v in move visits {
+            let more = try std.sys.Net.recv_upto(v.fd, mut v.said, 8192)
+            let gone = match more { .Ok(n) => n == 0, .Err(e) => e.kind != .WouldBlock }
+            let text = std.bytes.to_str(v.said.view_of()) ?? ""
+            if text.contains("\r\n\r\n") {
+                let (page, end_of) = callback(text, state)
+                std.sys.Net.send(v.fd, std.bytes.of_str(page)) catch { _ => {} }
+                if got is .None { got = end_of }
+                gone = true
+            }
+            if gone || v.said.len() > 65_536 || now - v.since > 10_000_000_000 { leave(move v) } else { staying.push_linear(move v) }
+        }
+        visits = move staying
+        if got is .None { std.sys.Clock.sleep(std.time.millis(20)) }
+    }
+    for v in move visits { leave(move v) }
+    match got { .Some(.Ok(code)) => code.clone(), .Some(.Err(e)) => fail e.clone(), .None => fail plain("waiting for T3 Code OAuth approval: context canceled") }
+}
+
+fn leave(move v: Visit) needs { std.sys.Net } {
+    let Visit { fd, said: _, since: _ } = move v
+    std.sys.Net.close(move fd) catch { _ => {} }
+}
+
+/// The page for a browser's request, and how the sign-in ended if it says so.
+fn callback(request: str, state: str) -> (str, Option<Result<str, Trouble>>) {
+    let words = request.split("\r\n")[0].split(" ")
+    let target = if words.len() > 1 { words[1].clone() } else { "" }
+    let at = target.find("?") catch { NotFound => target.len() }
+    if target[0..at] != "/callback" { return (page_text("404 Not Found", "404 page not found"), .None) }
+    let q = asked_for(if at < target.len() { target[at + 1..].clone() } else { "" })
+    let refused = first_value(q, "error")
+    if refused != "" { return (page_text("400 Bad Request", "T3 Code authorization was denied. You can close this tab."), .Some(.Err(plain("authorization failed ($refused: ${first_value(q, "error_description")})")))) }
+    if first_value(q, "state") != state { return (page_text("400 Bad Request", "Invalid OAuth state. You can close this tab."), .Some(.Err(plain("OAuth callback state mismatch")))) }
+    let code = tincan.trim_space(first_value(q, "code"))
+    if code == "" { return (page_text("400 Bad Request", "Missing authorization code. You can close this tab."), .Some(.Err(plain("OAuth callback missing authorization code")))) }
+    (page_text("200 OK", "Agent Tincan is now authorized with T3 Code. You can close this tab."), .Some(.Ok(code)))
+}
+
+fn page_text(status: str, text: str) -> str { "HTTP/1.1 $status\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${text.len() + 1}\r\nConnection: close\r\n\r\n$text\n" }

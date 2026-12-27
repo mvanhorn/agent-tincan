@@ -1,0 +1,181 @@
+namespace tincan.t3
+
+// tincan t3 doctor: looks at everything between this team and T3 Code, and says
+// how to mend what is wrong.
+
+const LOOK_MS: u64 = 5000
+
+struct Check { name: str, status: str, detail: str, fix: str = "" }
+
+fn check(name: str, status: str, detail: str, fix: str) -> Check { Check { name: name.clone(), status: status.clone(), detail: detail.clone(), fix: fix.clone() } }
+
+/// The relay that the config at `path` or the environment names, "" when there
+/// is none.
+fn named_relay(path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let v = read_object(path) catch { Trouble { .. } => return "" }
+    let over = tincan.env_or("TINCAN_RELAY")
+    if over != "" { over } else { tincan.field(v, "relay") }
+}
+
+/// The config at `path`. A relay that only the Go program reaches is for it.
+fn relay_config(path: str) -> tincan.Config needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    tincan.load_config_at(path) catch { tincan.NeedsGo { .. } => fail Trouble { kind: .ForGo, text: "" } }
+}
+
+/// Prints what it finds, and says whether nothing is broken.
+fn doctor_command(g: tincan.Given) -> bool needs { tincan.Main } fails { Trouble } {
+    let path = bridge_config(tincan.value(g, "config")).path
+    let t3 = t3_home(tincan.value(g, "t3-home"))
+    let home = tincan.env_or("HOME")
+    let all: Vec<Check> = [relay_check(path)?]
+    let auth = try load_auth(beside(path, AUTH_FILE))
+    all.push(match auth { .Ok(a) => auth_check(a, path), .Err(e) => check("t3 auth", "fail", e.text, "Run `tincan t3 auth --config $path` to authorize Agent Tincan with T3 Code.") })
+    let signed = match auth { .Ok(a) => a.clone(), .Err(_) => Signin {} }
+    match try origin_for(tincan.value(g, "t3-url"), t3, signed.origin) {
+        .Err(e) => all.push(check("t3 server", "fail", e.text, "Start T3 Code Nightly or pass --t3-url.")),
+        .Ok(origin) => if auth is .Ok(_) {
+            let s = open_server(origin, signed.token)
+            all.push(events_check(s))
+            let live = try call_tool_within(s, "orchestrator_capabilities", members(), LOOK_MS)
+            close_server(move s)
+            if ceiling_check(signed.ceiling, live, service_mode(home), path) is .Some(c) { all.push(c) }
+        },
+    }
+    if std.os.target() is .MacOs {
+        let loaded = (try ran("/bin/launchctl", ["print", "gui/${std.os.current_euid() ?? 0}/$LABEL"], 0)) is .Ok(_)
+        all.push(if loaded { check("service", "ok", "$LABEL is loaded in launchd", "") } else { check("service", "warn", "$LABEL is not loaded", "Run `tincan t3 install --config $path --start`.") })
+    }
+    if (try state_now(beside(path, STATE_FILE))) is .Ok(s) {
+        let watched: u64 = 0
+        let open: u64 = 0
+        for (_, list) in s.watches { watched += list.len() }
+        for (_, t) in s.tasks { if !t.done { open += 1 } }
+        all.push(check("state", "ok", "$open active dispatched thread(s), $watched watched thread(s)", ""))
+    }
+    let found = try providers_now(home, t3, path)
+    let providers = match found { .Ok(list) => list.clone(), .Err(_) => [] }
+    all.push(match found { .Err(e) => check("t3 providers", "warn", e.text, ""), .Ok(list) => providers_check(list, path) })
+    let bare = unwired_sessions(home, t3, path)
+    if !bare.is_empty() {
+        all.push(check("t3 antigravity wrapper", "warn", "${bare.len()} ccswap staged Antigravity session(s) missing agent-tincan in mcp_config.json (${std.text.join(bare, ", ")})",
+            "Upgrade or reinstall ccswap (`uv tool upgrade ccswap`, or `uv tool install --force <path-to-ccswap-checkout>` for a local build) so staged Antigravity sessions symlink config/ to the T3 profile, then restart affected Neon threads."))
+    }
+    let good = true
+    for c in all { if c.status == "fail" { good = false } }
+    if tincan.on(g, "json") { tincan.say_json(report_json(good, all, providers)) } else { tincan.say(report_text(all, providers)) }
+    good
+}
+
+fn report_json(good: bool, all: Vec<Check>, providers: Vec<Provided>) -> str {
+    let checks: Vec<str> = []
+    for c in all {
+        let m = members()
+        m.always("name", c.name)
+        m.always("status", c.status)
+        m.always("detail", c.detail)
+        m.text("fix", c.fix)
+        checks.push(m.done())
+    }
+    let list: Vec<str> = []
+    for p in providers { list.push(provider_text(p)) }
+    let m = members()
+    m.raw("ok", "$good")
+    m.raw("checks", "[${std.text.join(checks, ",")}]")
+    if !list.is_empty() { m.raw("providers", "[${std.text.join(list, ",")}]") }
+    m.done()
+}
+
+fn report_text(all: Vec<Check>, providers: Vec<Provided>) -> str {
+    let out = ""
+    for c in all {
+        out.push("[${std.text.upper(c.status)}] ${c.name}: ${c.detail}\n")
+        if c.fix != "" { out.push("      fix: ${c.fix}\n") }
+    }
+    if !providers.is_empty() { out.push("\nT3 providers:\n") }
+    for p in providers {
+        out.push("  - ${p.id} (${p.driver}): ${state_name(p.state)} [${p.path}]\n")
+        if p.detail != "" { out.push("    ${p.detail}\n") }
+    }
+    out
+}
+
+fn relay_check(path: str) -> Check needs { tincan.Main } fails { Trouble } {
+    let relay = named_relay(path)
+    if relay == "" { return check("relay", "fail", "not joined in $path", "On an admin device run `tincan invite t3 --kind t3-code`, then `TINCAN_CONFIG=$path tincan join <code> --relay <relay url>`.") }
+    let c = tincan.new_caller(relay_config(path)?, "", "", 0)
+    let agent = c.config.agent.clone()
+    let got = try tincan.relay_call(c, "GET", "/v1/agents", "", LOOK_MS)
+    // It may only have moved.
+    if got is .Err(.Unsent) { tincan.find_relay(c); got = try tincan.relay_call(c, "GET", "/v1/agents", "", LOOK_MS) }
+    let why = match got {
+        .Ok(_) => "",
+        .Err(e) => tincan.call_error_text(e),
+    }
+    tincan.close_caller(move c)
+    if why == "" { return check("relay", "ok", "joined as $agent on $relay", "") }
+    check("relay", "fail", "relay $relay unreachable as $agent: $why", "Check Tailscale or run TINCAN_CONFIG=$path tincan rejoin.")
+}
+
+fn auth_check(a: Signin, path: str) -> Check needs { std.sys.Clock } {
+    let file = beside(path, AUTH_FILE)
+    let detail = "credentials valid in $file (origin ${a.origin}"
+    if a.source != "" { detail.push(", source ${a.source}") }
+    if tincan.trim_space(a.refresh) != "" { detail.push(", refresh_token present") }
+    let .Some(ends) = tincan.set_time(a.expires) else { return check("t3 auth", "ok", "$detail)", "") }
+    let left = ends - std.sys.Clock.wall().ns
+    if left <= 0 { return check("t3 auth", "fail", "T3 OAuth token in $file expired at ${whole_second(a.expires)}", "Run `tincan t3 auth --config $path` to re-authorize.") }
+    detail.push(", expires in ${hours_text(left)})")
+    if left < 72 * tincan.HOUR { return check("t3 auth", "warn", detail, "Run `tincan t3 auth --config $path` before it expires.") }
+    check("t3 auth", "ok", detail, "")
+}
+
+/// A time without the part of a second.
+fn whole_second(text: str) -> str {
+    let at = text.find(".") catch { NotFound => return text.clone() }
+    let end = at + 1
+    while end < text.len() && tincan.is_digit(text.byte(end)) { end += 1 }
+    "${text[0..at]}${text[end..]}"
+}
+
+/// `ns` to the hour, as Go prints it.
+fn hours_text(ns: i64) -> str { tincan.go_seconds((ns + tincan.HOUR / 2) / tincan.HOUR * 3600) }
+
+fn events_check(s: Server) -> Check needs { Stay } {
+    let seen = rpc(s, "events/list", "", members(), LOOK_MS) catch { e => return check("t3 events", "fail", "events/list at ${s.origin} failed: ${e.text}", "Confirm T3 Code Nightly is running with MCP Events enabled and re-run `tincan t3 auth` if 401.") }
+    let info = tincan.node(tincan.node(seen, "_meta"), "io.modelcontextprotocol/serverInfo")
+    let name = tincan.field(info, "name")
+    let server = "${if tincan.trim_space(name) == "" { "T3 Code" } else { name }} ${tincan.field(info, "version")} at ${s.origin}"
+    let has: Vec<str> = []
+    for e in listed(seen, ["events"]) { has.push(tincan.field(e, "name")) }
+    let missing: Vec<str> = []
+    for want in [SETTLED, NEEDS_INPUT, INPUT_RESOLVED, PR_WAKE] { if !has.contains(want) { missing.push(want.clone()) } }
+    if !missing.is_empty() { return check("t3 events", "fail", "$server is missing required MCP events: ${std.text.join(missing, ", ")}", "Upgrade T3 Code Nightly to a build that exposes thread.run_settled, thread.needs_input, thread.input_resolved, and pr.watch_wake on /mcp.") }
+    if (try try_events(s, SETTLED, LOOK_MS)) is .Err(e) { return check("t3 events", "fail", "events/stream probe at ${s.origin} failed: ${e.text}", "Confirm T3 Code Nightly supports SEP-3415 SSE streaming on /mcp and re-run `tincan t3 auth` if unauthorized.") }
+    check("t3 events", "ok", "$server (${has.len()} SEP-3415 event types; events/stream handshake ok)", "")
+}
+
+/// Whether the sign-in may act on threads in the mode that the bridge gives
+/// them. `live` is what T3 Code says of the sign-in now.
+fn ceiling_check(saved: str, live: Result<std.json.Value, Trouble>, mode: str, path: str) -> Option<Check> {
+    let name = "t3 mode ceiling"
+    let ceiling = match live { .Ok(v) => tincan.field(v, "runtimeMode"), .Err(_) => "" }
+    let source = "live from T3 Code"
+    if ceiling == "" { ceiling = saved.clone(); source = "saved in t3-auth.json" }
+    if ceiling == "" {
+        return match live { .Err(e) => .Some(check(name, "warn", "could not read orchestrator_capabilities and t3-auth.json records no ceiling: ${e.text}", "")), .Ok(_) => .None }
+    }
+    if saved == "" { source = "$source; t3-auth.json records none, `tincan t3 serve` saves it on start" } else if saved != ceiling { source = "$source; t3-auth.json says $saved" }
+    let threads = if mode == "" || mode == "inherit" { "full-access" } else { mode.clone() }
+    if !mode_below(ceiling, threads) { return .Some(check(name, "ok", "$ceiling ($source) covers $threads threads", "")) }
+    .Some(check(name, "warn", "token ceiling $ceiling ($source) is below $threads, the mode dispatched and watched threads run in. The bridge cannot send into those threads (runtime_mode_escalation_denied); late replies fall back to the asker's Tincan inbox",
+        "Run `tincan t3 auth --full-access --config $path` and choose Full access on T3 Code's approval page."))
+}
+
+fn providers_check(list: Vec<Provided>, path: str) -> Check {
+    if list.is_empty() { return check("t3 providers", "warn", "no T3 provider MCP configs discovered yet", "Open T3 Code once, then run `tincan t3 install`.") }
+    let (wired, other, missing, broken) = (0u64, 0u64, 0u64, 0u64)
+    for p in list { match p.state { .Wired => wired += 1, .Other => other += 1, .Missing => missing += 1, .Broken => broken += 1 } }
+    let status = if broken > 0 { "fail" } else if missing > 0 { "warn" } else { "ok" }
+    let fix = if broken > 0 { "Fix malformed provider config JSON/TOML reported below." } else if missing > 0 { "Run `tincan t3 install --config $path` to wire the remaining T3 providers." } else { "" }
+    check("t3 providers", status, "$wired wired to t3, $other using another tincan agent, $missing missing, $broken broken", fix)
+}

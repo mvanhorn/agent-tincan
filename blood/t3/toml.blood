@@ -1,0 +1,91 @@
+namespace tincan.t3
+
+// As much of Codex's config.toml as it takes to find a server's tables in it
+// and to put others in their place. Every other line stays as it is.
+
+/// Where a reader of TOML is between quotes.
+struct Quoting { mark: u8 = 0, escaped: bool = false }
+
+/// Whether `c`, the next byte, is a quote or between two.
+fn Quoting.holds(mut q: Quoting, c: u8) -> bool {
+    if q.mark == 0 {
+        if c == '"' || c == '\'' { q.mark = c }
+        return q.mark != 0
+    }
+    if q.mark == '"' && q.escaped { q.escaped = false } else if q.mark == '"' && c == '\\' { q.escaped = true } else if c == q.mark { q.mark = 0 }
+    true
+}
+
+/// Where `c` first stands outside quotes in `text`, at `from` or later.
+fn outside_quotes(text: str, c: u8, from: u64) -> Option<u64> {
+    let q = Quoting {}
+    for i in from..text.len() { if !q.holds(text.byte(i)) && text.byte(i) == c { return .Some(i) } }
+    .None
+}
+
+/// The names in a table's header, such as `[mcp_servers."a b".env]`. An array's
+/// has none, and `.None` is a line that is no header.
+fn table_names(line: str) -> Option<Vec<str>> {
+    let t = tincan.trim_space(line)
+    if !t.starts_with("[") { return .None }
+    if t.starts_with("[[") { return .Some([]) }
+    let .Some(end) = outside_quotes(t, ']', 1) else { return .None }
+    let tail = tincan.trim_space(t[end + 1..])
+    if tail != "" && !tail.starts_with("#") { return .None }
+    let names: Vec<str> = []
+    let at: u64 = 1
+    while at <= end {
+        let stop = std.num.min(outside_quotes(t, '.', at) ?? end, end)
+        let name = toml_text(t[at..stop])
+        if name != "" { names.push(name) }
+        at = stop + 1
+    }
+    .Some(names)
+}
+
+/// A key or value without its quotes.
+fn toml_text(raw: str) -> str {
+    let s = tincan.trim_space(raw)
+    if s.len() < 2 || s.byte(0) != s.byte(s.len() - 1) || s.byte(0) != '"' && s.byte(0) != '\'' { return s }
+    let inner = s[1..s.len() - 1].clone()
+    if s.byte(0) == '\'' { return inner }
+    let v = std.json.Value.parse(s) catch { std.json.Bad { .. } => return inner }
+    v.as_str() ?? inner
+}
+
+/// Whether these names are of the table of an MCP server that `ours` picks, or
+/// of a table inside it.
+fn server_table(names: Vec<str>, ours: str -> bool) -> bool { names.len() >= 2 && names[0] == "mcp_servers" && ours(names[1]) }
+
+/// The config that a Tincan server in `text` runs with, "" when it does not say,
+/// or `.None` without such a server.
+fn toml_config(text: str) -> Option<str> {
+    let found: Option<str> = .None
+    let inside = false
+    for line in text.split("\n") {
+        if table_names(line) is .Some(names) {
+            inside = server_table(names) { name => low(name).contains("tincan") }
+            if inside && found is .None { found = .Some("") }
+            continue
+        }
+        if !inside { continue }
+        let plain = line[0..outside_quotes(line, '#', 0) ?? line.len()].clone()
+        let equals = plain.find("=") catch { NotFound => continue }
+        if tincan.trim_space(plain[0..equals]) == "TINCAN_CONFIG" { found = .Some(toml_text(plain[equals + 1..])) }
+    }
+    found
+}
+
+/// `text` with this program as its server agent-tincan, in place of one with
+/// that name.
+fn with_server(text: str, program: str, config: str) -> str {
+    let kept: Vec<str> = []
+    let skip = false
+    for line in text.split("\n") {
+        if table_names(line) is .Some(names) { skip = server_table(names) { name => name == "agent-tincan" } }
+        if !skip { kept.push(line.clone()) }
+    }
+    let base = std.text.join(kept, "\n")
+    while base.ends_with("\n") { base = base[0..base.len() - 1].clone() }
+    "$base${if base == "" { "" } else { "\n\n" }}[mcp_servers.agent-tincan]\ncommand = ${tincan.quote(program)}\nargs = [\"mcp\"]\n\n[mcp_servers.agent-tincan.env]\nTINCAN_CONFIG = ${tincan.quote(config)}\n"
+}

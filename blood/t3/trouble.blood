@@ -1,0 +1,25 @@
+/// The bridge between this team and T3 Code: `tincan t3` and the files it
+/// shares with every ask sent from a T3 Code thread.
+namespace tincan.t3
+
+/// What went wrong, in the words the Go program uses for it. `kind` is what the
+/// bridge decides by.
+struct Trouble { kind: Kind, text: str }
+
+@derive(std.Eq, Copy)
+enum Kind {
+    /// The files or the caller's words are at fault.
+    Plain,
+    /// T3 Code did not take the sign-in.
+    Auth,
+    /// Only the Go program can do this. Nothing has been done or said yet.
+    ForGo,
+}
+
+fn plain(text: str) -> Trouble { Trouble { kind: .Plain, text: text.clone() } }
+
+/// A failed step on a file, as Go prints it: what was tried, on what, and why.
+fn file_trouble(what: str, path: str, e: std.sys.IoError) -> Trouble { plain("$what $path: ${tincan.os_reason(e)}") }
+
+/// `s` with its capital letters made small.
+fn low(s: str) -> str from {} { std.text.ascii_lower_str(s).clone() }

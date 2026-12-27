@@ -1,0 +1,107 @@
+namespace tincan.t3
+
+// The sign-in to T3 Code, kept in t3-auth.json. Its tokens are never printed,
+// logged or put in the words of an error.
+
+struct Signin {
+    origin: str = "", token: str = "", refresh: str = "", token_url: str = "", source: str = "",
+    /// The runtime mode T3 Code lets this sign-in give a thread.
+    ceiling: str = "",
+    client: str = "", scope: str = "", agent: str = "", config: str = "", issued: str = "", expires: str = "",
+}
+
+/// Refuses a file of secrets that others could read or have put there.
+fn check_private(path: str) needs { std.sys.Fs } fails { Trouble } {
+    let dir = tincan.parent_dir(path)
+    let d = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir)) catch { e => fail plain("stat credentials directory $dir: stat $dir: ${tincan.os_reason(e)}") }
+    if d.mode & 0o077 != 0 { fail plain("credentials directory $dir has mode ${mode_text(d.mode)}; it must be private (chmod 700 $dir)") }
+    let f = std.sys.Fs.stat(path) catch { e => fail plain("stat credentials file $path: lstat $path: ${tincan.os_reason(e)}") }
+    if f.kind == .Symlink { fail plain("credentials file $path must not be a symlink") }
+    if f.mode & 0o077 != 0 { fail plain("credentials file $path has mode ${mode_text(f.mode)}; it must be private (chmod 600 $path)") }
+}
+
+fn mode_text(mode: u16) -> str {
+    let m = mode.to_u64()
+    "0${m / 64 % 8}${m / 8 % 8}${m % 8}"
+}
+
+fn load_auth(path: str) -> Signin needs { std.sys.Fs } fails { Trouble } {
+    check_private(path)?
+    let raw = std.sys.Fs.read(path) catch { e => fail plain("read T3 auth file $path: open $path: ${tincan.os_reason(e)}") }
+    let v = std.json.Value.parse_bytes(raw) catch { std.json.Bad { .. } => fail plain("parse T3 auth file $path: it is not valid JSON") }
+    let a = Signin {
+        origin: tincan.field(v, "origin"), token: tincan.field(v, "token"), refresh: tincan.field(v, "refresh_token"), token_url: tincan.field(v, "token_endpoint"), source: tincan.field(v, "token_source"),
+        ceiling: tincan.field(v, "runtime_mode_ceiling"), client: tincan.field(v, "client_id"), scope: tincan.field(v, "scope"), agent: tincan.field(v, "agent"), config: tincan.field(v, "config_path"),
+        issued: tincan.field(v, "issued_at"), expires: tincan.field(v, "expires_at"),
+    }
+    if tincan.trim_space(a.token) == "" { fail plain("T3 auth file $path has no token") }
+    if a.origin != "" { a.origin = origin_of(a.origin) catch { e => fail plain("T3 auth file $path: ${e.text}") } }
+    a
+}
+
+/// The token in a file of the owner's, which holds nothing else.
+fn load_token(path: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    check_private(path)?
+    let raw = std.sys.Fs.read(path) catch { e => fail plain("read token file $path: open $path: ${tincan.os_reason(e)}") }
+    let token = tincan.trim_space(std.bytes.to_str(raw) ?? "")
+    if token == "" { fail plain("token file $path is empty") }
+    token
+}
+
+fn save_auth(path: str, a: Signin) needs { std.sys.Fs, std.os.Libc } fails { Trouble } {
+    let lock = lock_file(path)?
+    defer std.sys.Fs.close_quiet(move lock)
+    write_auth(path, a)?
+}
+
+/// `save_auth` for one who has the lock.
+fn write_auth(path: str, a: Signin) needs { std.sys.Fs, std.os.Libc } fails { Trouble } {
+    if tincan.trim_space(a.token) == "" { fail plain("refusing to save empty T3 auth token") }
+    let m = members()
+    m.always("origin", if a.origin == "" { "" } else { origin_of(a.origin)? })
+    m.always("token", a.token)
+    m.text("refresh_token", a.refresh)
+    m.text("token_endpoint", a.token_url)
+    m.text("token_source", a.source)
+    m.text("runtime_mode_ceiling", a.ceiling)
+    m.text("client_id", a.client)
+    m.text("scope", a.scope)
+    m.text("agent", a.agent)
+    m.text("config_path", a.config)
+    m.time("issued_at", a.issued)
+    m.time("expires_at", a.expires)
+    write_private(path, "${tincan.pretty(m.done())}\n")?
+}
+
+/// Keeps what T3 Code said of a sign-in's highest runtime mode, unless another
+/// process has signed in anew since. Says whether the file changed.
+fn save_ceiling(path: str, token: str, ceiling: str) -> bool needs { std.sys.Fs, std.os.Libc } fails { Trouble } {
+    let mine = tincan.trim_space(token)
+    let mode = tincan.trim_space(ceiling)
+    if mine == "" || mode == "" { return false }
+    let lock = lock_file(path)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let now = load_auth(path)?
+    if tincan.trim_space(now.token) != mine || now.ceiling == mode { return false }
+    now.ceiling = mode
+    write_auth(path, now)?
+    true
+}
+
+/// Where T3 Code keeps its files.
+fn t3_home(given: str) -> str needs { std.sys.Env } {
+    if tincan.trim_space(given) != "" { return tincan.expand_home(given) catch { tincan.NeedsGo { .. } => given.clone() } }
+    let named = tincan.trim_space(tincan.env_or("T3CODE_HOME"))
+    if named != "" { named } else { "${tincan.env_or("HOME")}/.t3" }
+}
+
+/// The T3 Code server that runs on this machine.
+struct Local { origin: str, version: str }
+
+fn local_server(home: str) -> Local needs { std.sys.Fs } fails { Trouble } {
+    let path = std.path.normalize("$home/userdata/server-runtime.json")
+    let raw = std.sys.Fs.read(path) catch { e => fail plain("read T3 server runtime state $path: open $path: ${tincan.os_reason(e)}") }
+    let v = std.json.Value.parse_bytes(raw) catch { std.json.Bad { .. } => fail plain("parse T3 server runtime state $path: it is not valid JSON") }
+    let origin = origin_of(tincan.field(v, "origin")) catch { e => fail plain("T3 server runtime state $path: ${e.text}") }
+    Local { origin, version: tincan.field(v, "serverVersion") }
+}

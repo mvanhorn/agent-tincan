@@ -1,0 +1,243 @@
+namespace tincan.t3
+
+// What a teammate asks of the bridge: lines such as "project: site" that say
+// how, then a line that says what to do with a thread. Everything else is a
+// new thread's first message.
+
+@derive(std.Eq, Copy)
+enum Deed { Launch, Watch, Unwatch, Status, Send, Stop, Switch, Fork, Organize, Threads, Search, Projects, Models }
+
+struct Wish {
+    deed: Deed = .Launch,
+    thread: str = "", project: str = "",
+    /// The branch to work on apart, "true" for one T3 Code names, "" for none.
+    worktree: str = "",
+    provider: str = "", model: str = "", effort: str = "",
+    /// A runtime mode, or "plan".
+    mode: str = "",
+    /// How a message is sent: "auto", "steer" or "queue".
+    how: str = "",
+    /// What to do with a thread in the list, and for how long, in nanoseconds.
+    action: str = "", snooze: i64 = 0,
+    query: str = "", message: str = "", note: str = "",
+}
+
+/// `s` split at its first `mark`, or `.None` without one.
+fn halves(s: str, mark: str) -> Option<(str, str)> {
+    let at = s.find(mark) catch { NotFound => return .None }
+    .Some((s[0..at].clone(), s[at + mark.len()..].clone()))
+}
+
+/// The first line of `s`, and the rest.
+fn first_line(s: str) -> (str, str) { halves(s, "\n") ?? (s.clone(), "") }
+
+/// The first word of `s`, which can be a Markdown link with spaces in its
+/// title, and the rest.
+fn first_word(text: str) -> (str, str) {
+    let s = tincan.trim_space(text)
+    let end = s.len()
+    for i in 0..s.len() { if s.byte(i) == ' ' || s.byte(i) == '\t' { end = i; break } }
+    if s.starts_with("[") {
+        if halves(s, "](") is .Some(link) { if halves(link.1, ")") is .Some(rest) { end = s.len() - rest.1.len() } }
+    }
+    (s[0..end].clone(), tincan.trim_space(s[end..]))
+}
+
+/// `a` and `b` on lines of their own, without an empty one.
+fn joined(a: str, b: str) -> str { if a == "" { b.clone() } else if b == "" { a.clone() } else { "$a\n$b" } }
+
+/// What follows `verb` and a space or colon at the start of `line`.
+fn after_verb(line: str, verb: str) -> Option<str> {
+    // Only ASCII letters are made small, so both have the same length.
+    let l = low(line)
+    if !l.starts_with("$verb ") && !l.starts_with("$verb:") { return .None }
+    let rest = tincan.trim_space(line[verb.len()..])
+    .Some(if rest.starts_with(":") { tincan.trim_space(rest[1..]) } else { rest })
+}
+
+fn after_word(line: str, word: str) -> Option<str> { if low(line).starts_with(word) { .Some(tincan.trim_space(line[word.len()..])) } else { .None } }
+
+/// The way a "key: value" line sets, or `.None` for a line of another kind.
+fn setting(line: str) -> Option<(str, str)> {
+    let .Some(pair) = halves(line, ":") else { return .None }
+    let key = std.text.lower(tincan.trim_space(pair.0))
+    let value = tincan.trim_space(pair.1)
+    if value == "" || !["project", "worktree", "provider", "model", "effort", "mode"].to_vec().contains(key) { return .None }
+    .Some((key, value))
+}
+
+fn worktree_of(value: str) -> str {
+    match std.text.lower(value) {
+        "false" | "no" | "0" | "off" | "root" | "none" => "",
+        "true" | "yes" | "1" | "on" | "auto" => "true",
+        _ => value.clone(),
+    }
+}
+
+/// Reads a request. `project` is the one it was sent for.
+fn read_wish(body: str, project: str) -> Wish {
+    let whole = tincan.trim_space(body)
+    let w = Wish { project: tincan.trim_space(project) }
+    let rest = whole.clone()
+    while rest != "" {
+        let (line, more) = first_line(rest)
+        let .Some(set) = setting(tincan.trim_space(line)) else { break }
+        match set.0 {
+            "project" => w.project = set.1.clone(),
+            "worktree" => w.worktree = worktree_of(set.1),
+            "provider" => w.provider = set.1.clone(),
+            "model" => w.model = set.1.clone(),
+            "effort" => w.effort = std.text.lower(set.1),
+            _ => { let m = if std.text.lower(set.1) == "plan" { "plan" } else { mode_named(set.1) ?? "" }; w.mode = if m == "inherit" { "" } else { m } },
+        }
+        rest = tincan.trim_space(more)
+    }
+    if rest == "" { w.message = whole; return w }
+    let (line, more) = first_line(rest)
+    if !read_deed(mut w, tincan.trim_space(line), tincan.trim_space(more)) { w.message = rest }
+    w
+}
+
+/// Reads what `line` asks for, with `more` below it. False, and nothing
+/// changed, when it asks for nothing here.
+fn read_deed(mut w: Wish, line: str, more: str) -> bool {
+    let l = low(line)
+    if more == "" {
+        if l == "projects" { w.deed = .Projects; return true }
+        if l == "models" { w.deed = .Models; return true }
+        let which: Option<str> = if l == "threads" { .Some("") } else { after_verb(line, "threads") }
+        if which is .Some(q) { w.deed = .Threads; w.query = q.clone(); return true }
+    }
+    for verb in ["find", "search"] {
+        if after_verb(line, verb) is .Some(q) { if q != "" { w.deed = .Search; w.query = q.clone(); return true } }
+    }
+    for (verb, deed) in [("watch", Deed.Watch), ("unwatch", Deed.Unwatch), ("status", Deed.Status), ("stop", Deed.Stop), ("interrupt", Deed.Stop)] {
+        let .Some(arg) = after_verb(line, verb) else { continue }
+        let (word, said) = first_word(arg)
+        let id = thread_id(word)
+        if id == "" { return false }
+        w.deed = deed
+        w.thread = id
+        if deed == .Watch { w.note = joined(said, more) }
+        if deed == .Stop { w.message = joined(said, more) }
+        return true
+    }
+    if after_word(line, "switch ") is .Some(arg) {
+        let (word, target) = first_word(arg)
+        let to = after_word(target, "to ") ?? target
+        let m = named_target(to)
+        if thread_id(word) == "" || m.0 == "" && m.1 == "" && m.2 == "" { return false }
+        w.deed = .Switch
+        w.thread = thread_id(word)
+        w.aim(m)
+        return true
+    }
+    if after_word(line, "fork ") is .Some(arg) {
+        let (id, model, said) = read_fork(arg)
+        if id == "" { return false }
+        w.deed = .Fork
+        w.thread = id
+        w.aim(named_target(model))
+        w.message = joined(said, more)
+        return true
+    }
+    if after_word(line, "thread:") is .Some(arg) {
+        let (word, said) = first_word(arg)
+        return w.send_to(thread_id(word), "auto", joined(said, more))
+    }
+    for (verb, how) in [("send ", "auto"), ("steer ", "steer"), ("queue ", "queue")] {
+        let .Some(arg) = after_word(line, verb) else { continue }
+        let (word, said) = first_word(arg)
+        if word.ends_with(":") { word = word[0..word.len() - 1].clone() }
+        else if !word.contains("://") { if halves(arg, ":") is .Some(two) { word = tincan.trim_space(two.0); said = tincan.trim_space(two.1) } }
+        return w.send_to(thread_id(word), how, joined(said, more))
+    }
+    let (verb, arg) = first_word(line)
+    let action = low(verb)
+    if action.ends_with(":") { action = action[0..action.len() - 1].clone() }
+    if !["pin", "unpin", "snooze", "unsnooze", "settle", "unsettle", "archive", "unarchive"].to_vec().contains(action) { return false }
+    let (word, span) = first_word(arg)
+    if thread_id(word) == "" { return false }
+    w.deed = .Organize
+    w.thread = thread_id(word)
+    if action == "snooze" {
+        let given = tincan.go_duration(span) ?? 0
+        w.snooze = if given > 0 { given } else { tincan.HOUR }
+    }
+    w.action = action
+    true
+}
+
+fn Wish.aim(mut w: Wish, m: (str, str, str)) {
+    if m.0 != "" { w.provider = m.0.clone() }
+    if m.1 != "" { w.model = m.1.clone() }
+    if m.2 != "" { w.effort = m.2.clone() }
+}
+
+fn Wish.send_to(mut w: Wish, thread: str, how: str, message: str) -> bool {
+    if thread == "" { return false }
+    w.deed = .Send
+    w.thread = thread.clone()
+    w.how = how.clone()
+    w.message = message.clone()
+    true
+}
+
+/// The provider, model and effort in words such as "codex/gpt-5 effort high".
+fn named_target(text: str) -> (str, str, str) {
+    let got: Vec<str> = ["", "", ""]
+    let rest: Vec<str> = []
+    let words: Vec<str> = tincan.one_line(text).split(" ")
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i].clone()
+        let l = low(word)
+        let taken = false
+        for (n, key) in [(0u64, "provider"), (1, "model"), (2, "effort")] {
+            let value = ""
+            if l.starts_with("$key:") && word.len() > key.len() + 1 { value = word[key.len() + 1..].clone() }
+            else if l == key && i + 1 < words.len() { i += 1; value = words[i].clone() }
+            else { continue }
+            got[n] = if key == "effort" { std.text.lower(value) } else { value }
+            taken = true
+            break
+        }
+        if !taken { rest.push(word) }
+        i += 1
+    }
+    let name = std.text.join(rest, " ")
+    if name != "" && got[1] == "" {
+        got[1] = name.clone()
+        // Models of these have a slash in their own names.
+        if halves(name, "/") is .Some(two) {
+            if two.0 != "" && two.1 != "" && low(two.0) != "opencode" && low(two.0) != "lunaroute" {
+                if got[0] == "" { got[0] = two.0.clone() }
+                got[1] = two.1.clone()
+            }
+        }
+    }
+    (got[0].clone(), got[1].clone(), got[2].clone())
+}
+
+/// The thread, the model and the message in "<thread> to <model>: <message>",
+/// where the last two may be missing.
+fn read_fork(arg: str) -> (str, str, str) {
+    let (word, rest) = first_word(arg)
+    if word.ends_with(":") { return (thread_id(word[0..word.len() - 1]), "", rest) }
+    let id = thread_id(word)
+    for w in ["as ", "to "] {
+        let .Some(spec) = after_word(rest, w) else { continue }
+        return if halves(spec, ":") is .Some(two) { (id, tincan.trim_space(two.0), tincan.trim_space(two.1)) } else { (id, spec, "") }
+    }
+    (id, "", if rest.starts_with(":") { tincan.trim_space(rest[1..]) } else { rest })
+}
+
+/// What a guest wrote, out of the lines the relay puts around it, or "" when
+/// there are none.
+fn guest_words(body: str) -> str {
+    let mark = "<<<GUEST "
+    // At the start of a line, as the words above it name the mark too.
+    let rest = if halves(body, "\n$mark") is .Some(two) { two.1.clone() } else if body.starts_with(mark) { body[mark.len()..].clone() } else { return "" }
+    let .Some(two) = halves(rest, ">>>\n") else { return "" }
+    tincan.trim_space(if halves(two.1, "\n<<<END GUEST ${two.0}>>>") is .Some(inside) { inside.0.clone() } else { two.1.clone() })
+}

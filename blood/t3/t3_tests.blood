@@ -1,0 +1,69 @@
+namespace tincan.t3
+
+test "origins are https, or http on this machine" {
+    for (raw, want) in [("https://t3.example.com/", "https://t3.example.com"), (" HTTP://LocalHost:3773/mcp/ ", "http://LocalHost:3773"), ("http://127.9.9.9", "http://127.9.9.9"), ("http://[::1]:1", "http://[::1]:1")] {
+        assert (origin_of(raw)?) == want
+    }
+    for (raw, want) in [
+        ("", "T3 origin URL is empty"), ("https://a:b@x", "T3 origin URL must not contain credentials"), ("https://x?q", "T3 origin URL must not contain query parameters or fragments"),
+        ("https://x/y", "T3 origin URL must not include path \"/y\""), ("http://10.0.0.1:2", "non-loopback T3 URL must use https (got http://10.0.0.1:2)"), ("https://", "T3 origin URL has no host"),
+        ("ftp://x", "unsupported T3 URL scheme \"ftp\" (want http on loopback or https)"),
+    ] {
+        match try origin_of(raw) { .Ok(_) => assert false, .Err(e) => assert e.text == want }
+    }
+}
+
+test "a sign-in's addresses stay on its server" {
+    same_origin("https://x:1", "https://X:1/token")?
+    for bad in ["", "https://x/token", "http://x:1/token", "https://u@x:1/token", "https://x:1.evil/token"] { assert (try same_origin("https://x:1", bad)) is .Err(_) }
+}
+
+test "a snippet is cut as Go cuts bytes" {
+    let long = ""
+    for _ in 0..116 { long.push("x") }
+    assert snippet_of(" a \n b ") == "a b"
+    assert snippet_of("${long}世yyyy") == "${long}\u{FFFD}..."
+}
+
+/// A wish on one line: what is set, in the order of its members.
+fn wish_text(w: Wish) -> str {
+    let deed = match w.deed {
+        .Launch => "launch", .Watch => "watch", .Unwatch => "unwatch", .Status => "status", .Send => "send", .Stop => "stop", .Switch => "switch",
+        .Fork => "fork", .Organize => "organize", .Threads => "threads", .Search => "search", .Projects => "projects", .Models => "models",
+    }
+    let out = deed.clone()
+    for v in [w.thread.clone(), w.project.clone(), w.worktree.clone(), w.provider.clone(), w.model.clone(), w.effort.clone(), w.mode.clone(), w.how.clone(), w.action.clone(), if w.snooze == 0 { "" } else { "${w.snooze / tincan.MINUTE}m" }, w.query.clone(), w.message.clone(), w.note.clone()] {
+        if v != "" { out.push("|$v") }
+    }
+    out
+}
+
+test "what a teammate asks for" {
+    for (body, want) in [
+        ("watch https://app.t3.codes/threads/env-1/thr-1 ping me when done", "watch|thr-1|ping me when done"), ("Watch: thr-1\nping", "watch|thr-1|ping"), ("unwatch thr-1", "unwatch|thr-1"),
+        ("status [Fix Bug](t3-thread://v2/env-1/thr-7)", "status|thr-7"), ("status\nof the build", "launch|status\nof the build"), ("watch a/b", "launch|watch a/b"),
+        ("thread: thr-4\nplease run the tests", "send|thr-4|auto|please run the tests"), ("send https://app.t3.codes/threads/env-1/thr-4: good job", "send|thr-4|auto|good job"),
+        ("steer thr-5: skip linting", "send|thr-5|steer|skip linting"), ("QUEUE thr-5 : then push\nnow", "send|thr-5|queue|then push\nnow"), ("send thr-1 note: x", "launch|send thr-1 note: x"),
+        ("just fix the build", "launch|just fix the build"), ("project: a b\n\n worktree: yes\nfix it", "launch|a b|true|fix it"), ("project: x", "launch|x|project: x"), ("project:\nx", "launch|project:\nx"),
+        ("project: agent-tincan\nworktree: feat/magic from origin/main\nprovider: codex\nmodel: astra\neffort: HIGH\nmode: plan\n\nAudit the bridge", "launch|agent-tincan|feat/magic from origin/main|codex|astra|high|plan|Audit the bridge"),
+        ("mode: yolo\nx", "launch|full-access|x"), ("mode: inherit\nx", "launch|x"),
+        ("threads agent-tincan running", "threads|agent-tincan running"), ("threads", "threads"), ("threads: all\nmore", "launch|threads: all\nmore"), ("find oauth ceiling", "search|oauth ceiling"), ("search:", "launch|search:"),
+        ("projects", "projects"), ("Models", "models"), ("models\nplease", "launch|models\nplease"),
+        ("switch https://app.t3.codes/threads/e/thr-5 to gemini effort high", "switch|thr-5|gemini|high"), ("switch thr-5 codex/gpt-5", "switch|thr-5|codex|gpt-5"), ("switch thr-5 opencode/x", "switch|thr-5|opencode/x"), ("switch thr-5", "launch|switch thr-5"),
+        ("stop thr-5", "stop|thr-5"), ("interrupt: thr-5 wrong branch", "stop|thr-5|wrong branch"),
+        ("fork thr-5 to codex effort max: review this diff", "fork|thr-5|codex|max|review this diff"), ("fork thr-5: go on", "fork|thr-5|go on"), ("fork thr-5 go on", "fork|thr-5|go on"), ("fork thr-5", "fork|thr-5"),
+        ("settle thr-5", "organize|thr-5|settle"), ("snooze thr-5 2h", "organize|thr-5|snooze|120m"), ("Snooze: thr-5 soon", "organize|thr-5|snooze|60m"), ("pin", "launch|pin"),
+        // The Kelvin sign is a letter K to Unicode, and longer than one.
+        ("for\u{212A} thr-5", "launch|for\u{212A} thr-5"),
+    ] {
+        assert wish_text(read_wish(body, "")) == want
+    }
+    assert wish_text(read_wish("x", " site ")) == "launch|site|x"
+}
+
+test "what a guest wrote" {
+    let framed = "[note]\n\nBelow, between the line <<<GUEST ab>>> and the line <<<END GUEST ab>>>, is it.\n\n<<<GUEST ab>>>\nstatus thr-1\n<<<END GUEST ab>>>"
+    assert guest_words(framed) == "status thr-1"
+    assert guest_words("<<<GUEST a>>>\n x ") == "x"
+    assert guest_words("status thr-1") == ""
+}
