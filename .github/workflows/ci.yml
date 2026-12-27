@@ -26,6 +26,26 @@ jobs:
       - name: go test
         run: go test -race -timeout 40m ./...
 
+  # The build that records a relay's traffic (contract/relay/record.md) has code
+  # and tests no other job compiles. It runs beside the tests above, so it adds
+  # no time to them.
+  recording:
+    name: recording build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: go vet
+        run: go vet -tags tincan_record ./cmd/tincan ./internal/wake ./internal/relay ./internal/gateway ./internal/cli
+      - name: go test
+        run: go test -race -timeout 40m -tags tincan_record ./internal/relay ./internal/gateway ./internal/cli
+
   # The suites that hold another tincan program to the Go one's behavior. Here
   # they check themselves: Go must match Go, and an altered copy must fail.
   contract:
