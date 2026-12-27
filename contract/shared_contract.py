@@ -31,7 +31,7 @@ def ask(who, jobs):
     args = [go, "-test.run", "^TestShared$"] if who == "go" else [blood]
     p = subprocess.run(args, input="".join(json.dumps(j) + "\n" for j in jobs).encode(), cwd=tempfile.tempdir, env=ENV, capture_output=True, timeout=900)
     assert p.returncode == 0, (who, p.stdout[-2000:], p.stderr[-2000:])
-    lines = p.stdout.decode().splitlines()
+    lines = p.stdout.decode().split("\n")[:-1]
     out = [json.loads(l[7:]) for l in lines if l.startswith("answer ")] if who == "go" else [json.loads(l) for l in lines]
     assert len(out) == len(jobs), (who, len(out), len(jobs))
     return out
@@ -199,7 +199,44 @@ def rules():
         check("rules", any(k.startswith("prepare " + what) and v >= 5 for k, v in said.items()), f"no scenario reached: {what}")
 
 
-for case in sys.argv[3:] or ["policies", "rules"]:
+# What a pass request's text names.
+
+HEX = "0123456789abcdef"
+LINKS = ["https://chatgpt.com/c/68aa-b_c", "https://chatgpt.com/g/g-abc_1/c/68aa", "https://claude.ai/chat/0f0f0f0f-1", "https://grok.com/c/ab-1", "https://gemini.google.com/app/0123ABCDEF",
+         "https://gemini.google.com/u/1/app/c_0123abcdef", "https://gemini.google.com/gem/my_gem/0123abcdef/", "https://copilot.com/chat/conversation/0123ABCD-0123-0123-0123-0123456789ab",
+         "https://copilot.microsoft.com/chat/conversation/01234567-0123-0123-0123-0123456789ab/", "https://www.perplexity.ai/search/some-slug_1", "https://chatgpt.com/dots/0123abcd-12",
+         "https://claude.ai/duet/chan_01abcdEFG", "https://claude.ai/messages/chan_01abcdEFG/", "https://claude.ai/duet/chan_01", "https://example.com/c/1", "https://chatgpt.com/", "https://chatgpt.com", "https://chatgpt.com/dots/x"]
+SPLICE = ["%", "%20", "%2F", "%63", "%c3%a9", "%zz", "/", "//", "?", "?a=%", "#", "#%", "#%41", "@", "user:p@", "u ser@", ":", ":443", ":x", ":1:2", "[::1]", "[::1%25en0]:8", "[1.2.3.4]", "[", "]", " ", "\t", "\x7f", "\u00a0",
+          "é", "\u2028", "ſ", "\u212a", "\\", '"', "<", "|", "^", "{", "+", "=", ";", "..", ".", "-", "_", "c_", "0", "A", "x" * 130, "f" * 70, "\U0001f600", "\ue000", "HTTPS", "http", "latest", "LATEſT"]
+
+
+def passes():
+    r = random.Random(7)
+    def link():
+        s = r.choice(LINKS)
+        for _ in range(r.choice([0, 0, 0, 0, 1, 1, 2])):
+            at = r.randrange(len(s) + 1); s = s[:at] + r.choice(SPLICE) + s[at + r.choice([0, 0, 1, 3]):]
+        return s.replace("https", r.choice(["https"] * 8 + ["HTTPS", "Https", "http", "ftp"]), 1)
+    def named(): return r.choice(["chatgpt", "claude-ai", "grok", "gemini", "copilot", "ChatGPT", "gro\u212a", "perplexity", "codex", "x" * 50, ""]) + r.choice([" ", "  ", "\u3000", "\t", ""]) + r.choice(["abc-1", "a.b_c", "-a", "latest", "Latest", "lateſt", "a" * 128, "a" * 129, "a b", "", "é"])
+    def line(): return r.choice([lambda: "", lambda: "  ", lambda: "please", lambda: "x" * 59 + "éé" * r.randrange(3), lambda: "subject: hi", lambda: ":", lambda: "\x00\x1b[1m"])()
+    def frm(): return r.choice(["from:", "From :", " FROM: ", "from: "]) + r.choice([link, link, link, named])()
+    def to(): return r.choice(["to:", "To: ", " tO :"]) + r.choice(["muse", "claude-web", "Muse_1.x", "-x", "", "two words", "é", "x" * 64, "x" * 65, "\u00a0muse\u00a0"])
+    jobs = [{"op": "pass", "text": f"from: {x}\nto: muse"} for x in LINKS] + [{"op": "pass", "text": ""}]
+    for _ in range(12_000):
+        parts = [frm(), "to: muse" if r.random() < .8 else to()]
+        n = r.random()
+        if n < .1: parts.append(r.choice([frm, to, line])())
+        elif n < .15: parts.pop(r.randrange(2))
+        elif n < .3: parts.append(r.choice(["", " "]))
+        r.shuffle(parts)
+        jobs.append({"op": "pass", "text": r.choice(["\n", "\r\n", "\n\n"]).join(parts)})
+    a, b = ask("go", jobs), ask("blood", jobs)
+    print(f"passes: {len(jobs)} requests, {sum('id' in x for x in a)} of them clear")
+    check("passes", 2000 < sum("id" in x for x in a) < 10_000, "the generated requests are all alike")
+    compare("pass", jobs, a, b)
+
+
+for case in sys.argv[3:] or ["policies", "rules", "passes"]:
     globals()[case]()
 print(f"shared: {checks} checks, {failures} failed")
 sys.exit(failures > 0)

@@ -14,6 +14,7 @@ import (
 
 	"github.com/mvanhorn/agent-tincan/internal/envelope"
 	"github.com/mvanhorn/agent-tincan/internal/identity"
+	"github.com/mvanhorn/agent-tincan/internal/pass"
 	"github.com/mvanhorn/agent-tincan/internal/policy"
 	"github.com/mvanhorn/agent-tincan/internal/relay"
 	"github.com/mvanhorn/agent-tincan/internal/store"
@@ -39,16 +40,22 @@ func TestShared(t *testing.T) {
 		if err := json.Unmarshal(line, &job); err != nil {
 			t.Fatal(err)
 		}
-		var answer any
+		var reply any
 		switch job.Op {
 		case "policy":
-			answer = side.policy(job)
+			reply = side.policy(job)
+		case "pass":
+			if r, err := pass.ParseRequest(job.Text); err != nil {
+				reply = answer{"problem": err.Error()}
+			} else {
+				reply = answer{"source": r.Source, "id": r.ID, "to": r.To}
+			}
 		case "scenario":
-			answer = policyScenario(t, job)
+			reply = policyScenario(t, job)
 		default:
 			t.Fatalf("no job %q", job.Op)
 		}
-		raw, err := json.Marshal(answer)
+		raw, err := json.Marshal(reply)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -60,9 +67,9 @@ func TestShared(t *testing.T) {
 }
 
 type sharedJob struct {
-	Op, Do, Path, From, To string
-	Chain, Contributors    []string
-	Seed                   int64
+	Op, Do, Path, From, To, Text string
+	Chain, Contributors          []string
+	Seed                         int64
 }
 
 // sharedSide is what the jobs of one policy case share.

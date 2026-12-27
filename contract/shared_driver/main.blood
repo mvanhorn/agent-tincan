@@ -35,8 +35,14 @@ fn run(mut state: State, job: std.json.Value) -> str needs { Needs } {
     match tincan.field(job, "op") {
         "policy" => policy(mut state, job)
         "rules" => rules(mut state, job)
+        "pass" => pass(tincan.field(job, "text"))
         _ => "{\"error\":\"no such job\"}"
     }
+}
+
+fn pass(text: str) -> str {
+    let got = try { tincan.passtext.parse(text)? }
+    match got { .Ok(r) => "{\"source\":${js(r.source)},\"id\":${js(r.conversation_id)},\"to\":${js(r.to)}}", .Err(e) => "{\"problem\":${js(e.message)}}" }
 }
 
 fn js(s: str) -> str { std.json.encode(s) }
