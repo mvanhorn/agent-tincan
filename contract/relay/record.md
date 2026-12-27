@@ -13,22 +13,55 @@ extra flag: it records from its first start. A normal build has none of this.
         recording.jsonl    one JSON object per line, in the order written
         state/             the state copy
 
-Directories are mode 0700 and files 0600. Every start makes a new directory,
-so an interrupted recording is started over by starting the relay again, and
-a finished one is never overwritten. The relay deletes nothing.
+Directories are mode 0700 and files 0600. The relay logs
+`recording this relay's traffic in <directory>` once the copy is made.
 
-A recording that ended says so in its last line (`end`). A file with no `end`
-line was cut off, and its last line may be incomplete.
+### When it stops
 
 Recording stops, and the relay keeps running, when:
 
-- all recordings in the state directory together reach 10 GiB
-- less than 5 GiB is free on the disk
-- a write or the state copy fails
+- everything under `recordings/` together would pass 2 GiB
+- less than 5 GiB would be left free on the disk
+- a write fails
 - the recorder itself fails
 
-If the copy cannot be made, or another relay answers on the state directory's
-admin socket, nothing is recorded and the relay logs why.
+The log then says `recording stopped (<reason>: <detail>); the relay keeps
+running`. Recording does not resume until the relay is started again.
+
+If the state copy fails or is incomplete, if there is no room for it, or if
+another relay answers on the state directory's admin socket, nothing is
+recorded. What was copied is deleted, the log says `recording is off, and the
+relay runs without it: <why>`, and the relay starts as usual.
+
+### A restart
+
+A recording covers one run of the relay and is never continued. Each start,
+planned or after a crash, copies the state again and begins a new recording
+in a new directory, so a period that must be unbroken counts from the last
+start. The earlier recording is left as it is:
+
+- after an ordinary stop it ends with an `end` line
+- after a crash or a kill it has none, its last line may be incomplete, and
+  requests that were still open are missing
+
+An earlier recording can still be replayed up to where it ends. The relay
+never deletes one. All of them count toward the 2 GiB, so a relay that keeps
+restarting runs out of room for recordings and keeps serving. Delete the ones
+that are not needed by hand.
+
+### Why 2 GiB
+
+The scripted run in `internal/cli/relay_record_test.go` writes 1.8 KB per
+request. That is everything around a request too: Tailscale lookups, sends
+and timed work. A poll that finds nothing is about half of that. Three things
+are counted apart: an attachment takes four thirds of its size, the clock's
+own lines take 1.2 MB a day, and each start adds a copy of the state.
+
+An agent that is always listening polls every 20 to 25 seconds, up to 4,320
+times a day. Ten of them for seven days are 300,000 requests, or 550 MB. The
+limit is close to four times that, 1.2 million requests, which leaves room
+for the state copy, attachments and a start-over. The size of a real relay's
+traffic was not measured, so look at the directory after the first day.
 
 ## Lines
 
@@ -95,6 +128,7 @@ order by `n` or `at`, not by line.
 | `query` | query fields, each a list |
 | `headers` | request headers, each a list, `Host` included |
 | `body` | see Bodies |
+| `length` | the body length the caller announced, when the relay did not read that far |
 | `gone` | the caller hung up before the answer was complete |
 | `status`, `answer_headers`, `answer` | the relay's answer |
 | `hidden` | how many fields were left out of this line |
@@ -111,17 +145,16 @@ requests.
 | `at`, `end` | when it started and when the answer or failure came |
 | `method`, `url`, `headers`, `body` | what was sent |
 | `status`, `answer_headers`, `answer` | what came back |
-| `error` | instead of an answer: `timeout`, `canceled` or `failed` |
+| `error` | the send failed: `timeout`, `canceled` or `failed` |
+| `detail` | what the failure said, with secrets replaced |
 | `hidden` | how many fields were left out |
 
 Each poll for email replies is `send` lines of kind `email` with method GET.
 
 `stopping` has `at`, when the relay was told to stop.
 
-`end` is last: `at`, `reason` (`stopped`, `size limit`, `disk reserve` or
-`failed`), and `unlisted`, how many times each field name of the relay's own
-was left out. Names are given only when they appear in the relay's source;
-all others are counted together as `other`.
+`end` is last: `at` and `reason` (`stopped`, `size limit`, `disk reserve` or
+`failed`).
 
 ## Bodies
 
@@ -137,7 +170,8 @@ A body is one of:
 | `opaque` | anything else: its `bytes` count, its content `type`, and `sha256` for a downloaded file |
 
 Web pages, program downloads, encrypted push messages, and bodies that are
-not the format they claim are `opaque`. `cut` is true for an answer over
+not the format they claim are `opaque`. So is plain text that another server
+answers a send with. `cut` is true for an answer over
 4 MiB, which is recorded up to that point as `opaque`.
 
 ## What is written
@@ -150,8 +184,13 @@ form fields, for headers, and for paths. A field in no list is left out:
 - in JSON, `null` stands under the key `tincan_unlisted_1`, `_2` and so on
 - the line's `hidden` counts it
 
+Headers about the connection, such as `Connection` and `Content-Length`, are
+left out without being counted.
+
 So a new field is hidden until somebody adds it. Each listed field is either
-plain or a secret of a named kind. A secret's value is replaced by its
+plain or a secret of a named kind, with three exceptions: a tool's schema is
+written as its `sha256`, `taskPushNotificationConfig` as an empty object, and
+the signature on a send as `tincan-test-signature`. A secret's value is replaced by its
 stand-in. The same secret has the same stand-in everywhere, and it is also
 replaced wherever it turns up inside a plain field, such as a message that
 quotes a join code. Values under 8 characters are replaced only in their own
@@ -172,7 +211,9 @@ part of that message and is not found.
 | `signing-secret`, `hmac-secret`, `mail-key`, `bearer` | wake and callback settings | in the clear |
 | `url` | wake and callback addresses | in the clear |
 | `push-endpoint`, `push-key`, `push-auth` | phone alert subscriptions | in the clear |
-| `challenge` | a callback's proof, or a sign-in's PKCE challenge | in the clear |
+| `pkce-challenge` | a sign-in's PKCE challenge | in the clear |
+| `challenge` | what a callback must echo to prove itself | not held |
+| `email-tag` | the tag that lets an email answer a request | not held, made with `email-tag-key` |
 | `verifier` | a sign-in's PKCE verifier | not held |
 | `node-key` | Tailscale node keys | in the clear |
 | `nonce` | one-time tokens on the phone page and in emails | not held |
@@ -183,8 +224,8 @@ Stand-ins contain `tincan-test` where the format allows it. They pass the
 same checks as the real value: a signing secret still decodes, a push key is
 a real point on the curve, and a PKCE verifier matches its challenge. An
 invalid signing secret keeps an invalid stand-in. Addresses become
-`https://tincan-test-host-1.invalid/tincan-test-url-1`, or `192.0.2.1` in
-place of the name when the original was a private or local address; both are
+`https://tincan-test-host-1.invalid/tincan-test-url-000001`, or `192.0.2.1` in
+place of the name when the original was an IP address or `localhost`; both are
 reserved and reach nothing. A push endpoint keeps its push service's name,
 because the relay checks it, with a test path.
 
@@ -192,13 +233,18 @@ because the relay checks it, with a test path.
 
 The relay takes it while starting: after the old process has stopped, before
 the database is opened and before anything is listening. No request can fall
-between the copy and the recording.
+between the copy and the recording. A state directory no relay has run on yet
+has no `relay.key`, so start a relay on it once first.
 
 These files are copied, and no others: `relay.db`, `relay.db-wal`,
 `invite-pepper`, `email-tag-key`, `push-vapid-key`, `relay.key`, `wake.json`,
 `approval.json`, `failover.json`, `a2a.json`, and the files in
 `attachments/`. The Tailscale directories, which hold node keys, are never
-opened. The write-ahead log is folded into the copied `relay.db`.
+opened.
+
+After a crash the newest rows are only in the write-ahead log,
+`relay.db-wal`. It is copied with the database and folded into the copy,
+which is then checked and is one file. The live files are only read.
 
 In the copy, these are replaced by their stand-ins:
 
@@ -218,9 +264,12 @@ In the copy, these are replaced by their stand-ins:
 | messages, replies, tasks and attachments | they are the state |
 
 Someone with the copy and a way onto the tailnet could pass for this relay to
-its agents, or check a guess at an open invite code. Unused space inside the
-copied `relay.db` may also still hold rows deleted before the copy was made,
-because rebuilding the file would renumber rows the relay refers to.
+its agents, or check a guess at an open invite code.
+
+Deleted rows can outlive their deletion inside a database file. In the copy
+they are cleared from every table that holds a secret in the clear, and from
+all free pages. In other tables, a page still in use can hold parts of rows
+deleted earlier, such as an old message.
 
 The copy is protected the way the live state is: readable only by the account
 that runs the relay, on the same disk. Keep it there. Do not put it in a
@@ -253,6 +302,17 @@ The relay makes up ids, codes and tokens, so a replay's differ from the
 recording's. Line up each answer and each send with the recorded one: where
 the recording has an id or a stand-in and the replay has something else, that
 is what to put in later requests and answers. A stand-in the relay did not
-make up is sent as it is.
+make up is sent as it is. A tag in an email sent before the recording began
+is made again from `email-tag-key`, the request, the agent and the round.
 
-`internal/cli/relay_record_test.go` does all of this in one process.
+Rows written at the same moment may come in another order, which also changes
+the hashes that chain the audit log. Check that chain by itself.
+
+Program downloads and relay upgrades are not replayed: they need files and a
+network the recording does not have. A relay upgrade during a recording also
+replaces the recording build, so do not run one.
+
+`internal/cli/relay_replay_test.go` does all of this in one process. To
+replay a recording:
+
+    TINCAN_RECORDING=<directory> go test -tags tincan_record ./internal/cli -run TestReplayRecording -v
