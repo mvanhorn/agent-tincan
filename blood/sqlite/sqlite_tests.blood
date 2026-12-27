@@ -105,3 +105,20 @@ test "tincan_fold runs inside a statement" {
         assert first(db, "SELECT tincan_fold(NULL) || typeof(tincan_fold(7))")? == b"text"
     }
 }
+
+test "a reset statement runs again with new values" {
+    provide { Sys } {
+        let db = open_or_create(":memory:")?
+        defer close(move db)
+        db.exec("CREATE TABLE t(a, b)")?
+        let add = db.prepare("INSERT INTO t VALUES (?, ?)")?
+        defer finish(move add)
+        add.bind_text(1, "same")?
+        for n in ["one", "two"] {
+            add.bind_text(2, n)?
+            assert !add.step()?
+            add.reset()
+        }
+        assert first(db, "SELECT group_concat(a || ' ' || b) FROM t")? == b"same one,same two"
+    }
+}
