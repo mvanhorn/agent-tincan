@@ -20,6 +20,7 @@ import (
 	"github.com/mvanhorn/agent-tincan/internal/client"
 	"github.com/mvanhorn/agent-tincan/internal/identity"
 	"github.com/mvanhorn/agent-tincan/internal/mcpserver"
+	"github.com/mvanhorn/agent-tincan/internal/relay"
 )
 
 // Gateway serves the public MCP endpoint and OAuth for virtual agents.
@@ -143,6 +144,7 @@ func (g *Gateway) requireToken(next http.Handler) http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		relay.NoteAgent(r.Context(), agent)
 		ctx := context.WithValue(r.Context(), agentKey{}, agent)
 		ctx = context.WithValue(ctx, clientIDKey{}, clientID)
 		ctx = context.WithValue(ctx, tokenHashKey{}, hash(trimmed))

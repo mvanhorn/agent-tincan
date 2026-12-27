@@ -342,15 +342,16 @@ func wakerOptions(f relayFlags, srv *relay.Server) wake.Options {
 // (always on an email primary path; LoadConfig refuses it elsewhere), by
 // name, with the AgentMail inbox their request emails are sent from and
 // the address whose replies count. The relay polls each one for replies
-// to its request emails (relay.Server.PollEmailReplies).
-func emailReplyInboxes(cfg wake.Config) []relay.EmailInbox {
+// to its request emails (relay.Server.PollEmailReplies), through hc or the
+// usual outbound client when it is nil.
+func emailReplyInboxes(cfg wake.Config, hc *http.Client) []relay.EmailInbox {
 	var out []relay.EmailInbox
 	for _, name := range slices.Sorted(maps.Keys(cfg)) {
 		t := cfg[name]
 		if t.Method != wake.Email || !t.IncludeRequests {
 			continue
 		}
-		out = append(out, relay.EmailInbox{Agent: name, Address: t.EmailTo, Mail: wake.NewAgentMail("", t.AgentMailFrom, t.AgentMailKey, nil)})
+		out = append(out, relay.EmailInbox{Agent: name, Address: t.EmailTo, Mail: wake.NewAgentMail("", t.AgentMailFrom, t.AgentMailKey, hc)})
 	}
 	return out
 }
@@ -568,6 +569,8 @@ func runRelay(ctx context.Context, f relayFlags) error {
 	if err != nil {
 		return err
 	}
+	rec := openRecorder(f)
+	defer rec.Close()
 	st, err := store.Open(filepath.Join(f.stateDir, "relay.db"))
 	if err != nil {
 		return err
@@ -595,9 +598,10 @@ func runRelay(ctx context.Context, f relayFlags) error {
 
 	dirCfg := f.directoryConfig()
 	dirCfg.InvitePepper = pepper
-	dir := identity.NewDirectory(st, identity.WithVirtual(who), dirCfg)
+	dir := identity.NewDirectory(st, identity.WithVirtual(rec.Resolver(who)), dirCfg)
 	srv := relay.New(dir, st, f.relayConfig())
 	srv.SetEmailTagKey(emailTagKey)
+	srv.SetRecorder(rec)
 	srv.SetPusher(pusher)
 	setRelaySelfNode(ctx, srv, who)
 	urls := who.SelfURLs(ctx, advertisePort(listenAt, f.port))
@@ -608,6 +612,7 @@ func runRelay(ctx context.Context, f relayFlags) error {
 		return err
 	}
 	log.Printf("tincan relay accepts requests addressed to %s", strings.Join(hosts, ", "))
+	rec.Serving(ctx, who, urls, hosts)
 	if f.listen != "" {
 		log.Printf("warning: with --listen the relay's address is this host's tailnet address, which changes if the host re-joins Tailscale. "+
 			"Agents with tailscale find it again by themselves; proxy-only agents may need tincan rejoin. "+
@@ -631,10 +636,11 @@ func runRelay(ctx context.Context, f relayFlags) error {
 		// node: the host may have no route to the tailnet at all.
 		wopts.HTTP = wakeHTTPClient(d.DialTailnet)
 	}
+	wopts.HTTP = rec.Client("wake", wopts.HTTP)
 	waker := wake.New(wakeCfg, st, wopts)
 	waker.SetConfigPath(filepath.Join(f.stateDir, "wake.json"))
 	srv.SetWakeSettings(waker)
-	if inboxes := emailReplyInboxes(wakeCfg); len(inboxes) > 0 {
+	if inboxes := emailReplyInboxes(wakeCfg, rec.Client("wake", nil)); len(inboxes) > 0 {
 		srv.SetEmailInboxes(inboxes)
 		log.Printf("polling AgentMail for email replies from %d agents with include_requests on", len(inboxes))
 	}
@@ -645,6 +651,7 @@ func runRelay(ctx context.Context, f relayFlags) error {
 			QueuedCount:   srv.QueuedCount,
 			IsReplyUnseen: srv.IsReplyUnseen,
 			ReplyGrace:    f.replyGrace,
+			Recorder:      rec,
 		})
 		if err != nil {
 			return fmt.Errorf("gateway events: %w", err)
@@ -676,17 +683,17 @@ func runRelay(ctx context.Context, f relayFlags) error {
 
 	// Only the tailnet listener is hardened against web pages: the gateway
 	// below calls srv.Handler() in process with Host tincan-relay.
-	api := client.Configure(&http.Server{Handler: relay.HardenForBrowsers(srv.Handler(), hosts)}, client.RelayAPI)
+	api := client.Configure(&http.Server{Handler: rec.Handler("tailnet", "", relay.HardenForBrowsers(srv.Handler(), hosts))}, client.RelayAPI)
 	adminSock := filepath.Join(f.stateDir, "admin.sock")
 	os.Remove(adminSock)
-	aln, err := client.ListenUnix(adminSock)
+	aln, err := listenAdmin(adminSock)
 	if err != nil {
 		return fmt.Errorf("admin socket: %w", err)
 	}
 	if err := os.Chmod(adminSock, 0o600); err != nil {
 		return err
 	}
-	admin := client.Configure(&http.Server{Handler: srv.AdminHandler()}, client.RelayAPI)
+	admin := client.Configure(&http.Server{Handler: rec.Handler("admin", "", srv.AdminHandler())}, client.RelayAPI)
 
 	errc := make(chan error, 4)
 	servers := []*http.Server{api, admin}
@@ -702,13 +709,13 @@ func runRelay(ctx context.Context, f relayFlags) error {
 	} else {
 		defer tln.Close()
 		tlsHosts := append(slices.Clone(hosts), certName)
-		web := client.Configure(&http.Server{Handler: relay.HardenForBrowsers(srv.Handler(), tlsHosts)}, client.RelayAPI)
+		web := client.Configure(&http.Server{Handler: rec.Handler("phone", certName, relay.HardenForBrowsers(srv.Handler(), tlsHosts))}, client.RelayAPI)
 		go func() { errc <- web.Serve(tln) }()
 		servers = append(servers, web)
 		log.Printf("phone page: https://%s%s", certName, phone.Prefix)
 	}
 	if f.gateway {
-		gln, base, closeGWFn, err := gatewayListener(ctx, f)
+		gln, base, closeGWFn, err := openGatewayNet(ctx, f)
 		if err != nil {
 			return fmt.Errorf("chatgpt gateway: %w", err)
 		}
@@ -723,7 +730,7 @@ func runRelay(ctx context.Context, f relayFlags) error {
 		pub := gateway.New(base, oauth, srv.Handler(), Version)
 		pub.SetA2AFile(a2aFile)
 		pub.SetEvents(gwEvents)
-		gw := client.Configure(&http.Server{Handler: pub.Handler()}, client.RelayAPI)
+		gw := client.Configure(&http.Server{Handler: rec.Handler("gateway", base, pub.Handler())}, client.RelayAPI)
 		go func() { errc <- gw.Serve(gln) }()
 		servers = append(servers, gw)
 		log.Printf("chatgpt gateway serving at %s/mcp", base)
@@ -742,6 +749,7 @@ func runRelay(ctx context.Context, f relayFlags) error {
 	// ends the process at once.
 	stop()
 	log.Printf("tincan relay shutting down")
+	rec.Stopping()
 	var step atomic.Value
 	watchdog := time.AfterFunc(relayExitTimeout, func() {
 		log.Printf("tincan relay: shutdown stuck in %s after %s; exiting now", step.Load(), relayExitTimeout)
@@ -1019,6 +1027,13 @@ func (r tailnetResolver) Peers(ctx context.Context) ([]identity.Peer, error) {
 	}
 	return nil, errors.New("resolver has no tailnet peer list")
 }
+
+// listenAdmin and openGatewayNet open the admin socket and the gateway's
+// listener. Tests replace them to serve elsewhere.
+var (
+	listenAdmin    = client.ListenUnix
+	openGatewayNet = gatewayListener
+)
 
 // gatewayListener returns the public listener and base URL for the ChatGPT
 // gateway: a Funnel listener on its own tsnet node by default.
