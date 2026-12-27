@@ -169,6 +169,8 @@ type outside struct {
 	got    []*http.Request
 	bodies []string
 	mail   []map[string]any
+	// moved is where the signed webhook redirects to.
+	moved string
 }
 
 func (o *outside) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -179,6 +181,10 @@ func (o *outside) RoundTrip(r *http.Request) (*http.Response, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.got, o.bodies = append(o.got, r), append(o.bodies, string(body))
+	redirect := func(code int, to string) (*http.Response, error) {
+		return &http.Response{StatusCode: code, Status: fmt.Sprintf("%d %s", code, http.StatusText(code)), Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
+			Header: http.Header{"Location": {to}}, Body: http.NoBody, Request: r}, nil
+	}
 	answer := func(code int, v any) (*http.Response, error) {
 		raw, _ := json.Marshal(v)
 		return &http.Response{StatusCode: code, Status: fmt.Sprintf("%d %s", code, http.StatusText(code)), Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
@@ -190,6 +196,14 @@ func (o *outside) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, errors.New("dial tcp: connection refused")
 	case r.URL.Host == "web.push.apple.com":
 		return answer(201, map[string]any{})
+	case r.URL.Host == "signed.example.com":
+		return redirect(307, o.moved)
+	case r.URL.Host == "away.example.com":
+		return redirect(302, "https://away.example.com/elsewhere")
+	case r.URL.Host == "landed.example.com":
+		// Some receivers repeat what they were sent.
+		_, sig, _ := strings.Cut(r.Header.Get("Webhook-Signature"), ",")
+		return answer(200, map[string]any{"message": "woken by " + sig})
 	case r.URL.Host != "api.agentmail.to":
 		var in struct{ Challenge string }
 		if json.Unmarshal(body, &in) == nil && in.Challenge != "" {
@@ -227,8 +241,8 @@ type outsideTap struct {
 	world *outside
 }
 
-func (o outsideTap) Client(kind string, _ *http.Client) *http.Client {
-	return o.Tap.Client(kind, &http.Client{Transport: o.world})
+func (o outsideTap) Client(kind string, c *http.Client) *http.Client {
+	return o.Tap.Client(kind, withTransport(c, o.world))
 }
 
 // recordedRelay runs the relay command on dir until stop, on loopback.
@@ -241,7 +255,12 @@ type recordedRelay struct {
 	queued  map[*client.Relay][]envelope.Request
 }
 
-func startRecordedRelay(t *testing.T, dir string, open func(relayFlags) relay.Recorder) *recordedRelay {
+func startRecordedRelay(t *testing.T, dir string, open func(context.Context, relayFlags) relay.Recorder) *recordedRelay {
+	t.Helper()
+	return startRelayWith(t, dir, open, "--admin", "laptop", "--chatgpt-gateway", "--reply-grace", "1s")
+}
+
+func startRelayWith(t *testing.T, dir string, open func(context.Context, relayFlags) relay.Recorder, flags ...string) *recordedRelay {
 	t.Helper()
 	r := &recordedRelay{t: t, dir: dir, queued: map[*client.Relay][]envelope.Request{}, net: newLoopTailnet(t)}
 	gln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -258,7 +277,11 @@ func startRecordedRelay(t *testing.T, dir string, open func(relayFlags) relay.Re
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := relayCmd()
-	cmd.SetArgs([]string{"--state-dir", dir, "--admin", "laptop", "--chatgpt-gateway", "--reply-grace", "1s"})
+	cmd.SetArgs(append([]string{"--state-dir", dir}, flags...))
+	ready := r.gateway + "/.well-known/oauth-authorization-server" // the gateway starts last
+	if !slices.Contains(flags, "--chatgpt-gateway") {
+		ready = r.net.urls["laptop"] + "/healthz"
+	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.ExecuteContext(ctx) }()
 	r.stop = sync.OnceFunc(func() {
@@ -269,8 +292,7 @@ func startRecordedRelay(t *testing.T, dir string, open func(relayFlags) relay.Re
 	})
 	t.Cleanup(r.stop)
 	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		// The gateway starts last.
-		if resp, err := http.Get(r.gateway + "/.well-known/oauth-authorization-server"); err == nil {
+		if resp, err := http.Get(ready); err == nil {
 			resp.Body.Close()
 			return r
 		}
@@ -415,6 +437,13 @@ func (r *recordedRelay) tool(cs *mcp.ClientSession, name string, args map[string
 
 func (r *recordedRelay) subscribe(token, event, callback, secret string) {
 	r.t.Helper()
+	if raw := r.trySubscribe(token, event, callback, secret); !strings.Contains(raw, "subscriptionId") {
+		r.t.Fatalf("subscribe: %s", raw)
+	}
+}
+
+func (r *recordedRelay) trySubscribe(token, event, callback, secret string) string {
+	r.t.Helper()
 	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "events/subscribe", "params": map[string]any{"name": event, "callbackUrl": callback, "secret": secret}})
 	req, _ := http.NewRequest("POST", r.gateway+"/mcp", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -424,9 +453,7 @@ func (r *recordedRelay) subscribe(token, event, callback, secret string) {
 	r.must(err)
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
-	if !strings.Contains(string(raw), "subscriptionId") {
-		r.t.Fatalf("subscribe: %s", raw)
-	}
+	return string(raw)
 }
 
 func newSigningSecret() string {
@@ -443,7 +470,8 @@ func TestRecordingReplays(t *testing.T) {
 	oldNet, oldGateway, oldRecorder := openRelayNet, openGatewayNet, openRecorder
 	t.Cleanup(func() { openRelayNet, openGatewayNet, openRecorder = oldNet, oldGateway, oldRecorder })
 
-	dir, world, secrets := relayStateDir(t), &outside{}, map[string]string{}
+	dir, world, secrets := relayStateDir(t), &outside{moved: "https://landed.example.com/in/" + rand.Text()}, map[string]string{}
+	secrets["address a webhook moved to"] = world.moved
 	secret := func(what, v string) string { secrets[what] = v; return v }
 	write := func(name, content string) {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
@@ -459,7 +487,9 @@ func TestRecordingReplays(t *testing.T) {
 
 	// Before the recording: a team, a sign-in, an unused invite, an ask that
 	// was emailed, one whose webhook is unanswered, and a schedule.
-	past := startRecordedRelay(t, dir, func(relayFlags) relay.Recorder { return relay.Recorder{Tap: outsideTap{relay.Recorder{}, world}} })
+	past := startRecordedRelay(t, dir, func(context.Context, relayFlags) relay.Recorder {
+		return relay.Recorder{Tap: outsideTap{relay.Recorder{}, world}}
+	})
 	ctx := t.Context()
 	admin := past.as("laptop", "")
 	for name, machine := range map[string]string{"alpha": "laptop", "beta": "server", "hook": "box", "post": "box", "careful": "server"} {
@@ -501,8 +531,8 @@ func TestRecordingReplays(t *testing.T) {
 
 	// The recording.
 	var rec *relay.Recording
-	now := startRecordedRelay(t, dir, func(f relayFlags) relay.Recorder {
-		r := oldRecorder(f)
+	now := startRecordedRelay(t, dir, func(ctx context.Context, f relayFlags) relay.Recorder {
+		r := oldRecorder(ctx, f)
 		rec, _ = r.Tap.(*relay.Recording)
 		if rec == nil {
 			t.Error("the relay started without a recording")
@@ -528,6 +558,9 @@ func TestRecordingReplays(t *testing.T) {
 		t.Fatal("a stranger was answered")
 	}
 
+	// The answer has a long word, a word with digits and one like an id, none
+	// of which the relay made.
+	const twoLines = "two incontrovertibly short lines of build a1b2c3d4 at 0123456789abcdef0123, read in 5s"
 	// A question with a file, held polls on both sides, and an answer.
 	up, err := alpha.UploadAttachment(ctx, "notes.txt", "text/plain", strings.NewReader("line one\nline two\n"), 18)
 	now.must(err)
@@ -544,14 +577,14 @@ func TestRecordingReplays(t *testing.T) {
 		var file bytes.Buffer
 		_, derr := beta.DownloadAttachment(ctx, up.ID, &file)
 		time.Sleep(time.Second)
-		_, rerr := beta.Reply(ctx, id, "two lines", envelope.StatusAnswered)
+		_, rerr := beta.Reply(ctx, id, twoLines, envelope.StatusAnswered)
 		answered <- errors.Join(err, derr, rerr)
 	}()
 	time.Sleep(500 * time.Millisecond)
 	res, err := alpha.AskAttached(ctx, "beta", "how many lines?", "", []string{up.ID}, 20*time.Second, false)
 	now.must(err)
 	now.must(<-answered)
-	if res.Reply == nil || res.Reply.Body != "two lines" {
+	if res.Reply == nil || res.Reply.Body != twoLines {
 		t.Fatalf("answer %+v", res)
 	}
 	now.must(alpha.AckReplies(ctx, []string{res.Request.ID}))
@@ -585,6 +618,10 @@ func TestRecordingReplays(t *testing.T) {
 	cs.Close()
 	access2, _, _ := now.signIn("web", secrets)
 	now.subscribe(access2, "request.replied", secret("second callback address", "https://other.example.com/cb/"+rand.Text()+"?t="+rand.Text()), secret("second callback secret", newSigningSecret()))
+	// This callback only redirects, which the relay refuses to follow.
+	if raw := now.trySubscribe(access2, "inbox.request", secret("third callback address", "https://away.example.com/cb/"+rand.Text()), newSigningSecret()); strings.Contains(raw, "subscriptionId") {
+		t.Fatalf("subscribed a callback that redirects: %s", raw)
+	}
 	cs = now.mcp(access2)
 	now.tool(cs, "list_agents", nil)
 	cs.Close()
@@ -611,7 +648,7 @@ func TestRecordingReplays(t *testing.T) {
 		_, err := alpha.Send(ctx, to, "wake up", envelope.KindAsk, "", true)
 		now.must(err)
 	}
-	for _, host := range []string{"signed.example.com", "down.example.com"} {
+	for _, host := range []string{"signed.example.com", "landed.example.com", "down.example.com"} {
 		waitFor(t, "the wake of "+host, func() bool { n, _ := world.sent(host); return n > 0 })
 	}
 	now.reply(gamma, now.take(gamma).ID, "awake")
@@ -741,26 +778,83 @@ func TestRecordingReplays(t *testing.T) {
 		}
 	}
 
-	// The comparison is worth something only if it notices: one word of one
-	// request is changed, and nothing else.
+	// The comparison is worth something only if it notices: a part of one
+	// answer is changed, and nothing else.
 	changed := filepath.Join(t.TempDir(), "changed")
 	copyPrivate(t, rec.Dir(), changed)
 	lines := bytes.SplitAfter(raw, []byte("\n"))
-	for i, l := range lines {
-		if bytes.Contains(l, []byte(res.Request.ID+`/reply"`)) {
-			lines[i] = bytes.Replace(l, []byte("two lines"), []byte("ten lines"), 1)
+	rewrite := func(lines ...[]byte) {
+		if err := os.WriteFile(filepath.Join(changed, "recording.jsonl"), bytes.Join(lines, nil), 0o600); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(changed, "recording.jsonl"), bytes.Join(lines, nil), 0o600); err != nil {
-		t.Fatal(err)
+	for _, change := range [][2]string{{"two", "ten"}, {"incontrovertibly", "incontrovertible"}, {"a1b2c3d4", "a1b2c3d5"}, {"0123456789abcdef0123", "0123456789abcdef0124"}, {"5s", "6s"}} {
+		other := slices.Clone(lines)
+		for i, l := range lines {
+			if bytes.Contains(l, []byte(res.Request.ID+`/reply"`)) {
+				other[i] = bytes.Replace(l, []byte(change[0]), []byte(change[1]), 1)
+			}
+		}
+		rewrite(other...)
+		got, problems = replay(t, changed)
+		if len(problems) == 0 {
+			t.Errorf("%s was replayed for %s and no recorded answer differed", change[1], change[0])
+		}
+		if len(compareStates(t, want, got.dir, got.ids, standInHosts(t, dir, want))) == 0 {
+			t.Errorf("%s was replayed for %s and no row differed", change[1], change[0])
+		}
 	}
-	got, problems = replay(t, changed)
-	if len(problems) == 0 {
-		t.Error("another answer was replayed and no recorded answer differed")
+
+	// It notices a signature with one byte changed, of every kind, and
+	// headers that were not there.
+	for _, tc := range []struct{ header, kind string }{{"Webhook-Signature", "webhook sent"}, {"Webhook-Signature", "callback sent"}, {"X-Hub-Signature-256", "webhook sent"}, {"Authorization", "push sent"}} {
+		_, problems = replay(t, rec.Dir(), func(p *replayer) {
+			p.alter = func(h http.Header) {
+				if v := h.Get(tc.header); v != "" && (tc.header != "Authorization" || strings.HasPrefix(v, "vapid ")) {
+					i := len(v) - 10
+					if end := strings.Index(v, ", k="); end > 0 {
+						i = end - 10
+					}
+					b := byte('A')
+					if v[i] == b {
+						b = 'B'
+					}
+					h.Set(tc.header, v[:i]+string(b)+v[i+1:])
+				}
+			}
+		})
+		if !slices.ContainsFunc(problems, func(p string) bool { return strings.HasPrefix(p, tc.kind) && !strings.Contains(p, "headers") }) {
+			t.Errorf("a changed %s of a %s was accepted: %q", tc.header, tc.kind, problems)
+		}
 	}
-	if len(compareStates(t, want, got.dir, got.ids, standInHosts(t, dir, want))) == 0 {
-		t.Error("another answer was replayed and no row differed")
+	extra := func(h http.Header) { h.Set("Set-Cookie", "a=b"); h.Set("Mcp-Session-Id", "s") }
+	for what, change := range map[string]func(*replayer){"answer headers": func(p *replayer) { p.alterAnswer = extra }, "headers": func(p *replayer) { p.alter = extra }} {
+		_, problems = replay(t, rec.Dir(), change)
+		for _, name := range []string{"Set-Cookie", "Mcp-Session-Id"} {
+			if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, " "+what+": "+name) }) {
+				t.Errorf("%s with an added %s were accepted", what, name)
+			}
+		}
 	}
+
+	// A recording that reached its limit, or was cut off in the middle of a
+	// line, is replayed as far as it goes.
+	for _, part := range []int{40, 60, 80} {
+		kept := lines[:len(lines)*part/100]
+		next := lines[len(kept)]
+		for what, end := range map[string][]byte{"size limit": []byte(`{"at":"2026-01-01T00:00:00Z","reason":"size limit","type":"end"}` + "\n"), "cut line": next[:len(next)/2]} {
+			rewrite(append(slices.Clone(kept), end)...)
+			got, problems = replay(t, changed)
+			for _, p := range problems {
+				t.Errorf("%s after %d%%: %s", what, part, p)
+			}
+			if want := bytes.Count(bytes.Join(kept, nil), []byte(`{"type":"request"`)); got.requests != want {
+				t.Errorf("%s after %d%%: replayed %d of %d requests", what, part, got.requests, want)
+			}
+			t.Logf("%s after %d%%: %d requests, %d differences it cannot be sure of", what, part, got.requests, len(got.unsure))
+		}
+	}
+	rewrite(lines...)
 
 	// A copy that still has a live address is never started.
 	live, err := net.Listen("tcp", "127.0.0.1:0")
@@ -779,6 +873,36 @@ func TestRecordingReplays(t *testing.T) {
 	if c, err := live.Accept(); err == nil {
 		c.Close()
 		t.Error("the replay called the live address")
+	}
+}
+
+// A relay that never had the gateway has none of its tables. An invite from
+// before the recording is redeemed in it all the same.
+func TestRecordingReplaysWithoutTheGateway(t *testing.T) {
+	skipOnWindows(t, skipRelayHost)
+	t.Setenv("TINCAN_CONFIG", filepath.Join(t.TempDir(), "config.json"))
+	oldNet, oldGateway, oldRecorder := openRelayNet, openGatewayNet, openRecorder
+	t.Cleanup(func() { openRelayNet, openGatewayNet, openRecorder = oldNet, oldGateway, oldRecorder })
+	dir, ctx := relayStateDir(t), t.Context()
+	past := startRelayWith(t, dir, func(context.Context, relayFlags) relay.Recorder { return relay.Recorder{} }, "--admin", "laptop")
+	code, err := past.as("laptop", "").Invite(ctx, "alpha")
+	past.must(err)
+	past.stop()
+	var rec *relay.Recording
+	now := startRelayWith(t, dir, func(ctx context.Context, f relayFlags) relay.Recorder {
+		r := oldRecorder(ctx, f)
+		rec, _ = r.Tap.(*relay.Recording)
+		return r
+	}, "--admin", "laptop")
+	_, err = now.as("server", "alpha").Join(ctx, code)
+	now.must(err)
+	now.stop()
+	got, problems := replay(t, rec.Dir())
+	for _, p := range problems {
+		t.Error(p)
+	}
+	if got.requests < 2 {
+		t.Errorf("replayed %d requests", got.requests)
 	}
 }
 

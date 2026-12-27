@@ -3,9 +3,10 @@
 package cli
 
 import (
-	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/sha256"
 	"database/sql"
@@ -16,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
@@ -33,10 +35,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/mvanhorn/agent-tincan/internal/client"
 	"github.com/mvanhorn/agent-tincan/internal/identity"
 	"github.com/mvanhorn/agent-tincan/internal/relay"
 	"github.com/mvanhorn/agent-tincan/internal/store"
 	"github.com/mvanhorn/agent-tincan/internal/wake"
+	"github.com/mvanhorn/agent-tincan/internal/webhooksign"
 )
 
 // This file replays a recording into a relay in this process, from what
@@ -79,6 +83,7 @@ type line struct {
 	Detail   string            `json:"detail"`
 	Got      http.Header       `json:"answer_headers"`
 	Answer   json.RawMessage   `json:"answer"`
+	Hidden   int               `json:"hidden"`
 	used     bool
 	answered *replayBody
 	tailnet  tailnetAnswer
@@ -96,6 +101,7 @@ type replayBody struct {
 	Base64 string     `json:"base64"`
 	Opaque *struct {
 		Bytes  int64  `json:"bytes"`
+		Type   string `json:"type"`
 		SHA256 string `json:"sha256"`
 	} `json:"opaque"`
 }
@@ -129,18 +135,18 @@ type tailnetAnswer struct {
 	Error  string       `json:"error"`
 }
 
+// readRecording reads the lines of a recording. One that was cut off by a
+// crash can end in the middle of a line, which is left out.
 func readRecording(dir string) ([]*line, error) {
-	f, err := os.Open(filepath.Join(dir, "recording.jsonl"))
+	raw, err := os.ReadFile(filepath.Join(dir, "recording.jsonl"))
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	whole := bytes.LastIndexByte(raw, '\n') + 1
 	var out []*line
-	sc := bufio.NewScanner(f)
-	sc.Buffer(nil, 64<<20)
-	for sc.Scan() {
+	for one := range bytes.Lines(raw[:whole]) {
 		l := &line{}
-		if err := json.Unmarshal(sc.Bytes(), l); err != nil {
+		if err := json.Unmarshal(one, l); err != nil {
 			return nil, fmt.Errorf("line %d: %w", len(out)+1, err)
 		}
 		switch l.Type {
@@ -159,7 +165,7 @@ func readRecording(dir string) ([]*line, error) {
 	if len(out) == 0 || out[0].Type != "recording" {
 		return nil, errors.New("not a recording")
 	}
-	return out, sc.Err()
+	return out, nil
 }
 
 // standInAddress reports whether raw is an address that reaches nothing.
@@ -247,11 +253,13 @@ type replayed struct {
 	requests int
 	// surfaces, sent and timed are what was replayed, once for each time.
 	surfaces, sent, timed []string
+	// unsure are differences near the end of a recording that was cut off.
+	unsure []string
 }
 
 // replay runs a relay through the recording in dir. It returns what was
-// different.
-func replay(t *testing.T, dir string) (replayed, []string) {
+// different. Each change is made to the replay before it starts.
+func replay(t *testing.T, dir string, changes ...func(*replayer)) (replayed, []string) {
 	t.Helper()
 	state := relayStateDir(t)
 	copyPrivate(t, filepath.Join(dir, "state"), state)
@@ -263,8 +271,17 @@ func replay(t *testing.T, dir string) (replayed, []string) {
 		t.Fatal(err)
 	}
 	p := &replayer{t: t, state: state, ids: newIDMap(), handlers: map[string]http.Handler{}, answers: map[int]tailnetAnswer{}, timed: map[string][]time.Time{}}
+	var last time.Time
+	whole := false
 	for _, l := range lines {
+		for _, at := range []time.Time{l.At, l.End} {
+			if at.After(last) {
+				last = at
+			}
+		}
 		switch l.Type {
+		case "end":
+			whole = l.Reason == "stopped"
 		case "secret":
 			if l.Stored != "" {
 				p.rebind(l)
@@ -290,16 +307,27 @@ func replay(t *testing.T, dir string) (replayed, []string) {
 	slices.SortFunc(p.requests, func(a, b *line) int { return a.N - b.N })
 	slices.SortStableFunc(p.sends, func(a, b *line) int { return a.At.Compare(b.At) })
 	p.start = lines[0]
-	if p.serving == nil || p.stopping.IsZero() {
-		t.Fatal("the recording is not complete")
+	if p.serving == nil {
+		t.Fatal("the recording ends before the relay served anything")
+	}
+	if p.stopping.IsZero() {
+		p.stopping = last
+	}
+	if !whole {
+		p.unsure = p.firstMissing()
+		t.Logf("the recording was cut off at %s; the replay is sure of what happened before %s", last, p.unsure)
 	}
 	p.knownTags()
+	p.knownKeys()
+	for _, change := range changes {
+		change(p)
+	}
 
 	oldNet, oldGateway, oldAdmin, oldRecorder := openRelayNet, openGatewayNet, listenAdmin, openRecorder
 	defer func() {
 		openRelayNet, openGatewayNet, listenAdmin, openRecorder = oldNet, oldGateway, oldAdmin, oldRecorder
 	}()
-	openRecorder = func(relayFlags) relay.Recorder { return relay.Recorder{Tap: p} }
+	openRecorder = func(context.Context, relayFlags) relay.Recorder { return relay.Recorder{Tap: p} }
 	openRelayNet = func(context.Context, relayFlags, string) (net.Listener, relayResolver, func(), error) {
 		ln := newIdleListener()
 		return ln, replayTailnet{p}, func() { ln.Close() }, nil
@@ -315,7 +343,7 @@ func replay(t *testing.T, dir string) (replayed, []string) {
 	signal.Notify(sig, syscall.SIGHUP)
 	signal.Stop(sig)
 	synctest.Test(t, func(t *testing.T) { p.run() })
-	out := replayed{dir: state, ids: p.ids, timed: p.done}
+	out := replayed{dir: state, ids: p.ids, timed: p.done, unsure: p.maybe}
 	for _, l := range p.requests {
 		if l.used {
 			out.requests++
@@ -325,7 +353,7 @@ func replay(t *testing.T, dir string) (replayed, []string) {
 	for _, s := range p.sends {
 		if s.used {
 			out.sent = append(out.sent, s.Kind)
-		} else {
+		} else if p.sureOf(s.At.Add(longestSend)) {
 			p.problem("the replay never made the %s request %s %s of %s", s.Kind, s.Method, s.URL, s.At)
 		}
 	}
@@ -350,13 +378,47 @@ type replayer struct {
 	timed    map[string][]time.Time
 	done     []string
 	ids      *idMap
+	running  bool // on the recording's clock
 	problems []string
+	// keys are the stand-ins for signing keys, by the address they sign for.
+	keys map[string]signingKeys
+	// alter and alterAnswer change the headers of each send and each answer
+	// before they are looked at.
+	alter, alterAnswer func(http.Header)
+	// unsure is when the first request came that a cut-off recording lost,
+	// and maybe the differences since then. It is zero for a whole one.
+	unsure time.Time
+	maybe  []string
 }
+
+// longestSend is how long the relay waits for any one of its sends. A
+// cut-off recording lacks those that had not ended.
+const longestSend = time.Minute
+
+func (p *replayer) sureOf(at time.Time) bool { return p.unsure.IsZero() || at.Before(p.unsure) }
 
 func (p *replayer) problem(format string, args ...any) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.problems = append(p.problems, fmt.Sprintf(format, args...))
+	if text := fmt.Sprintf(format, args...); p.sureOf(time.Now()) || !p.running {
+		p.problems = append(p.problems, text)
+	} else {
+		p.maybe = append(p.maybe, text)
+	}
+}
+
+// firstMissing is when the first request that is not in the recording may
+// have come: requests are numbered as they arrive and written as they end,
+// so one that was still open leaves a gap or was the newest.
+func (p *replayer) firstMissing() time.Time {
+	at := p.start.At
+	for i, l := range p.requests {
+		if l.N != i+1 {
+			break
+		}
+		at = l.At
+	}
+	return at
 }
 
 func (p *replayer) address(surface string) string {
@@ -380,15 +442,28 @@ func (p *replayer) rebind(l *line) {
 	pepper, _ := os.ReadFile(filepath.Join(p.state, "invite-pepper"))
 	mac := hmac.New(sha256.New, pepper)
 	mac.Write([]byte(strings.ToUpper(l.StandIn)))
-	for _, q := range []struct{ sql, to string }{
-		{`UPDATE gw_tokens SET hash = ? WHERE hash = ?`, hash(l.StandIn)},
-		{`UPDATE gw_codes SET hash = ? WHERE hash = ? AND kind = 'login'`, hash(strings.ToUpper(l.StandIn))},
-		{`UPDATE gw_codes SET hash = ? WHERE hash = ? AND kind != 'login'`, hash(l.StandIn)},
-		{`UPDATE invites SET code = ? WHERE code = ?`, hex.EncodeToString(mac.Sum(nil))},
+	changed := int64(0)
+	for _, q := range []struct{ table, sql, to string }{
+		{"gw_tokens", `UPDATE gw_tokens SET hash = ? WHERE hash = ?`, hash(l.StandIn)},
+		{"gw_codes", `UPDATE gw_codes SET hash = ? WHERE hash = ? AND kind = 'login'`, hash(strings.ToUpper(l.StandIn))},
+		{"gw_codes", `UPDATE gw_codes SET hash = ? WHERE hash = ? AND kind != 'login'`, hash(l.StandIn)},
+		{"invites", `UPDATE invites SET code = ? WHERE code = ?`, hex.EncodeToString(mac.Sum(nil))},
 	} {
-		if _, err := db.Exec(q.sql, q.to, l.Stored); err != nil {
+		// A relay that never had the gateway has none of its tables.
+		if have, err := column(db, `SELECT name FROM sqlite_master WHERE name = '`+q.table+`'`); err != nil {
+			p.t.Fatal(err)
+		} else if len(have) == 0 {
+			continue
+		}
+		res, err := db.Exec(q.sql, q.to, l.Stored)
+		if err != nil {
 			p.t.Fatal(err)
 		}
+		n, _ := res.RowsAffected()
+		changed += n
+	}
+	if changed != 1 {
+		p.problem("%s stands for %d rows of the state copy", l.StandIn, changed)
 	}
 }
 
@@ -417,6 +492,159 @@ func (p *replayer) knownTags() {
 	}
 }
 
+// signingKeys are the keys one address is signed for with.
+type signingKeys struct{ standard, hmac []string }
+
+func (p *replayer) addKeys(address string, k signingKeys) {
+	have := p.keys[address]
+	p.keys[address] = signingKeys{append(have.standard, k.standard...), append(have.hmac, k.hmac...)}
+}
+
+// knownKeys collects the signing keys of the state copy and those the
+// recorded requests bring.
+func (p *replayer) knownKeys() {
+	p.keys = map[string]signingKeys{}
+	cfg, err := wake.LoadConfig(filepath.Join(p.state, "wake.json"))
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	agents := map[string]signingKeys{}
+	for name, t := range cfg {
+		for i, part := range append([]wake.Target{t}, t.Fallback...) {
+			k := signingKeys{[]string{part.SigningSecret}, []string{part.HMACSecret}}
+			p.addKeys(part.URL, k)
+			if i == 0 {
+				agents[name] = k
+			}
+		}
+	}
+	db, err := sql.Open("sqlite", filepath.Join(p.state, "relay.db"))
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	defer db.Close()
+	subs, err := column(db, `SELECT callback_url || char(10) || signing_secret FROM gw_event_subscriptions`)
+	if err != nil && !strings.Contains(err.Error(), "no such table") {
+		p.t.Fatal(err)
+	}
+	for _, s := range subs {
+		address, key, _ := strings.Cut(s, "\n")
+		p.addKeys(address, signingKeys{standard: []string{key}})
+	}
+	var walk func(v any)
+	walk = func(v any) {
+		switch v := v.(type) {
+		case []any:
+			for _, x := range v {
+				walk(x)
+			}
+		case map[string]any:
+			for _, x := range v {
+				walk(x)
+			}
+			for _, name := range []string{"callbackUrl", "callback_url", "url"} {
+				if address, ok := v[name].(string); ok {
+					key, _ := v["secret"].(string)
+					p.addKeys(address, signingKeys{standard: []string{key}})
+				}
+			}
+		}
+	}
+	for _, l := range p.requests {
+		if l.Body == nil || l.Body.JSON == nil {
+			continue
+		}
+		var body any
+		_ = json.Unmarshal(l.Body.JSON, &body)
+		agent, ok := strings.CutPrefix(l.Path, "/v1/admin/wake-config/")
+		if !ok {
+			walk(body)
+			continue
+		}
+		// Keys that are not named again stay.
+		in, _ := body.(map[string]any)
+		k := agents[agent]
+		if v, ok := in["signing_secret"].(string); ok {
+			k.standard = []string{v}
+		}
+		if v, ok := in["hmac_secret"].(string); ok {
+			k.hmac = []string{v}
+		}
+		agents[agent] = k
+		if address, ok := in["webhook"].(string); ok {
+			p.addKeys(address, k)
+		}
+	}
+}
+
+// checkSignature verifies the signature header name of a send the way its
+// receiver would, with the keys that stand in for the real ones.
+func (p *replayer) checkSignature(name string, req *http.Request, body []byte) error {
+	value := req.Header.Get(name)
+	if name == "Authorization" {
+		return p.checkVAPID(value, req.URL)
+	}
+	// What follows a redirect has the signature of the first request.
+	first := req
+	for first.Response != nil {
+		first = first.Response.Request
+	}
+	keys := p.keys[first.URL.String()]
+	for _, key := range keys.standard {
+		ts, err := strconv.ParseInt(req.Header.Get("Webhook-Timestamp"), 10, 64)
+		if name == "Webhook-Signature" && key != "" && err == nil && webhooksign.Verify(key, req.Header.Get("Webhook-Id"), ts, body, value) {
+			return nil
+		}
+	}
+	for _, key := range keys.hmac {
+		mac := hmac.New(sha256.New, []byte(key))
+		mac.Write(body)
+		if name == "X-Hub-Signature-256" && key != "" && value == "sha256="+hex.EncodeToString(mac.Sum(nil)) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s %q was not made with a key of %s", name, value, first.URL)
+}
+
+// checkVAPID verifies a push request's token (RFC 8292) against the relay's
+// own push key.
+func (p *replayer) checkVAPID(value string, to *url.URL) error {
+	raw, err := os.ReadFile(filepath.Join(p.state, relay.PushKeyFile))
+	if err != nil {
+		return err
+	}
+	key, err := ecdsa.ParseRawPrivateKey(elliptic.P256(), raw)
+	if err != nil {
+		return err
+	}
+	public, _ := key.PublicKey.Bytes()
+	token, given, _ := strings.Cut(strings.TrimPrefix(value, "vapid t="), ", k=")
+	if given != base64.RawURLEncoding.EncodeToString(public) {
+		return fmt.Errorf("signed for another push key: %q", value)
+	}
+	i := strings.LastIndex(token, ".")
+	if i < 0 {
+		return fmt.Errorf("no push token in %q", value)
+	}
+	sig, err := base64.RawURLEncoding.Strict().DecodeString(token[i+1:])
+	sum := sha256.Sum256([]byte(token[:i]))
+	if err != nil || len(sig) != 64 || !ecdsa.Verify(&key.PublicKey, sum[:], new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:])) {
+		return fmt.Errorf("the push token's signature is wrong: %q", token)
+	}
+	_, claims, _ := strings.Cut(token[:i], ".")
+	var c struct {
+		Aud string
+		Exp int64
+	}
+	if raw, err = base64.RawURLEncoding.DecodeString(claims); err == nil {
+		err = json.Unmarshal(raw, &c)
+	}
+	if left := time.Until(time.Unix(c.Exp, 0)); err != nil || c.Aud != to.Scheme+"://"+to.Host || left <= 0 || left > 24*time.Hour {
+		return fmt.Errorf("the push token's claims are wrong: %s", raw)
+	}
+	return nil
+}
+
 var tagRE = regexp.MustCompile(`\[tincan ([A-Za-z0-9_-]+)\.(tincan-test-email-tag-[0-9]+)\]`)
 
 // fill puts the replay's own ids and codes where the recording's were.
@@ -435,6 +663,8 @@ func (p *replayer) fill(s string) string {
 // own, and stops it when the recorded one stopped.
 func (p *replayer) run() {
 	time.Sleep(time.Until(p.start.At))
+	p.running = true
+	defer func() { p.running = false }()
 	args := []string{"--state-dir", p.state}
 	for name, v := range p.start.Flags {
 		args = append(args, "--"+name+"="+v)
@@ -587,8 +817,19 @@ func (l *idleListener) Close() error              { l.once.Do(func() { close(l.d
 func (l *idleListener) Addr() net.Addr            { return &net.TCPAddr{} }
 
 // Client answers each request of the relay as it was answered when recorded.
-func (p *replayer) Client(kind string, _ *http.Client) *http.Client {
-	return &http.Client{Transport: replayTransport{p, kind}}
+// It keeps c's timeout and what c does with a redirect.
+func (p *replayer) Client(kind string, c *http.Client) *http.Client {
+	return withTransport(c, replayTransport{p, kind})
+}
+
+// withTransport is c, or the relay's usual client, sending through rt.
+func withTransport(c *http.Client, rt http.RoundTripper) *http.Client {
+	if c == nil {
+		c = client.New(client.APIClient)
+	}
+	out := *c
+	out.Transport = rt
+	return &out
 }
 
 type replayTransport struct {
@@ -618,6 +859,10 @@ func (rt replayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 	p.mu.Unlock()
+	if s == nil && !p.sureOf(time.Now().Add(longestSend)) {
+		<-req.Context().Done() // it had not ended when the recording did
+		return nil, req.Context().Err()
+	}
 	if s == nil {
 		p.problem("the replay made a %s request the recording does not have: %s %s %s", kind, req.Method, req.URL, body)
 		return nil, errors.New("not in the recording")
@@ -626,22 +871,44 @@ func (rt replayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	p.note(what, p.ids.times(s.At, time.Now().UTC()))
 	u, _ := url.Parse(s.URL)
 	p.note(what+" query", p.ids.fields(u.Query(), req.URL.Query()))
-	p.note(what+" headers", p.ids.headers(s.Headers, req.Header))
-	p.note(what+" body", p.ids.body(s.Body, req.Header.Get("Content-Type"), body))
-	select {
-	case <-time.After(s.End.Sub(s.At)):
-	case <-req.Context().Done():
-		return nil, req.Context().Err()
+	if p.alter != nil {
+		p.alter(req.Header)
 	}
-	switch s.Error {
-	case "":
-	case "canceled":
-		<-req.Context().Done()
-		return nil, req.Context().Err()
-	case "timeout":
-		return nil, replayTimeout{}
-	default:
-		return nil, errors.New(p.fill(s.Detail))
+	p.note(what+" headers", p.ids.headers(s.Headers, req.Header, s.Hidden))
+	for name, vs := range s.Headers {
+		if strings.Contains(vs[0], "tincan-test-signature") {
+			if err := p.checkSignature(name, req, body); err != nil {
+				p.problem("%s: %v", what, err)
+			}
+		}
+	}
+	p.note(what+" body", p.ids.body(s.Body, body))
+	// The recording says when the send was over, not when its headers came.
+	// An answer that broke off gives them first and then fails.
+	failure := func() error {
+		switch s.Error {
+		case "":
+			return nil
+		case "canceled":
+			<-req.Context().Done()
+			return req.Context().Err()
+		case "timeout":
+			return replayTimeout{}
+		}
+		return errors.New(p.fill(s.Detail))
+	}
+	wait := func() error {
+		select {
+		case <-time.After(s.End.Sub(s.At)):
+			return failure()
+		case <-req.Context().Done():
+			return req.Context().Err()
+		}
+	}
+	if s.Status == 0 || s.Error == "" {
+		if err := wait(); err != nil {
+			return nil, err
+		}
 	}
 	resp := &http.Response{StatusCode: s.Status, Status: fmt.Sprintf("%d %s", s.Status, http.StatusText(s.Status)), Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{}, Request: req}
 	for k, vs := range s.Got {
@@ -650,9 +917,22 @@ func (rt replayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 	raw := p.bytes(s.answered)
+	// A receiver that repeated the signature repeats the replay's.
+	for _, name := range []string{"Webhook-Signature", "X-Hub-Signature-256"} {
+		if _, sig, ok := strings.Cut(strings.Replace(req.Header.Get(name), "sha256=", "v1,", 1), ","); ok {
+			raw = bytes.ReplaceAll(raw, []byte("tincan-test-signature"), []byte(sig))
+		}
+	}
 	resp.Body, resp.ContentLength = io.NopCloser(bytes.NewReader(raw)), int64(len(raw))
+	if s.Error != "" {
+		resp.Body, resp.ContentLength = io.NopCloser(io.MultiReader(bytes.NewReader(raw), readerFunc(func([]byte) (int, error) { return 0, wait() }))), -1
+	}
 	return resp, nil
 }
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(b []byte) (int, error) { return f(b) }
 
 func (p *replayer) note(what string, diffs []string) {
 	for _, d := range diffs {
@@ -747,23 +1027,27 @@ func (p *replayer) request(l *line) {
 		return
 	}
 	w.WriteHeader(http.StatusOK)
+	if p.alterAnswer != nil {
+		p.alterAnswer(w.sent)
+	}
 	what := fmt.Sprintf("request %d, %s %s", l.N, l.Method, l.Path)
 	p.note(what, p.ids.times(l.End, time.Now().UTC()))
 	if w.status != l.Status {
 		p.problem("%s: status %d, recorded %d: %s", what, w.status, l.Status, w.body.Bytes())
 		return
 	}
-	p.note(what+" answer headers", p.ids.headers(l.Got, w.sent))
-	p.note(what+" answer", p.ids.body(l.answered, w.sent.Get("Content-Type"), w.body.Bytes()))
+	p.note(what+" answer headers", p.ids.headers(l.Got, w.sent, l.Hidden))
+	p.note(what+" answer", p.ids.body(l.answered, w.body.Bytes()))
 }
 
 // idMap lines up what the recorded relay made up with what the replay did.
 type idMap struct {
 	mu       sync.Mutex
 	got, rec map[string]string
-	slack    time.Duration
-	filler   *strings.Replacer
-	trying   bool
+	// trial has the pairs of a comparison that is only tried.
+	trial  *idMap
+	slack  time.Duration
+	filler *strings.Replacer
 }
 
 // replaySlack is how far apart two times may be: a recorded relay takes
@@ -792,26 +1076,46 @@ func (m *idMap) fill(s string) string {
 	return m.filler.Replace(s)
 }
 
-// bind pairs a recorded id with the replay's, once and for good.
-func (m *idMap) bind(rec, got string) bool {
+// known reports whether rec and got are a pair, and whether either is part
+// of one.
+func (m *idMap) known(rec, got string) (pair, either bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	g, ok := m.got[rec]
 	r, back := m.rec[got]
-	if ok || back {
-		return ok && back && g == got && r == rec
+	if m.trial != nil && !ok && !back {
+		return m.trial.known(rec, got)
 	}
-	if !m.trying {
-		m.got[rec], m.rec[got], m.filler = got, rec, nil
+	return ok && back && g == got && r == rec, ok || back
+}
+
+// bind pairs a recorded id with the replay's, once and for good.
+func (m *idMap) bind(rec, got string) bool {
+	if pair, either := m.known(rec, got); either {
+		return pair
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	to := m
+	if m.trial != nil {
+		to = m.trial
+	}
+	to.got[rec], to.rec[got], to.filler = got, rec, nil
 	return true
 }
 
-// try compares without pairing any ids.
+// try compares without keeping the pairs.
 func (m *idMap) try(rec, got any) []string {
-	m.trying = true
-	defer func() { m.trying = false }()
-	return m.value("", rec, got)
+	m.trial = newIDMap()
+	defer func() { m.trial = nil }()
+	return m.compare("", rec, got)
+}
+
+// compare lists the differences of two values. An id can be in a text
+// before it is in its own field, so the pairs are made first.
+func (m *idMap) compare(name string, rec, got any) []string {
+	m.value(name, rec, got)
+	return m.value(name, rec, got)
 }
 
 func (m *idMap) times(rec, got time.Time) []string {
@@ -821,15 +1125,66 @@ func (m *idMap) times(rec, got time.Time) []string {
 	return nil
 }
 
+// The relay makes up a value only in fields with these names, and each has
+// one of these shapes. Everything else must be the same in both.
 var (
-	partRE = regexp.MustCompile(`\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)|[A-Za-z0-9_-]+|[^A-Za-z0-9_-]+`)
-	ageRE  = regexp.MustCompile(`^(\d+)(ms|s|m)?$`)
-	digit  = regexp.MustCompile(`[0-9]`)
+	idField = regexp.MustCompile(`(?i)(^|_)ids?$|[a-z]Id$|^(current|missed|next|previous|result)_request$|^(idempotency_key|group)$`)
+	ids     = []*regexp.Regexp{
+		regexp.MustCompile(`^[0-9a-f]{20}$`),              // requests, attachments, subscriptions
+		regexp.MustCompile(`^evt_[0-9a-f]{32}$`),          // gateway events
+		regexp.MustCompile(`^sub_[0-9a-f]{32}$`),          // event subscriptions
+		regexp.MustCompile(`^tincan-[A-Za-z0-9_-]{16}$`),  // gateway clients
+		regexp.MustCompile(`^agent-tincan-[0-9a-f]{24}$`), // wakes
+		regexp.MustCompile(`^(group-)?[A-Z2-7]{26}$`),     // idempotency keys and groups
+	}
+	hashField = regexp.MustCompile(`^(hash|prev_hash|send_hash|code)$`)
+	hashes    = []*regexp.Regexp{regexp.MustCompile(`^[0-9a-f]{64}$`)}
+	// A secret the relay made has a stand-in of its kind in the recording.
+	secretField = regexp.MustCompile(`^(code|access_token|refresh_token|relay_key|challenge|(\w+_)?nonce)$`)
+	standInRE   = regexp.MustCompile(`^tincan-test-([a-z-]+)-\d+$`)
+	secretKinds = map[string]*regexp.Regexp{
+		"join-code": regexp.MustCompile(`^([A-Z0-9]{4}-[A-Z0-9]{4}|[A-Z0-9]{3}-[A-Z0-9]{3})$`),
+		"auth-code": regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`),
+		"token":     regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`),
+		"nonce":     regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`),
+		"challenge": regexp.MustCompile(`^[A-Za-z0-9_-]{32}$`),
+		"relay-key": regexp.MustCompile(`^[0-9a-f]{64}$`),
+	}
+	// Inside a text the relay makes up the marks around quoted words, the id
+	// it says to ask for, and the tag of an email.
+	places = []struct{ before, shape *regexp.Regexp }{
+		{regexp.MustCompile(`<<<(END )?(GUEST|REPLY|TASK) $`), regexp.MustCompile(`^([0-9a-f]{16}|[A-Z2-7]{16})$`)},
+		{regexp.MustCompile(`\bRequest id $`), ids[0]},
+		{regexp.MustCompile(`\[tincan [A-Za-z0-9_-]+\.$`), regexp.MustCompile(`^(tincan-test-email-tag-\d+|[A-Za-z0-9_-]{16,})$`)},
+	}
+
+	// The clocks differ a little in fields that hold a time, and where a
+	// text says how long ago something was.
+	timeField = regexp.MustCompile(`(?i)(^|_)(at|since|until|expires|timestamp)$|[a-z]At$|^last_(active|poll|post|request)$|^next_poll$`)
+	timePlace = regexp.MustCompile(`^first poll since the wake at $`)
+	unixTime  = regexp.MustCompile(`^\d{10}$`)
+	partRE    = regexp.MustCompile(`\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)|[A-Za-z0-9_-]+|[^A-Za-z0-9_-]+`)
 )
 
-// text compares two strings part by part.
-func (m *idMap) text(rec, got string) []string {
+// made reports whether the relay made up rec, the whole value of a field,
+// and got can be what the replay made up for it.
+func made(name, rec, got string) bool {
+	name = strings.ReplaceAll(name, "-", "_")
+	both := func(shapes []*regexp.Regexp) bool {
+		return slices.ContainsFunc(shapes, func(re *regexp.Regexp) bool { return re.MatchString(rec) && re.MatchString(got) })
+	}
+	if k := standInRE.FindStringSubmatch(rec); k != nil && secretField.MatchString(name) {
+		return secretKinds[k[1]] != nil && secretKinds[k[1]].MatchString(got)
+	}
+	return idField.MatchString(name) && both(ids) || hashField.MatchString(name) && both(hashes)
+}
+
+// text compares two strings, the value of the field name or a part of it.
+func (m *idMap) text(name, rec, got string) []string {
 	if rec == got {
+		return nil
+	}
+	if made(name, rec, got) && m.bind(rec, got) {
 		return nil
 	}
 	differ := []string{fmt.Sprintf("%.300q, recorded %.300q", got, rec)}
@@ -837,41 +1192,45 @@ func (m *idMap) text(rec, got string) []string {
 	if len(a) != len(b) {
 		return differ
 	}
+	timed := timeField.MatchString(strings.ReplaceAll(name, "-", "_"))
+	before := ""
 	for i := range a {
-		if a[i] == b[i] {
-			continue
-		}
-		at, err1 := time.Parse(time.RFC3339Nano, a[i])
-		bt, err2 := time.Parse(time.RFC3339Nano, b[i])
-		if err1 == nil && err2 == nil {
-			if m.times(at, bt) != nil {
-				return differ
-			}
-			continue
-		}
-		x, y := ageRE.FindStringSubmatch(a[i]), ageRE.FindStringSubmatch(b[i])
-		if x != nil && y != nil && (x[2] != "" || len(x[1]) >= 10) {
-			n, _ := strconv.ParseFloat(x[1], 64)
-			k, _ := strconv.ParseFloat(y[1], 64)
-			unit := time.Second
-			if x[2] == "ms" || len(x[1]) >= 13 {
-				unit = time.Millisecond
-			}
-			if x[2] != y[2] || math.Abs(n-k) > float64(m.slack/unit) {
-				return differ
-			}
-			continue
-		}
-		made := strings.HasPrefix(a[i], "tincan-test-") || len(a[i]) >= 16 || len(a[i]) >= 8 && digit.MatchString(a[i])
-		if !made || !m.bind(a[i], b[i]) {
+		if a[i] != b[i] && !m.part(a, b, i, before, timed) {
 			return differ
 		}
+		before += a[i]
 	}
 	return nil
 }
 
+// part reports whether the parts a[i] and b[i] of two texts mean the same.
+func (m *idMap) part(a, b []string, i int, before string, timed bool) bool {
+	if pair, either := m.known(a[i], b[i]); either {
+		return pair
+	}
+	for _, p := range places {
+		if p.before.MatchString(before) && p.shape.MatchString(a[i]) && p.shape.MatchString(b[i]) {
+			return m.bind(a[i], b[i])
+		}
+	}
+	at, err1 := time.Parse(time.RFC3339Nano, a[i])
+	bt, err2 := time.Parse(time.RFC3339Nano, b[i])
+	if err1 == nil && err2 == nil {
+		return (timed && len(a) == 1 || timePlace.MatchString(before)) && m.times(at, bt) == nil
+	}
+	if timed && len(a) == 1 && unixTime.MatchString(a[i]) && unixTime.MatchString(b[i]) {
+		x, _ := strconv.ParseInt(a[i], 10, 64)
+		y, _ := strconv.ParseInt(b[i], 10, 64)
+		return m.times(time.Unix(x, 0), time.Unix(y, 0)) == nil
+	}
+	x, err1 := time.ParseDuration(a[i])
+	y, err2 := time.ParseDuration(b[i])
+	ago := i+1 < len(a) && strings.HasPrefix(strings.Join(a[i+1:min(i+4, len(a))], ""), " ago")
+	return err1 == nil && err2 == nil && (ago || strings.HasSuffix(before, "median=")) && (x-y).Abs() <= m.slack
+}
+
 // elapsed are the number fields that say how long something took or lasts.
-var elapsed = regexp.MustCompile(`(?i)(seconds|_ms|ms|_for|age|uptime|expires_in)$`)
+var elapsed = regexp.MustCompile(`(?i)(age|uptime|^for)_seconds$|^busy_for$|^(median_reply|probe)_ms$|^nextPollMs$|^expires_in$`)
 
 func (m *idMap) value(name string, rec, got any) []string {
 	at := func(ds []string) []string {
@@ -890,22 +1249,18 @@ func (m *idMap) value(name string, rec, got any) []string {
 		if (strings.HasPrefix(r, "{") || strings.HasPrefix(r, "[")) && json.Unmarshal([]byte(r), &rj) == nil && json.Unmarshal([]byte(g), &gj) == nil {
 			return m.value(name, rj, gj)
 		}
-		return at(m.text(r, g))
+		return at(m.text(name, r, g))
 	case float64:
 		g, ok := got.(float64)
 		if !ok {
 			break
 		}
 		slack := 0.0
-		switch {
-		case r > 1e12:
-			slack = float64(m.slack / time.Millisecond)
-		case r > 1e9:
+		if span := elapsed.MatchString(name); span || timeField.MatchString(name) {
 			slack = m.slack.Seconds()
-		case strings.HasSuffix(strings.ToLower(name), "ms"):
-			slack = float64(m.slack / time.Millisecond)
-		case elapsed.MatchString(name):
-			slack = m.slack.Seconds()
+			if r > 1e12 || span && strings.HasSuffix(strings.ToLower(name), "ms") {
+				slack = float64(m.slack / time.Millisecond)
+			}
 		}
 		if math.Abs(r-g) <= slack {
 			return nil
@@ -970,18 +1325,26 @@ func (m *idMap) fields(rec, got url.Values) []string {
 	}
 	for k, vs := range rec {
 		if !strings.HasPrefix(k, "tincan_unlisted_") {
-			out = append(out, m.text(strings.Join(vs, "\n"), strings.Join(got[k], "\n"))...)
+			out = append(out, m.text(k, strings.Join(vs, "\n"), strings.Join(got[k], "\n"))...)
 		}
 	}
 	return out
 }
 
-func (m *idMap) headers(rec, got http.Header) []string {
+// headers compares two sets of headers. hidden is how many fields the
+// recorded line left out.
+func (m *idMap) headers(rec, got http.Header, hidden int) []string {
 	var out []string
+	for k, vs := range got {
+		written, counted := relay.HeaderRecorded(k)
+		if rec[k] == nil && (written || counted && hidden == 0) {
+			out = append(out, fmt.Sprintf("%s: %q, not recorded", k, vs))
+		}
+	}
 	for k, vs := range rec {
 		r, g := strings.Join(vs, "\n"), strings.Join(got.Values(k), "\n")
-		if k == "Host" || k == "Last-Modified" || k == "User-Agent" || strings.Contains(r, "tincan-test-signature") && g != "" {
-			continue // net/http's own, or made from a secret
+		if k == "Host" || k == "Last-Modified" || k == "User-Agent" && g == "" || strings.Contains(r, "tincan-test-signature") && g != "" {
+			continue // net/http's own, or a signature, which is checked by itself
 		}
 		if k == "Location" {
 			ru, _ := url.Parse(r)
@@ -991,14 +1354,14 @@ func (m *idMap) headers(rec, got http.Header) []string {
 				continue
 			}
 		}
-		for _, d := range m.text(r, g) {
-			out = append(out, k+": "+d)
+		for _, d := range m.compare(k, r, g) {
+			out = append(out, d)
 		}
 	}
 	return out
 }
 
-func (m *idMap) body(rec *replayBody, contentType string, got []byte) []string {
+func (m *idMap) body(rec *replayBody, got []byte) []string {
 	if rec == nil {
 		if len(got) > 0 {
 			return []string{fmt.Sprintf("has a body, recorded none: %.200q", got)}
@@ -1011,7 +1374,7 @@ func (m *idMap) body(rec *replayBody, contentType string, got []byte) []string {
 			return []string{fmt.Sprintf("not JSON: %.200q", g)}
 		}
 		_ = json.Unmarshal(r, &rv)
-		return m.value("", rv, gv)
+		return m.compare("", rv, gv)
 	}
 	switch {
 	case rec.JSON != nil:
@@ -1032,11 +1395,13 @@ func (m *idMap) body(rec *replayBody, contentType string, got []byte) []string {
 		}
 		return out
 	case rec.Text != "":
-		return m.text(rec.Text, string(got))
+		return m.text("text", rec.Text, string(got))
 	case rec.Opaque != nil && rec.Opaque.SHA256 != "":
 		if h := sha256.Sum256(got); hex.EncodeToString(h[:]) != rec.Opaque.SHA256 {
 			return []string{"another file"}
 		}
+	case rec.Opaque != nil && rec.Opaque.Type != "text/html" && int64(len(got)) != rec.Opaque.Bytes: // a page has values with stand-ins of another length
+		return []string{fmt.Sprintf("%d bytes, recorded %d", len(got), rec.Opaque.Bytes)}
 	}
 	return nil
 }
@@ -1110,7 +1475,7 @@ func compareStates(t *testing.T, want, got string, ids *idMap, hosts *strings.Re
 					break
 				}
 			}
-			for _, d := range ids.value(table, a[i], b[i]) {
+			for _, d := range ids.compare(table, a[i], b[i]) {
 				out = append(out, fmt.Sprintf("table %s row %d: %s", table, i+1, d))
 			}
 			compared++

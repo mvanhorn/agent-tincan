@@ -5,6 +5,7 @@ package relay
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -22,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mvanhorn/agent-tincan/internal/client"
@@ -44,6 +46,21 @@ const (
 	recordReserveBytes = 5 << 30
 	// recordMaxAnswer is the longest answer kept in full.
 	recordMaxAnswer = 4 << 20
+	// recordMaxReceived is the longest answer to a send kept in full, the
+	// most any reader in the relay takes (wake's AgentMail client).
+	recordMaxReceived = 8 << 20
+	// recordMaxQueued is how many bytes may wait for the disk.
+	recordMaxQueued = 64 << 20
+	// recordJobBytes is added for each waiting line, for what is not its text.
+	recordJobBytes = 1 << 10
+	// recordCloseWait is how long a relay that is stopping waits for what is
+	// still queued.
+	recordCloseWait = 5 * time.Second
+	// recordEffort bounds the comparing done to find secrets in one message.
+	recordEffort = 1 << 30
+	// partialSuffix marks a recording whose state copy is not finished: it
+	// can hold secrets as they are.
+	partialSuffix = ".partial"
 )
 
 // Tap is what a recording build puts around the relay: the recorder, or in
@@ -149,29 +166,52 @@ type RecordOptions struct {
 	Reserve     int64
 	// FreeBytes reads the free disk space; nil means the disk's own.
 	FreeBytes func(dir string) (int64, error)
+	// Create opens the recording's file; nil means a new file on the disk.
+	Create func(path string) (io.WriteCloser, error)
+	// MaxQueued and CloseWait replace recordMaxQueued and recordCloseWait.
+	MaxQueued int64
+	CloseWait time.Duration
 }
 
-// Recording writes one recording. It never fails the relay: whatever goes
-// wrong ends the recording and is logged.
+// Recording writes one recording. It never fails or delays the relay: the
+// relay's own goroutines only hand over what they saw, and one goroutine
+// redacts it and writes it to the disk. Whatever goes wrong ends the
+// recording and is logged.
 type Recording struct {
-	dir     string
-	max     int64
-	reserve int64
-	free    func(string) (int64, error)
+	dir       string
+	max       int64
+	reserve   int64
+	free      func(string) (int64, error)
+	maxQueued int64
+	closeWait time.Duration
 
-	mu      sync.Mutex
-	f       *os.File
+	on atomic.Bool  // false once the recording takes nothing more
+	n  atomic.Int64 // requests so far
+
+	mu     sync.Mutex
+	queue  []job
+	queued int64         // bytes in queue and in the job being done
+	ready  chan struct{} // there may be a job
+	done   chan struct{} // the writer has ended
+
+	// The writer's own, and OpenRecording's before it starts.
+	f       io.WriteCloser
 	size    int64 // all recordings together
-	n       int64
 	secrets *secretBook
-	answers map[string]int // tailnet answers already written
+	answers map[[sha256.Size]byte]int // tailnet answers already written
+}
+
+// job is one thing to write, and how many bytes it holds until then.
+type job struct {
+	bytes int64
+	write func()
 }
 
 // OpenRecording copies the relay's state and starts a recording of what
 // follows. Call it when no relay is running on the state directory and
 // before its database is opened. On an error nothing is recorded and what
-// was copied is gone.
-func OpenRecording(o RecordOptions) (rec *Recording, err error) {
+// was copied is gone. When ctx ends the copy stops.
+func OpenRecording(ctx context.Context, o RecordOptions) (rec *Recording, err error) {
 	if o.MaxBytes == 0 {
 		o.MaxBytes = recordMaxBytes
 	}
@@ -181,8 +221,14 @@ func OpenRecording(o RecordOptions) (rec *Recording, err error) {
 	if o.FreeBytes == nil {
 		o.FreeBytes = freeDiskBytes
 	}
+	if o.Create == nil {
+		o.Create = func(path string) (io.WriteCloser, error) {
+			return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		}
+	}
 	all := filepath.Join(o.StateDir, RecordingsDir)
-	r := &Recording{max: o.MaxBytes, reserve: o.Reserve, free: o.FreeBytes, secrets: newSecretBook(), answers: map[string]int{}}
+	r := &Recording{max: o.MaxBytes, reserve: o.Reserve, free: o.FreeBytes, maxQueued: cmp.Or(o.MaxQueued, recordMaxQueued), closeWait: cmp.Or(o.CloseWait, recordCloseWait),
+		ready: make(chan struct{}, 1), done: make(chan struct{}), secrets: newSecretBook(), answers: map[[sha256.Size]byte]int{}}
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("recorder failed: %v", p)
@@ -207,6 +253,9 @@ func OpenRecording(o RecordOptions) (rec *Recording, err error) {
 	if err := os.Chmod(all, 0o700); err != nil {
 		return nil, err
 	}
+	if err := removePartial(all); err != nil {
+		return nil, err
+	}
 	if r.size, err = treeSize(all); err != nil {
 		return nil, err
 	}
@@ -223,17 +272,17 @@ func OpenRecording(o RecordOptions) (rec *Recording, err error) {
 		return nil, fmt.Errorf("the state copy needs %d bytes and must leave %d of the %d free", bytes, r.reserve, free)
 	}
 	dir := filepath.Join(all, time.Now().UTC().Format("20060102T150405.000000000Z"))
-	if err := os.Mkdir(dir, 0o700); err != nil {
+	r.dir = dir + partialSuffix
+	if err := os.Mkdir(r.dir, 0o700); err != nil {
 		return nil, err
 	}
-	r.dir = dir
-	if r.f, err = os.OpenFile(filepath.Join(dir, "recording.jsonl"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err != nil {
-		return nil, err
-	}
-	if err := r.copyState(o.StateDir, filepath.Join(dir, "state"), files); err != nil {
+	if err := r.copyState(ctx, o.StateDir, filepath.Join(r.dir, "state"), files); err != nil {
 		return nil, fmt.Errorf("state copy: %w", err)
 	}
-	copied, err := treeSize(filepath.Join(dir, "state"))
+	if r.f, err = o.Create(filepath.Join(r.dir, "recording.jsonl")); err != nil {
+		return nil, err
+	}
+	copied, err := treeSize(filepath.Join(r.dir, "state"))
 	if err != nil {
 		return nil, err
 	}
@@ -246,14 +295,27 @@ func OpenRecording(o RecordOptions) (rec *Recording, err error) {
 		Flags       map[string]string `json:"flags"`
 		HiddenFlags []string          `json:"hidden_flags,omitempty"`
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.write(start{"recording", RecordFormat, o.Version, now(), o.Flags, o.HiddenFlags})
 	r.flushSecrets()
 	if r.f == nil {
 		return nil, errors.New("could not write the first line")
 	}
+	if err := os.Rename(r.dir, dir); err != nil {
+		return nil, err
+	}
+	r.dir = dir
+	r.on.Store(true)
+	go r.run()
 	return r, nil
+}
+
+// removePartial deletes what starts that were cut short left in all.
+func removePartial(all string) error {
+	left, err := filepath.Glob(filepath.Join(all, "*"+partialSuffix))
+	for _, dir := range left {
+		err = errors.Join(err, os.RemoveAll(dir))
+	}
+	return err
 }
 
 // Dir is the recording's directory.
@@ -277,23 +339,76 @@ func treeSize(dir string) (int64, error) {
 	return n, err
 }
 
-// record runs fn with the recording locked, unless it has ended. A panic in
-// fn ends the recording only.
-func (r *Recording) record(fn func()) {
+// record has the writer run fn, which holds about bytes of memory until
+// then. When too much is waiting the recording ends instead: a request never
+// waits for it.
+func (r *Recording) record(bytes int, fn func()) {
+	if r.on.Load() && !r.enqueue(int64(bytes), fn) {
+		log.Printf("recording stopped (queue full: the disk did not keep up with %d bytes); the relay keeps running", r.maxQueued)
+	}
+}
+
+func (r *Recording) enqueue(bytes int64, fn func()) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.f == nil {
-		return
+	if !r.on.Load() {
+		return true
 	}
+	bytes += recordJobBytes
+	full := r.queued+bytes > r.maxQueued
+	if full {
+		r.on.Store(false)
+		bytes, fn = 0, func() { r.end("queue full", "") }
+	}
+	r.queue, r.queued = append(r.queue, job{bytes, fn}), r.queued+bytes
+	select {
+	case r.ready <- struct{}{}:
+	default:
+	}
+	return !full
+}
+
+// run does the jobs in order until the recording ends.
+func (r *Recording) run() {
+	defer close(r.done)
+	for range r.ready {
+		for {
+			r.mu.Lock()
+			if len(r.queue) == 0 {
+				r.mu.Unlock()
+				break
+			}
+			j := r.queue[0]
+			r.queue[0], r.queue = job{}, r.queue[1:]
+			r.mu.Unlock()
+			r.try(j.write)
+			r.mu.Lock()
+			r.queued -= j.bytes
+			if r.f == nil {
+				r.queue = nil
+			}
+			r.mu.Unlock()
+			if r.f == nil {
+				return
+			}
+		}
+	}
+}
+
+// try runs fn. A panic in it ends the recording only.
+func (r *Recording) try(fn func()) {
 	defer func() {
 		if p := recover(); p != nil {
 			r.end("failed", fmt.Sprintf("%v", p))
 		}
 	}()
 	fn()
+	if r.secrets.keptBytes > maxKeptBytes {
+		r.end("failed", fmt.Sprintf("more than %d bytes of secrets to look for", maxKeptBytes))
+	}
 }
 
-// write adds one line. The caller holds r.mu.
+// write adds one line.
 func (r *Recording) write(line any) {
 	if r.f == nil {
 		return
@@ -323,22 +438,23 @@ func (r *Recording) write(line any) {
 	}
 }
 
-// end writes the last line and closes the file. The caller holds r.mu.
+// end writes the last line and closes the file.
 func (r *Recording) end(reason, detail string) {
 	if r.f == nil {
 		return
 	}
+	r.on.Store(false)
 	line, _ := json.Marshal(map[string]any{"type": "end", "at": now(), "reason": reason})
 	r.f.Write(append(line, '\n'))
 	r.f.Close()
 	r.f = nil
-	if reason != "stopped" {
+	if reason != "stopped" && reason != "queue full" { // record logged that one
 		log.Printf("recording stopped (%s: %s); the relay keeps running", reason, detail)
 	}
 }
 
 // flushSecrets writes the stand-ins made since the last line, so each is
-// introduced before it is used. The caller holds r.mu.
+// introduced before it is used.
 func (r *Recording) flushSecrets() {
 	for _, s := range r.secrets.fresh {
 		r.write(s)
@@ -356,7 +472,7 @@ func (r *Recording) Serving(ctx context.Context, who any, urls, hosts []string) 
 			self = &n
 		}
 	}
-	r.record(func() {
+	r.record(0, func() {
 		for _, h := range hosts {
 			r.secrets.own[hostName(h)] = true
 		}
@@ -371,16 +487,33 @@ func (r *Recording) Serving(ctx context.Context, who any, urls, hosts []string) 
 
 // Timed writes the start of clock-driven work.
 func (r *Recording) Timed(work string) {
-	r.record(func() { r.write(map[string]any{"type": "timed", "work": work, "at": now()}) })
+	at := now()
+	r.record(0, func() { r.write(map[string]any{"type": "timed", "work": work, "at": at}) })
 }
 
 // Stopping writes when the relay was told to stop.
 func (r *Recording) Stopping() {
-	r.record(func() { r.write(map[string]any{"type": "stopping", "at": now()}) })
+	at := now()
+	r.record(0, func() { r.write(map[string]any{"type": "stopping", "at": at}) })
 }
 
-// Close ends the recording.
-func (r *Recording) Close() { r.record(func() { r.end("stopped", "") }) }
+// Close ends the recording. It waits for what is queued, but not for long.
+func (r *Recording) Close() {
+	r.mu.Lock()
+	if r.on.Swap(false) {
+		r.queue = append(r.queue, job{write: func() { r.end("stopped", "") }})
+		select {
+		case r.ready <- struct{}{}:
+		default:
+		}
+	}
+	r.mu.Unlock()
+	select {
+	case <-r.done:
+	case <-time.After(r.closeWait):
+		log.Printf("the recording is cut short: the disk did not take it within %s", r.closeWait)
+	}
+}
 
 // nodeLine is a tailnet node as written.
 type nodeLine struct {
@@ -409,7 +542,7 @@ func (r *Recording) node(n identity.Node) nodeLine {
 
 // lookup writes one question to Tailscale, and its answer when it is new.
 func (r *Recording) lookup(ctx context.Context, at time.Time, call, arg string, answer func() map[string]any, err error) {
-	r.record(func() {
+	r.record(0, func() {
 		var a map[string]any
 		if err != nil {
 			m := r.message("")
@@ -419,10 +552,11 @@ func (r *Recording) lookup(ctx context.Context, at time.Time, call, arg string, 
 		}
 		r.flushSecrets()
 		raw, _ := json.Marshal(a)
-		id, ok := r.answers[string(raw)]
+		sum := sha256.Sum256(raw)
+		id, ok := r.answers[sum]
 		if !ok {
 			id = len(r.answers) + 1
-			r.answers[string(raw)] = id
+			r.answers[sum] = id
 			r.write(map[string]any{"type": "tailnet", "id": id, "answer": a})
 		}
 		line := map[string]any{"type": "lookup", "at": at, "call": call, "answer": id}
@@ -528,7 +662,7 @@ type requestLine struct {
 
 // Handler records every request h answers.
 func (r *Recording) Handler(surface, address string, h http.Handler) http.Handler {
-	r.record(func() {
+	r.record(0, func() {
 		line := map[string]any{"type": "surface", "name": surface}
 		if address != "" {
 			line["address"] = address
@@ -541,25 +675,20 @@ func (r *Recording) Handler(surface, address string, h http.Handler) http.Handle
 		r.write(line)
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		r.mu.Lock()
-		on := r.f != nil
-		r.n++
-		in := &arrival{n: r.n}
-		at := now()
-		r.mu.Unlock()
-		if !on {
+		if !r.on.Load() {
 			h.ServeHTTP(w, req)
 			return
 		}
+		in, at := &arrival{n: r.n.Add(1)}, now()
 		// Handlers and the mux may change req, so what came in is kept here.
 		line := requestLine{Type: "request", N: in.n, Surface: surface, At: at, From: req.RemoteAddr, Method: req.Method}
 		path, query, headers, length := req.URL.Path, req.URL.Query(), req.Header.Clone(), req.ContentLength
 		headers.Set("Host", req.Host)
 		sent := &bytes.Buffer{}
 		if req.Body != nil {
-			req.Body = &teeBody{req.Body, sent}
+			req.Body = &teeBody{req.Body, r, sent}
 		}
-		out := &answerWriter{ResponseWriter: w}
+		out := &answerWriter{ResponseWriter: w, r: r}
 		defer func() {
 			line.End = now()
 			line.Gone = req.Context().Err() != nil
@@ -573,18 +702,21 @@ func (r *Recording) Handler(surface, address string, h http.Handler) http.Handle
 			if out.status == 0 && !line.Gone {
 				line.Status = http.StatusOK
 			}
-			r.record(func() {
+			answered := out.sentHeaders().Clone()
+			held := len(req.URL.RawQuery) + headerBytes(headers) + sent.Len() + headerBytes(answered) + out.kept.Len()
+			r.record(held, func() {
 				m := r.message(surface)
 				// The first pass learns the message's secrets, so the second
 				// finds them wherever they appear in it.
 				for m.learning = true; ; m.learning = false {
-					m.hidden = 0
+					m.hidden, m.answering = 0, false
 					line.Path = m.path(path)
 					line.Query = m.fields(query, queryFields)
 					line.Headers = m.headers(headers)
 					line.Body = m.body(headers.Get("Content-Type"), sent.Bytes(), line.Path == uploadPath, "")
-					line.AnswerHeaders = m.headers(out.sentHeaders())
-					line.Answer = m.answer(line.Path, out)
+					m.answering = true
+					line.AnswerHeaders = m.headers(answered)
+					line.Answer = m.answer(line.Path, answered.Get("Content-Type"), out)
 					if !m.learning {
 						break
 					}
@@ -598,15 +730,28 @@ func (r *Recording) Handler(surface, address string, h http.Handler) http.Handle
 	})
 }
 
+func headerBytes(h http.Header) int {
+	n := 0
+	for k, vs := range h {
+		for _, v := range vs {
+			n += len(k) + len(v)
+		}
+	}
+	return n
+}
+
 // teeBody keeps what is read from a request body.
 type teeBody struct {
 	io.ReadCloser
+	r    *Recording
 	kept *bytes.Buffer
 }
 
 func (t *teeBody) Read(p []byte) (int, error) {
 	n, err := t.ReadCloser.Read(p)
-	t.kept.Write(p[:n])
+	if t.r.on.Load() {
+		t.kept.Write(p[:n])
+	}
 	return n, err
 }
 
@@ -614,6 +759,7 @@ func (t *teeBody) Read(p []byte) (int, error) {
 // digest of all of it.
 type answerWriter struct {
 	http.ResponseWriter
+	r      *Recording
 	status int
 	header http.Header
 	kept   bytes.Buffer
@@ -636,6 +782,9 @@ func (w *answerWriter) Write(p []byte) (int, error) {
 		w.status, w.header = http.StatusOK, w.Header().Clone()
 	}
 	n, err := w.ResponseWriter.Write(p)
+	if !w.r.on.Load() {
+		return n, err
+	}
 	if w.hash == nil {
 		w.hash = sha256.New()
 	}
@@ -711,33 +860,107 @@ func (r *Recording) Client(kind string, c *http.Client) *http.Client {
 		next = http.DefaultTransport
 	}
 	tapped.Transport = roundTripper(func(req *http.Request) (*http.Response, error) {
-		var sent []byte
-		if req.Body != nil {
-			raw, err := io.ReadAll(req.Body)
-			req.Body.Close()
-			if err != nil {
-				return nil, err
-			}
-			sent = raw
-			req = req.Clone(req.Context())
-			req.Body = io.NopCloser(bytes.NewReader(raw))
+		if !r.on.Load() {
+			return next.RoundTrip(req)
 		}
-		line := sendLine{Type: "send", Kind: SendKind(kind, req.URL), At: now(), Method: req.Method}
+		req, sent, err := readSent(req)
+		if err != nil {
+			return nil, err
+		}
+		s := sending{
+			line: sendLine{Type: "send", Kind: SendKind(kind, req.URL), At: now(), Method: req.Method},
+			url:  *req.URL, headers: req.Header.Clone(), sent: sent,
+		}
 		resp, err := next.RoundTrip(req)
-		var got []byte
-		var rest error
-		if err == nil {
-			got, rest = io.ReadAll(io.LimitReader(resp.Body, recordMaxAnswer))
-			resp.Body = struct {
-				io.Reader
-				io.Closer
-			}{io.MultiReader(bytes.NewReader(got), errReader{rest}, resp.Body), resp.Body}
+		if err != nil {
+			s.err = err
+			r.sent(s)
+			return resp, err
 		}
-		line.End = now()
-		r.record(func() { r.send(line, req, sent, resp, got, errors.Join(err, rest)) })
-		return resp, err
+		s.line.Status, s.answered = resp.StatusCode, resp.Header.Clone()
+		if resp.Body == nil {
+			r.sent(s)
+			return resp, nil
+		}
+		resp.Body = &receivedBody{ReadCloser: resp.Body, r: r, s: s}
+		return resp, nil
 	})
 	return &tapped
+}
+
+// readSent is req's body, and a request that still has it to send.
+func readSent(req *http.Request) (*http.Request, []byte, error) {
+	if req.Body == nil {
+		return req, nil, nil
+	}
+	if req.GetBody != nil {
+		if again, err := req.GetBody(); err == nil {
+			raw, err := io.ReadAll(again)
+			again.Close()
+			return req, raw, err
+		}
+	}
+	raw, err := io.ReadAll(req.Body)
+	req.Body.Close()
+	req = req.Clone(req.Context())
+	req.Body = io.NopCloser(bytes.NewReader(raw))
+	return req, raw, err
+}
+
+// sending is one send as it happened.
+type sending struct {
+	line              sendLine
+	url               url.URL
+	headers, answered http.Header
+	sent, got         []byte
+	total             int64 // bytes of the answer, more than got when it is cut
+	err               error
+}
+
+// receivedBody keeps what the relay reads of an answer, and hands the send
+// over when the relay is done with it.
+type receivedBody struct {
+	io.ReadCloser
+	r    *Recording
+	mu   sync.Mutex
+	s    sending
+	over bool
+}
+
+func (b *receivedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.over && b.r.on.Load() {
+		b.s.total += int64(n)
+		if room := recordMaxReceived - len(b.s.got); room > 0 {
+			b.s.got = append(b.s.got, p[:min(n, room)]...)
+		}
+	}
+	if err != nil {
+		b.finish(err)
+	}
+	return n, err
+}
+
+func (b *receivedBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.finish(io.EOF)
+	return err
+}
+
+func (b *receivedBody) finish(err error) {
+	if b.over {
+		return
+	}
+	b.over = true
+	if err != io.EOF {
+		b.s.err = err
+	}
+	b.r.sent(b.s)
+	b.s = sending{}
 }
 
 // SendKind names what a request of the relay's client of kind is: the wake
@@ -756,38 +979,35 @@ type roundTripper func(*http.Request) (*http.Response, error)
 
 func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// errReader fails with its error, or is empty without one.
-type errReader struct{ err error }
-
-func (e errReader) Read([]byte) (int, error) {
-	if e.err != nil {
-		return 0, e.err
-	}
-	return 0, io.EOF
-}
-
-func (r *Recording) send(line sendLine, req *http.Request, sent []byte, resp *http.Response, got []byte, err error) {
-	m := r.message(line.Kind)
-	for m.learning = true; ; m.learning = false {
-		m.hidden = 0
-		line.URL = m.sendURL(line.Kind, req.URL)
-		line.Headers = m.headers(req.Header)
-		line.Body = m.body(req.Header.Get("Content-Type"), sent, false, "")
-		if resp != nil {
-			line.Status = resp.StatusCode
-			line.AnswerHeaders = m.headers(resp.Header)
-			line.Answer = m.body(resp.Header.Get("Content-Type"), got, false, "")
+// sent records a send that is over.
+func (r *Recording) sent(s sending) {
+	line := s.line
+	line.End = now()
+	r.record(len(s.url.RawQuery)+headerBytes(s.headers)+len(s.sent)+headerBytes(s.answered)+len(s.got), func() {
+		m := r.message(line.Kind)
+		m.to = &s.url
+		for m.learning = true; ; m.learning = false {
+			m.hidden = 0
+			line.URL = m.sendURL(line.Kind, m.to)
+			line.Headers = m.headers(s.headers)
+			line.Body = m.body(s.headers.Get("Content-Type"), s.sent, false, "")
+			line.AnswerHeaders = m.headers(s.answered)
+			ct := s.answered.Get("Content-Type")
+			line.Answer = m.body(ct, s.got, false, "")
+			if s.total > int64(len(s.got)) {
+				line.Answer = &body{Opaque: &opaque{Bytes: s.total, Type: m.text(mediaOnly(ct))}, Cut: true}
+			}
+			if s.err != nil {
+				line.Error, line.Detail = errorClass(s.err), m.text(s.err.Error())
+			}
+			if !m.learning {
+				break
+			}
 		}
-		if err != nil {
-			line.Error, line.Detail = errorClass(err), m.text(err.Error())
-		}
-		if !m.learning {
-			break
-		}
-	}
-	line.Hidden = m.hidden
-	r.flushSecrets()
-	r.write(line)
+		line.Hidden = m.hidden
+		r.flushSecrets()
+		r.write(line)
+	})
 }
 
 func errorClass(err error) string {
@@ -807,14 +1027,19 @@ type message struct {
 	surface string
 	// learning is the first pass, which only finds secrets.
 	learning bool
-	hidden   int
-	// left holds the strings of fields that are not written. They are
+	// answering is while the relay's own answer is written.
+	answering bool
+	// to is where a send went.
+	to     *url.URL
+	hidden int
+	// left finds the strings of fields that are not written. They are
 	// replaced wherever else the same message has them.
-	left map[string]bool
+	left   finder
+	effort int
 }
 
 func (r *Recording) message(surface string) *message {
-	return &message{r: r, surface: surface, left: map[string]bool{}}
+	return &message{r: r, surface: surface, effort: recordEffort}
 }
 
 // hide counts a field that is not written and remembers its strings.
@@ -845,64 +1070,117 @@ func (m *message) leaveAll(v any) {
 }
 
 func (m *message) leave(s string) {
-	if len(s) >= minFindable {
-		m.left[s] = true
+	if len(s) >= minFindable && m.learning {
+		m.left.add(s, "tincan-unlisted")
 	}
 }
 
 // text is s with every known secret replaced.
 func (m *message) text(s string) string {
-	s = m.r.secrets.scrub(s)
-	for v := range m.left {
-		s = strings.ReplaceAll(s, v, "tincan-unlisted")
+	s, ok := m.r.secrets.scrub(s, &m.effort)
+	if ok {
+		s, ok = m.left.replace(s, &m.effort)
+	}
+	if !ok {
+		// It could still hold a secret.
+		m.hidden++
+		return "tincan-unlisted"
 	}
 	return s
 }
 
+// standIn is what is written for a secret of the message. What came through
+// the public gateway can be a stranger's, except the tokens the relay gives
+// out there.
+func (m *message) standIn(kind, s string) string {
+	b := m.r.secrets
+	guest := m.surface == "gateway" && !(m.answering && kind == kindToken)
+	if (guest || shortLived[kind]) && len(s) > maxGuestSecret {
+		m.leave(s)
+		return "tincan-test-" + kind + "-too-long"
+	}
+	if guest {
+		return b.guestStandIn(kind, s)
+	}
+	return b.standIn(kind, s)
+}
+
+// signature hides a signature the relay sent, whole and without its scheme,
+// should the answer or a later one repeat it.
+func (m *message) signature(s string) string {
+	const written = "tincan-test-signature"
+	for part := range strings.FieldsFuncSeq(s, func(c rune) bool { return c == ' ' || c == ',' }) {
+		for _, scheme := range []string{"sha256=", "t="} {
+			part = strings.TrimPrefix(part, scheme)
+		}
+		if !strings.HasPrefix(part, "k=") { // the relay's public key
+			m.r.secrets.hide(kindSignature, part, written)
+		}
+	}
+	return written
+}
+
 // value writes one string under a field's rule.
 func (m *message) value(rule, s string) string {
-	b := m.r.secrets
 	switch rule {
 	case rulePlain:
 		return m.text(s)
 	case ruleURL:
-		if u, err := url.Parse(s); s == "" || err == nil && b.own[hostName(u.Host)] {
+		if u, err := url.Parse(s); s == "" || err == nil && m.r.secrets.own[hostName(u.Host)] {
 			return m.text(s)
 		}
-		return b.standIn(kindURL, s)
+		return m.standIn(kindURL, s)
 	case ruleRedirect:
 		if u, err := url.Parse(s); err == nil && u.User == nil && u.RawQuery == "" && u.Fragment == "" {
 			return m.text(s)
 		}
-		return b.standIn(kindURL, s)
+		return m.standIn(kindURL, s)
 	case ruleLocation:
+		if m.to != nil {
+			// A send is redirected to another address like its own.
+			to, err := m.to.Parse(s)
+			if err != nil {
+				return m.standIn(kindURL, s)
+			}
+			if s = to.String(); m.surface != "email" || to.Host != m.to.Host {
+				return m.standIn(kindURL, s)
+			}
+		}
 		u, err := url.Parse(s)
 		if err != nil || u.User != nil || u.Fragment != "" {
-			return b.standIn(kindURL, s)
+			return m.standIn(kindURL, s)
 		}
 		u.RawQuery = url.Values(m.fields(u.Query(), queryFields)).Encode()
 		return m.text(u.String())
 	case ruleBearer:
 		scheme, cred, ok := strings.Cut(s, " ")
 		if !ok || !strings.EqualFold(scheme, "bearer") && !strings.EqualFold(scheme, "vapid") {
-			return b.standIn(kindBearer, s)
+			return m.standIn(kindBearer, s)
 		}
 		if strings.EqualFold(scheme, "vapid") {
-			return scheme + " tincan-test-signature"
+			return scheme + " " + m.signature(cred)
 		}
-		return scheme + " " + b.standIn(kindBearer, cred)
+		return scheme + " " + m.standIn(kindBearer, cred)
 	case ruleSignature:
-		return "tincan-test-signature"
+		return m.signature(s)
 	}
-	return b.standIn(rule, s)
+	return m.standIn(rule, s)
 }
 
 func (m *message) path(p string) string {
-	if !knownPath(p) {
+	known, ok := knownPath(p)
+	if !ok {
 		m.hide("", p)
 		return "/tincan-unlisted"
 	}
-	return m.text(p)
+	// Only the parts that vary can hold a secret.
+	parts := strings.Split(p, "/")
+	for i, k := range strings.Split(known, "/") {
+		if k == "{}" {
+			parts[i] = m.text(parts[i])
+		}
+	}
+	return strings.Join(parts, "/")
 }
 
 // fields writes query or form fields. Only the gateway's state is a secret:
@@ -954,22 +1232,22 @@ func (m *message) sendURL(kind string, u *url.URL) string {
 		c.RawQuery = url.Values(m.fields(u.Query(), queryFields)).Encode()
 		return m.text(c.String())
 	case "push":
-		return m.r.secrets.standIn(kindPushEndpoint, u.String())
+		return m.standIn(kindPushEndpoint, u.String())
 	}
-	return m.r.secrets.standIn(kindURL, u.String())
+	return m.standIn(kindURL, u.String())
 }
 
 // answer writes the relay's answer: a download as its digest.
-func (m *message) answer(path string, w *answerWriter) *body {
+func (m *message) answer(path, ct string, w *answerWriter) *body {
 	digest := ""
 	if w.hash != nil && (strings.HasPrefix(path, uploadPath+"/") || strings.HasPrefix(path, "/v1/dist/")) && w.status < 300 {
 		digest = hex.EncodeToString(w.hash.Sum(nil))
 	}
 	if w.total > int64(w.kept.Len()) {
-		return &body{Opaque: &opaque{Bytes: w.total, Type: mediaOnly(w.sentHeaders().Get("Content-Type")), SHA256: digest}, Cut: true}
+		return &body{Opaque: &opaque{Bytes: w.total, Type: m.text(mediaOnly(ct)), SHA256: digest}, Cut: true}
 	}
 	// Plain text is written only when it is the relay's own.
-	if ct := w.sentHeaders().Get("Content-Type"); digest != "" || w.kept.Len() == 0 || mediaOnly(ct) != "text/plain" {
+	if digest != "" || w.kept.Len() == 0 || mediaOnly(ct) != "text/plain" {
 		return m.body(ct, w.kept.Bytes(), false, digest)
 	}
 	return &body{Text: m.text(w.kept.String())}
@@ -1128,7 +1406,7 @@ func (m *message) events(raw []byte) []event {
 	var e event
 	var data []string
 	sc := bufio.NewScanner(bytes.NewReader(raw))
-	sc.Buffer(nil, recordMaxAnswer+1)
+	sc.Buffer(nil, recordMaxReceived+1)
 	flush := func() {
 		if len(data) > 0 {
 			if v, ok := m.json([]byte(strings.Join(data, "\n"))); ok {

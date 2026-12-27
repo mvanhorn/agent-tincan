@@ -64,31 +64,43 @@ func stateFiles(dir string) ([]string, int64, error) {
 }
 
 // copyState copies files from the state in src to the new directory dst and
-// replaces the secrets a replay does not need.
-func (r *Recording) copyState(src, dst string, files []string) error {
+// replaces the secrets a replay does not need. The settings are written
+// already redacted, and the database, which cannot be, is copied last.
+func (r *Recording) copyState(ctx context.Context, src, dst string, files []string) error {
 	if err := os.Mkdir(dst, 0o700); err != nil {
 		return err
 	}
-	for _, name := range files {
-		if err := copyFile(filepath.Join(src, name), filepath.Join(dst, name)); err != nil {
-			return fmt.Errorf("%s: %w", name, err)
-		}
-	}
-	pepper, err := os.ReadFile(filepath.Join(dst, "invite-pepper"))
+	pepper, err := os.ReadFile(filepath.Join(src, "invite-pepper"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	r.secrets.pepper = pepper
-	if err := r.scrubWake(filepath.Join(dst, "wake.json")); err != nil {
-		return fmt.Errorf("wake.json: %w", err)
+	database := func(name string) bool { return strings.HasPrefix(name, "relay.db") }
+	slices.SortStableFunc(files, func(a, b string) int { return cmp.Compare(btoi(database(a)), btoi(database(b))) })
+	for _, name := range files {
+		if name == "wake.json" {
+			err = r.copyWake(filepath.Join(src, name), filepath.Join(dst, name))
+		} else {
+			err = copyFile(ctx, filepath.Join(src, name), filepath.Join(dst, name))
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
 	}
-	if err := r.scrubDB(filepath.Join(dst, "relay.db")); err != nil {
+	if err := r.scrubDB(ctx, filepath.Join(dst, "relay.db")); err != nil {
 		return fmt.Errorf("relay.db: %w", err)
 	}
 	return nil
 }
 
-func copyFile(from, to string) error {
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func copyFile(ctx context.Context, from, to string) error {
 	in, err := os.Open(from)
 	if err != nil {
 		return err
@@ -105,17 +117,27 @@ func copyFile(from, to string) error {
 	if err != nil {
 		return err
 	}
-	n, err := io.Copy(out, in)
-	if err == nil && n != fi.Size() {
-		err = fmt.Errorf("copied %d of %d bytes", n, fi.Size())
+	var n int64
+	for err == nil {
+		if err = ctx.Err(); err == nil {
+			var m int64
+			m, err = io.CopyN(out, in, 1<<20)
+			n += m
+		}
+	}
+	if err == io.EOF {
+		err = nil
+		if n != fi.Size() {
+			err = fmt.Errorf("copied %d of %d bytes", n, fi.Size())
+		}
 	}
 	return errors.Join(err, out.Close())
 }
 
-// scrubWake replaces the addresses and keys in the copied wake settings.
-func (r *Recording) scrubWake(path string) error {
-	cfg, err := wake.LoadConfig(path)
-	if err != nil || len(cfg) == 0 {
+// copyWake copies the wake settings with their addresses and keys replaced.
+func (r *Recording) copyWake(from, to string) error {
+	cfg, err := wake.LoadConfig(from)
+	if err != nil {
 		return err
 	}
 	b := r.secrets
@@ -139,10 +161,12 @@ func (r *Recording) scrubWake(path string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, raw, 0o600)
+	return os.WriteFile(to, raw, 0o600)
 }
 
-// secretColumns are the columns of relay.db that hold a secret in the clear.
+// secretColumns are the columns of relay.db that hold a secret in the clear,
+// or what the recording replaces and a replay compares with it. A column can
+// hold several values, one per line.
 var secretColumns = []struct{ table, column, kind string }{
 	{"gw_event_subscriptions", "callback_url", kindURL},
 	{"gw_event_subscriptions", "signing_secret", kindSigning},
@@ -151,15 +175,17 @@ var secretColumns = []struct{ table, column, kind string }{
 	{"push_subscriptions", "p256dh", kindPushKey},
 	{"push_subscriptions", "auth", kindPushAuth},
 	{"join_requests", "node_key", kindNodeKey},
+	{"join_requests", "code", kindJoinCode},
+	{"gw_clients", "redirect_uris", ruleRedirect},
+	{"gw_codes", "redirect", ruleRedirect},
 }
 
 // scrubDB folds the write-ahead log into the copied database, checks that
 // the result is whole, and replaces the secrets in it.
-func (r *Recording) scrubDB(path string) error {
+func (r *Recording) scrubDB(ctx context.Context, path string) error {
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	ctx := context.Background()
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		return err
@@ -177,13 +203,29 @@ func (r *Recording) scrubDB(path string) error {
 	if _, err := db.ExecContext(ctx, `PRAGMA secure_delete = ON`); err != nil {
 		return err
 	}
+	// Before codes were stored as hashes they were stored as they are. The
+	// relay deletes those when it opens the database, and so does this.
+	if codes, err := column1(ctx, db, "invites", "code"); err != nil {
+		return err
+	} else if len(codes) > 0 {
+		if _, err := db.ExecContext(ctx, `DELETE FROM invites WHERE length(code) != 64 OR code GLOB '*[^0-9a-f]*'`); err != nil {
+			return err
+		}
+	}
+	m := r.message("")
 	for _, c := range secretColumns {
-		if err := r.scrubColumn(ctx, db, c.table, c.column, func(s string) string { return r.secrets.standIn(c.kind, s) }); err != nil {
+		if err := r.scrubColumn(ctx, db, c.table, c.column, func(s string) string {
+			lines := strings.Split(s, "\n")
+			for i := range lines {
+				lines[i] = m.value(c.kind, lines[i])
+			}
+			return strings.Join(lines, "\n")
+		}); err != nil {
 			return err
 		}
 	}
 	// A failed delivery's error can name the callback's address.
-	if err := r.scrubColumn(ctx, db, "gw_event_subscriptions", "last_error", r.secrets.scrub); err != nil {
+	if err := r.scrubColumn(ctx, db, "gw_event_subscriptions", "last_error", m.text); err != nil {
 		return err
 	}
 	for table, column := range map[string]string{"gw_tokens": "hash", "gw_codes": "hash", "invites": "code"} {
@@ -213,7 +255,7 @@ func (r *Recording) scrubDB(path string) error {
 // the file's free pages. VACUUM would do both but renumbers rows, which the
 // text index refers to.
 func wipeDeleted(ctx context.Context, db *sql.DB) error {
-	tables := map[string]bool{}
+	tables := map[string]bool{"invites": true}
 	for _, c := range secretColumns {
 		tables[c.table] = true
 	}
@@ -308,30 +350,13 @@ func inviteHash(pepper []byte, code string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// longestFirst is a replacer that prefers the longest match at any place.
-func longestFirst(pairs []string) *strings.Replacer {
-	type pair struct{ from, to string }
-	ps := make([]pair, 0, len(pairs)/2)
-	for i := 0; i+1 < len(pairs); i += 2 {
-		ps = append(ps, pair{pairs[i], pairs[i+1]})
-	}
-	slices.SortStableFunc(ps, func(a, b pair) int { return cmp.Compare(len(b.from), len(a.from)) })
-	args := make([]string, 0, len(pairs))
-	for _, p := range ps {
-		args = append(args, p.from, p.to)
-	}
-	return strings.NewReplacer(args...)
-}
-
 // CopyState copies the state in src to the new directory dst as a recording
 // starts with it, using this recording's stand-ins. Taken after the recorded
 // relay has ended, it is what a replay should end with.
 func (r *Recording) CopyState(src, dst string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	files, _, err := stateFiles(src)
 	if err != nil {
 		return err
 	}
-	return r.copyState(src, dst, files)
+	return r.copyState(context.Background(), src, dst, files)
 }
