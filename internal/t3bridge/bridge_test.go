@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mvanhorn/agent-tincan/internal/client"
 	"github.com/mvanhorn/agent-tincan/internal/envelope"
@@ -1846,5 +1847,36 @@ func TestRuntimeModeNormalizeAndMeets(t *testing.T) {
 		if got := RuntimeModeMeets(tc.ceiling, tc.required); got != tc.want {
 			t.Errorf("RuntimeModeMeets(%q, %q) = %v, want %v", tc.ceiling, tc.required, got, tc.want)
 		}
+	}
+}
+
+// truncateText takes a character budget: a body in a multi-byte script keeps
+// the length it was promised, and the cut never lands inside a rune.
+func TestTruncateTextCountsCharacters(t *testing.T) {
+	const marker = "\n... (truncated)"
+	for _, tc := range []struct {
+		name string
+		s    string
+		max  int
+	}{
+		{"Han", strings.Repeat("字", maxReplyBodyChars+1), maxReplyBodyChars},
+		{"emoji", strings.Repeat("🙂", 3000), 2000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := truncateText(tc.s, tc.max)
+			if !utf8.ValidString(got) {
+				t.Fatalf("truncateText cut inside a rune, tail %q", got[len(got)-6:])
+			}
+			body, ok := strings.CutSuffix(got, marker)
+			if !ok {
+				t.Fatalf("no truncation marker in %q", got)
+			}
+			if n := utf8.RuneCountInString(body); n != tc.max {
+				t.Fatalf("kept %d characters, want %d", n, tc.max)
+			}
+		})
+	}
+	if got := truncateText("short", 10); got != "short" {
+		t.Fatalf("truncateText(%q, 10) = %q, want it unchanged", "short", got)
 	}
 }
