@@ -174,6 +174,11 @@ func TestRecordingHoldsNoPlantedSecret(t *testing.T) {
 		{`CREATE TABLE gw_codes (hash TEXT, challenge TEXT)`, nil},
 		{`INSERT INTO gw_codes VALUES ('h', ?)`, []any{p.token("stored PKCE challenge")}},
 		{`INSERT INTO push_subscriptions VALUES ('p1', ?, ?, 'PLAN', 'phone', 'n1', 1, 1)`, []any{p.put("stored push endpoint", "https://web.push.apple.com/"+rand.Text()), oldP256}},
+		{`INSERT INTO gw_codes VALUES ('gone', ?)`, []any{p.token("PKCE challenge of a deleted code")}},
+		{`DELETE FROM gw_codes WHERE hash = 'gone'`, nil},
+		{`CREATE TABLE big (x)`, nil},
+		{`INSERT INTO big VALUES (?)`, []any{strings.Repeat("x", 20000) + p.token("deleted overflow page")}},
+		{`DROP TABLE big`, nil},
 		{`INSERT INTO join_requests (id, node_id, node_key, node_name, status, filed_at, expires_at) VALUES ('j1', 'n1', ?, 'mac', 'open', 1, 1)`, []any{p.put("stored node key", "nodekey:"+rand.Text())}},
 	} {
 		if _, err := st.DB().Exec(q.sql, q.args...); err != nil {

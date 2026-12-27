@@ -106,8 +106,13 @@ var jsonFields = listFields(`
 	upgrade_available uptime_seconds urgent user version versions via wait wait_seconds waiting wake wake_failed_agents wake_format wake_notice_for wake_result
 	wake_via wakemode wakes warning warnings watch watcher watches web_host web_limits web_status web_status_observed_at when window withheld woken_at
 	work_id working_on working_on_others _meta bearer_methods_supported delegated resolved
+	admin_tag overdue since follow_of short_name start_url display icons background_color theme_color sizes purpose src
+	@type blob cachescope contents expiresat extensions grant_types hasmore io.modelcontextprotocol/clientcapabilities io.modelcontextprotocol/protocolversion
+	io.modelcontextprotocol/serverinfo mediatype metadata nextcursor nextpollms oauth2 queued_at queued_count raw referencetaskids refreshbefore replied_at
+	response_types token_endpoint_auth_method ttlms unsubscribed urgent_only
 	io.modelcontextprotocol/subscriptionid destructivehint idempotenthint openworldhint readonlyhint annotations
 	sub sent requeued needs_input_at answered_at open_requests all_day zone listed active_until admins failover stale missing hint verified
+	unseen_replies reply_request_ids next_request woke wake_failed flows authorizationcode oauth2securityscheme roots sampling elicitation io.modelcontextprotocol/events
 `, map[string]string{
 	"code":                       kindJoinCode,
 	"access_token":               kindToken,
@@ -125,6 +130,10 @@ var jsonFields = listFields(`
 	"url":                        ruleURL,
 	"uri":                        ruleURL,
 	"relay_urls":                 ruleURL,
+	"authorizationurl":           ruleURL,
+	"tokenurl":                   ruleURL,
+	"refreshurl":                 ruleURL,
+	"oauth2metadataurl":          ruleURL,
 	"redirect_uris":              ruleRedirect,
 	"endpoint":                   kindPushEndpoint,
 	"p256dh":                     kindPushKey,
@@ -178,7 +187,8 @@ var headerFields = listFields(`
 	X-Tincan-Agent X-Tincan-Held X-Tincan-Version X-Tincan-Session X-Tincan-Project X-Tincan-Features X-Tincan-Platform X-Tincan-SHA256
 	Mcp-Name Mcp-Method MCP-Protocol-Version A2A-Version Cache-Control Retry-After Allow Idempotency-Key
 	X-Frame-Options Content-Security-Policy Referrer-Policy X-Content-Type-Options X-Accel-Buffering
-	TTL Topic Urgency Content-Encoding webhook-id webhook-timestamp
+	Accept-Ranges Last-Modified
+	TTL Topic Urgency Content-Encoding webhook-id webhook-timestamp X-MCP-Subscription-Id
 `, map[string]string{
 	"Authorization":       ruleBearer,
 	"Mcp-Session-Id":      kindSession,
@@ -213,7 +223,7 @@ var knownPaths = strings.Fields(`
 	/v1/admin/push/subscription /v1/admin/rooms /v1/admin/rooms/{}/members /v1/admin/tasks /v1/admin/tasks/briefing
 	/v1/admin/tasks/{} /v1/admin/tasks/{}/due /v1/admin/tasks/{}/assign /v1/admin/tasks/{}/comment /v1/admin/tasks/{}/approve
 	/v1/admin/tasks/{}/done /v1/admin/tasks/{}/reopen /v1/admin/tasks/{}/drop /v1/admin/tasks/{}/reset
-	/ /phone /phone/ /phone/{} /admin /admin/ /admin/{}
+	/ /phone /phone/ /phone/{} /phone/icons/{} /admin /admin/ /admin/{}
 	/.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp /.well-known/oauth-authorization-server
 	/register /authorize /token /mcp /.well-known/agent-card.json /a2a/{} /a2a/{}/.well-known/agent-card.json
 `)

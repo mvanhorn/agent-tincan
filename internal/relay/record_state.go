@@ -195,6 +195,9 @@ func (r *Recording) scrubDB(path string) error {
 			r.secrets.stored[h] = true
 		}
 	}
+	if err := wipeDeleted(ctx, db); err != nil {
+		return err
+	}
 	// Leaving write-ahead mode empties and removes the log.
 	if err := db.QueryRowContext(ctx, `PRAGMA journal_mode = DELETE`).Scan(&state); err != nil {
 		return err
@@ -205,12 +208,67 @@ func (r *Recording) scrubDB(path string) error {
 	return db.Close()
 }
 
+// wipeDeleted clears what deleted rows left behind: in the tables that hold
+// secrets, by emptying and refilling them under the same row numbers, and in
+// the file's free pages. VACUUM would do both but renumbers rows, which the
+// text index refers to.
+func wipeDeleted(ctx context.Context, db *sql.DB) error {
+	tables := map[string]bool{}
+	for _, c := range secretColumns {
+		tables[c.table] = true
+	}
+	for table := range tables {
+		cols, err := column1(ctx, db, `pragma_table_info('`+table+`')`, "name")
+		if err != nil {
+			return err
+		}
+		if len(cols) == 0 {
+			continue
+		}
+		list := "rowid, " + strings.Join(cols, ", ")
+		for _, q := range []string{
+			`CREATE TEMP TABLE kept AS SELECT rowid AS row, * FROM ` + table,
+			`DELETE FROM ` + table,
+			`INSERT INTO ` + table + ` (` + list + `) SELECT row, ` + strings.Join(cols, ", ") + ` FROM kept`,
+			`DROP TABLE kept`,
+		} {
+			if _, err := db.ExecContext(ctx, q); err != nil {
+				return fmt.Errorf("%s: %w", table, err)
+			}
+		}
+	}
+	var free, page int64
+	if err := db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&free); err != nil {
+		return err
+	}
+	if err := db.QueryRowContext(ctx, `PRAGMA page_size`).Scan(&page); err != nil {
+		return err
+	}
+	if free == 0 {
+		return nil
+	}
+	// A value as big as the free pages takes them all, and dropping it
+	// overwrites them. SQLite allows a value of about a billion bytes.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE tincan_fill (x)`); err != nil {
+		return err
+	}
+	for left := free * page; left > 0; left -= 500 << 20 {
+		if _, err := db.ExecContext(ctx, `INSERT INTO tincan_fill VALUES (zeroblob(?))`, min(left, 500<<20)); err != nil {
+			return err
+		}
+	}
+	_, err := db.ExecContext(ctx, `DROP TABLE tincan_fill`)
+	return err
+}
+
 // column1 lists the distinct non-empty values of a column, or nothing when
 // an older relay's database does not have it.
 func column1(ctx context.Context, db *sql.DB, table, column string) ([]string, error) {
-	var has bool
-	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name = ?)`, table, column).Scan(&has); err != nil || !has {
-		return nil, err
+	if !strings.HasPrefix(table, "pragma_") {
+		var has bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name = ?)`, table, column).Scan(&has); err != nil || !has {
+			return nil, err
+		}
 	}
 	rows, err := db.QueryContext(ctx, `SELECT DISTINCT `+column+` FROM `+table+` WHERE `+column+` != ''`)
 	if err != nil {
@@ -263,4 +321,17 @@ func longestFirst(pairs []string) *strings.Replacer {
 		args = append(args, p.from, p.to)
 	}
 	return strings.NewReplacer(args...)
+}
+
+// CopyState copies the state in src to the new directory dst as a recording
+// starts with it, using this recording's stand-ins. Taken after the recorded
+// relay has ended, it is what a replay should end with.
+func (r *Recording) CopyState(src, dst string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	files, _, err := stateFiles(src)
+	if err != nil {
+		return err
+	}
+	return r.copyState(src, dst, files)
 }
