@@ -133,8 +133,9 @@ fn send_group(c: Caller, a: Ask, targets: Vec<str>, paths: Vec<str>) -> Group ne
 /// finished result is final: a slow look that still saw it open must not undo
 /// it. Both happen under one lock, as two looks can end together.
 fn keep_group(c: Caller, g: Group) -> Group needs { std.sys.Clock } {
-    let now = std.sys.Clock.now()
     c.groups.with { mut list =>
+        // Under the lock, so that no group here is from later.
+        let now = std.sys.Clock.now()
         let kept: Vec<Group> = []
         let own = g.clone()
         let at = g.at
