@@ -325,6 +325,83 @@ func TestEventsListAndLifecycle(t *testing.T) {
 	}
 }
 
+// OpenAI's MCP Events docs put the callback in delivery.url and read the
+// subscription ID from result.id. The older field names keep working.
+func TestEventsSubscribeCallbackShapes(t *testing.T) {
+	e, hub := setupWithEvents(t)
+	code, _, err := e.conn.Connect(context.Background(), "chatgpt", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _ := e.login(t, code)
+	secret, err := webhooksign.GenerateSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var verifiedID string
+	cb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Challenge string `json:"challenge"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		verifiedID = r.Header.Get("X-MCP-Subscription-Id")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"challenge": in.Challenge})
+	}))
+	defer cb.Close()
+	gateway.AllowUnsafeCallbacksForTest(hub, cb.Client())
+
+	for _, tc := range []struct {
+		name   string
+		params map[string]any
+	}{
+		{"openai_docs", map[string]any{
+			"arguments": map[string]any{"urgent_only": false},
+			"delivery":  map[string]any{"mode": "webhook", "url": cb.URL, "secret": secret},
+			"cursor":    nil,
+		}},
+		{"delivery_callbackUrl", map[string]any{
+			"delivery": map[string]any{"mode": "webhook", "callbackUrl": cb.URL, "secret": secret},
+		}},
+		{"delivery_callback_url", map[string]any{
+			"delivery": map[string]any{"mode": "webhook", "callback_url": cb.URL, "secret": secret},
+		}},
+		{"callbackUrl", map[string]any{"callbackUrl": cb.URL, "secret": secret}},
+		{"callback_url", map[string]any{"callback_url": cb.URL, "secret": secret}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.params["name"] = "inbox.request"
+			resp, raw := postMCP(t, e.gw.URL+"/mcp", tok, map[string]string{
+				"MCP-Protocol-Version": "2026-07-28",
+				"Mcp-Name":             "inbox.request",
+			}, map[string]any{
+				"jsonrpc": "2.0", "id": 1, "method": "events/subscribe", "params": tc.params,
+			})
+			msg := decodeMCPResponse(t, resp, raw)
+			res, _ := msg["result"].(map[string]any)
+			if res == nil {
+				t.Fatalf("subscribe failed: %+v", msg)
+			}
+			if verifiedID == "" || res["id"] != verifiedID || res["subscriptionId"] != verifiedID {
+				t.Fatalf("id = %v, subscriptionId = %v, want both %q", res["id"], res["subscriptionId"], verifiedID)
+			}
+			if res["resultType"] != "complete" {
+				t.Fatalf("resultType = %v, want complete", res["resultType"])
+			}
+			if before, _ := res["refreshBefore"].(string); before == "" {
+				t.Fatalf("missing refreshBefore: %+v", res)
+			}
+			if cursor, ok := res["cursor"]; !ok || cursor != nil {
+				t.Fatalf("cursor = %v (present %t), want null", cursor, ok)
+			}
+			if res["truncated"] != false {
+				t.Fatalf("truncated = %v, want false", res["truncated"])
+			}
+		})
+	}
+}
+
 func TestEventsSubscribeVerificationErrors(t *testing.T) {
 	e, hub := setupWithEvents(t)
 	code, _, _ := e.conn.Connect(context.Background(), "chatgpt", false)

@@ -346,6 +346,7 @@ type subscribeParams struct {
 		Mode         string `json:"mode"`
 		CallbackURL  string `json:"callbackUrl"`
 		CallbackURL2 string `json:"callback_url"`
+		URL          string `json:"url"` // the name in OpenAI's docs and SEP-3415
 		Secret       string `json:"secret"`
 	} `json:"delivery"`
 }
@@ -368,7 +369,7 @@ func (p subscribeParams) mode() string {
 func (p subscribeParams) callbackURL() string {
 	cb := firstNonEmpty(strings.TrimSpace(p.CallbackURL), strings.TrimSpace(p.CallbackURL2))
 	if cb == "" && p.Delivery != nil {
-		cb = firstNonEmpty(strings.TrimSpace(p.Delivery.CallbackURL), strings.TrimSpace(p.Delivery.CallbackURL2))
+		cb = firstNonEmpty(strings.TrimSpace(p.Delivery.CallbackURL), strings.TrimSpace(p.Delivery.CallbackURL2), strings.TrimSpace(p.Delivery.URL))
 	}
 	return cb
 }
@@ -504,12 +505,19 @@ func (g *Gateway) handleEventsSubscribe(w http.ResponseWriter, r *http.Request, 
 	log.Printf("gateway events: subscribed agent=%s sub=%s event=%s callback=%s expires=%s",
 		agent, sub.ID, sub.EventName, SanitizeCallbackURL(sub.CallbackURL), sub.ExpiresAt.Format(time.RFC3339))
 
+	// OpenAI's docs and SEP-3415 name the subscription "id"; subscriptionId
+	// stays for older clients. The request's cursor is not used, so none is
+	// returned.
 	writeEventsRPC(w, id, map[string]any{
+		"resultType":     "complete",
+		"id":             sub.ID,
 		"subscriptionId": sub.ID,
 		"event":          sub.EventName,
 		"deliveryMode":   "webhook",
 		"expiresAt":      sub.ExpiresAt.Format(time.RFC3339),
 		"refreshBefore":  refreshBeforeTime(sub.CreatedAt, sub.ExpiresAt).Format(time.RFC3339),
+		"cursor":         nil,
+		"truncated":      false,
 	}, nil)
 }
 
