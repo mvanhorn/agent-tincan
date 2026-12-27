@@ -5,7 +5,7 @@ Everything is on loopback in temporary homes: a relay of its own for each binary
 and a stand-in for the T3 Code server. The programs run without tincan-go
 beside them, so what the other binary says is its own.
 """
-import atexit, concurrent.futures, http.server, json, os, re, select, shutil, subprocess, sys, tempfile, threading, time
+import atexit, base64, concurrent.futures, hashlib, http.server, json, os, re, select, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
 # Everything this run writes goes here and is removed when it ends.
 tempfile.tempdir = os.environ["TMPDIR"] = os.path.realpath(tempfile.mkdtemp(prefix="tincan-contract-"))
@@ -22,6 +22,8 @@ def scrub(s, home):
     s = re.sub(r"\bcli-\d{16,}\b", "cli-<n>", s)
     s = re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:\d\d)", lambda m: m.group() if m.group() in KNOWN else "<time>", s)
     s = re.sub(r"(127\.0\.0\.1|localhost):\d+", r"<\1>", s)
+    # Only Go says what its JSON library stumbled on.
+    s = re.sub(r"unexpected end of JSON input|invalid character '.+?' (looking for beginning of|after|in) [a-z :]+( ?\(expecting '.'\))?", "it is not valid JSON", s)
     s = re.sub(r"\b(REPLY|TASK) [A-Z2-7]{16}\b", r"\1 <mark>", s)
     s = re.sub(r"\b\d\d:\d\d\b", "<clock>", s)
     return re.sub(r"\b(just now|\d+s( ago)?)", "<age>", s)
@@ -130,6 +132,10 @@ class T3:
     def __exit__(self, *a): self.server.shutdown(); self.server.server_close()
 
     def serve(self, h, body):
+        if h.path != "/mcp":
+            with self.lock: self.calls.append((h.command, h.path, h.headers.get("Accept"), h.headers.get("Content-Type"), h.headers.get("Authorization"), body.decode("utf-8", "replace")))
+            said = self.say.get(h.path, (404, "nothing here", "text/plain")); said = said(body.decode()) if callable(said) else said
+            return h.answer(*said[:3], **(said[3] if len(said) > 3 else {})) if isinstance(said, tuple) else h.answer(200, said)
         q = json.loads(body); p = dict(q["params"]); meta = p.pop("_meta"); method, name = q["method"], p.get("name", "")
         with self.lock: self.calls.append((name or method, p.get("arguments", p), q["jsonrpc"], meta, {k: h.headers.get(k) for k in ("Authorization", "Content-Type", "Accept", "MCP-Protocol-Version", "MCP-Method", "MCP-Name")}, h.command, h.path))
         said = self.say.get(name if method == "tools/call" else method, {})
@@ -287,6 +293,79 @@ def looking(run):
     run("t3", "models", code=1); run("t3", "threads", "--project", "x", code=1); run("t3", "switch", THREAD, "--model", "opus", code=1)
 
 
+def pairing(run, out):
+    """The environment with a stand-in for the program that makes sign-in codes.
+    With one, no T3 Code that is installed here is asked."""
+    run.stand_in(run.home + "/node", "#!/bin/sh\n[ \"$*\" = 'entry auth pairing create' ] || exit 1\ncat <<'END'\n" + out + "\nEND\n"); return {"T3_ACP_MCP_NODE": run.home + "/node", "T3_ACP_MCP_ENTRYPOINT": "entry"}
+
+
+def saved(run, path):
+    "The sign-in as it was saved, with how long it lasts instead of its times."
+    if not os.path.exists(path): return run.note("not saved")
+    a = json.load(open(path)); at = lambda k: time.mktime(time.strptime(a[k][:19], "%Y-%m-%dT%H:%M:%S"))
+    if a["expires_at"] not in KNOWN: a["lasts"] = round(at("expires_at") - at("issued_at"))
+    run.note("fresh", a["issued_at"].endswith("Z") and abs(at("issued_at") - time.mktime(time.gmtime())) < 120); run.note("saved", oct(os.stat(path).st_mode), list(a), {**a, "issued_at": "<time>", "expires_at": a["expires_at"] if a["expires_at"] in KNOWN else "<time>"}); os.remove(path)
+
+
+def signing_in(run):
+    "t3 auth with a token file."
+    own = run.config(run.t3 + "/t3.json", "http://127.0.0.1:1", "t3-home"); auth = run.t3 + "/t3-auth.json"; run("t3", "auth", "--no-restart", code=1)
+    with T3() as t3:
+        t3.say.update({"events/list": {"_meta": {"io.modelcontextprotocol/serverInfo": {"name": "T3 Code <Nightly>", "version": "0.1"}}, "events": [{"name": "a"}, {"name": "b"}]}, "orchestrator_capabilities": {"runtimeMode": "full-access"}})
+        os.mkdir(run.home + "/tokens", 0o700); token = run.write(run.home + "/tokens/token", " file-token\n")
+        def go_on(*args, **env): run("t3", "auth", "--no-restart", "--t3-url", t3.url, *args, **env); run.note("asked", t3.asked()); saved(run, auth)
+        go_on("--token-file", token); go_on("--token-file", "~/tokens/token", "--config", own); go_on("--token-file", run.home + "/none"); os.chmod(token, 0o644); go_on("--token-file", token); os.chmod(token, 0o600)
+        run.write(run.home + "/tokens/empty", " \n"); go_on("--token-file", run.home + "/tokens/empty"); os.symlink(token, run.home + "/tokens/link"); go_on("--token-file", run.home + "/tokens/link")
+        for ceiling in ("full-access", "auto", "approval-required", "", "new-mode"):
+            t3.say["orchestrator_capabilities"] = {"runtimeMode": ceiling}
+            for more in ([], ["--full-access"], ["--yolo"], ["--require-mode", "auto"], ["--require-mode", " Supervised "], ["--require-mode", "edits"]): go_on("--token-file", token, *more)
+        for more in (["--require-mode", "no"], ["--require-mode", "inherit"], ["--yolo", "--require-mode", "auto"], ["--full-access", "--require-mode", "FULL"]): go_on("--token-file", token, *more)
+        for name in ("no sign-in", "an error", "refused", "only a status"):
+            t3.say["orchestrator_capabilities"] = BAD[name]; go_on("--token-file", token); go_on("--token-file", token, "--full-access")
+        for said in ((401, "", "text/plain"), (200, {"error": {"code": 3, "message": "three"}}, "application/json"), {}, {"events": None}): t3.say["events/list"] = said; go_on("--token-file", token)
+        theirs = run.write(run.home + "/muse.json", {"relay": "http://127.0.0.1:1", "agent": "muse"}); go_on("--token-file", token, TINCAN_CONFIG=theirs); os.remove(own); go_on("--token-file", token, TINCAN_CONFIG=theirs)
+        saved(run, run.home + "/t3-auth.json")
+
+
+def approving(run):
+    "t3 auth in a browser, which this plays, and every way that can end."
+    own = run.config(run.t3 + "/t3.json", "http://127.0.0.1:1", "t3"); auth = run.t3 + "/t3-auth.json"; run.stand_in(run.home + "/bin/tailscale", "#!/bin/sh\necho nothing\necho ' 127.0.0.1'\n")
+    with T3() as t3:
+        resource, server, register, token = "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server", "/register", "/token?x=1"
+        ends = {"authorization_endpoint": t3.url + "/authorize?a=1&a=2&b=c%20d", "token_endpoint": t3.url + token, "registration_endpoint": t3.url + register}
+        def good():
+            t3.say.clear(); t3.say.update({resource: {"resource": t3.url + "/mcp?r", "authorization_servers": [t3.url]}, server: ends, register: {"client_id": "client <1>"}, token: {"access_token": "new-token", "refresh_token": " renew ", "expires_in": 3600, "scope": "a b"},
+                "events/list": {"events": [{"name": "a"}]}, "orchestrator_capabilities": {"runtimeMode": "full-access"}})
+        def ask(url):
+            try: r = urllib.request.urlopen(url, timeout=20)
+            except urllib.error.HTTPError as e: r = e
+            run.note("page", str(r.status), r.headers.get("Content-Type"), r.read().decode())
+        def go_on(*args, visits=("ok",), codes="Token: ABCD1234", **env):
+            p = subprocess.Popen([run.binary, "t3", "auth", "--no-restart", "--no-browser", "--t3-url", t3.url, *args], env={**run.environ(TZ="America/New_York", **pairing(run, codes)), "PATH": run.home + "/bin:/usr/bin:/bin", **env}, cwd=run.home, stdout=-1, stderr=-1, text=True)
+            seen, link = [], ""
+            for line in p.stdout:
+                seen.append(line)
+                if line.startswith("  http"): link = line.strip(); break
+            if link:
+                q = urllib.parse.parse_qsl(urllib.parse.urlsplit(link).query); d = dict(q); run.note("link", link.split("?")[0], [(k, len(v) if k in ("state", "code_challenge") else v) for k, v in q]); seen[-1] = "<link>\n"
+                query = lambda **a: d["redirect_uri"] + "?" + urllib.parse.urlencode(a)
+                for visit in visits: ask({"ok": query(code=" the code ", state=d["state"]), "elsewhere": d["redirect_uri"][:-8] + "other", "denied": query(error="access_denied", error_description="not & now", state=d["state"]), "another": query(code="x", state="y"), "no code": query(code=" ", state=d["state"])}[visit])
+            out, err = p.stdout.read(), p.stderr.read(); p.wait(60); run.note("auth", args, p.returncode, "".join(seen) + out, err); asked = t3.asked()
+            for i, a in enumerate(asked):
+                if a[1] == token:
+                    f = dict(urllib.parse.parse_qsl(a[5])); proof = f.pop("code_verifier"); f["proven"] = base64.urlsafe_b64encode(hashlib.sha256(proof.encode()).digest()).decode().rstrip("=") == d["code_challenge"]; asked[i] = (*a[:5], f)
+            run.note("asked", asked); saved(run, auth)
+        good(); go_on(); go_on("--listen-host", " 127.0.0.1 "); go_on("--remote-approve", "--full-access"); go_on("--listen-host", "nonsense host"); go_on(visits=("elsewhere", "ok"))
+        for visit in ("denied", "another", "no code"): go_on(visits=(visit,))
+        for codes in ("Issued client pairing token 1234.\n  Token: 3DJD9 x\n Expires at: 2026-12-03T00:06:52.051Z", "Pairing code: 12345678\nexpires: soon\nExpires: later", "see https://x.y/ABCDEFGH\nTOKEN1234", "code: abc\nlast-word", "Expires in: \nA Code : wxyz"): go_on(codes=codes, visits=("denied",))
+        # Each answer in turn is missing or wrong.
+        for path, said in ((resource, (404, "", "text/plain")), (resource, "{"), (resource, (302, "", "text/plain", {"Location": "http://127.0.0.1:1/"})), (resource, {}), (resource, {"authorization_servers": ["http://example.com"]}), (resource, {"authorization_servers": [""]}),
+                (server, (500, "", "text/plain")), (server, {}), (server, {**ends, "authorization_endpoint": "https://example.com/a"}), (server, {**ends, "token_endpoint": "http://u:p@" + t3.url[7:] + "/token"}), (server, {**ends, "token_endpoint": ""}), (server, {**ends, "registration_endpoint": "http://127.0.0.1:1/r"}), (server, {**ends, "registration_endpoint": ""}),
+                (register, (400, "secret", "text/plain")), (register, {}), (register, {"client_id": " "}), (token, (400, {"error": "secret"}, "application/json")), (token, {}), (token, {"access_token": "t"}), (token, {"access_token": " t ", "expires_in": -5}), (token, "no")):
+            good(); t3.say[path] = said; go_on()
+    run("t3", "auth", "--no-restart", "--no-browser", "--t3-url", t3.url, code=1)
+
+
 def played(case, binary):
     "What a case noted with one binary, and what went wrong."
     run = Runner(binary)
@@ -299,7 +378,7 @@ def played(case, binary):
 
 bad = 0
 only = sys.argv[4:]
-cases = [case for case in [routes_cli, routes_mcp, together, watching, looking] if not only or case.__name__ in only]
+cases = [case for case in [routes_cli, routes_mcp, together, watching, looking, signing_in, approving] if not only or case.__name__ in only]
 # Each has a home and a relay of its own, so they need not wait for each other.
 with concurrent.futures.ThreadPoolExecutor(6) as pool: ran = [(case, [pool.submit(played, case, binary) for binary in (go, other)]) for case in cases]
 for case, runs in ran:

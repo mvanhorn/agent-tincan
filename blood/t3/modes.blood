@@ -1,0 +1,59 @@
+namespace tincan.t3
+
+// The runtime modes of T3 Code, from asking for every step to asking for none.
+// A sign-in has a highest one, its ceiling.
+
+/// The mode a word stands for, "" for "", or `.None` when it is none.
+fn mode_named(raw: str) -> Option<str> {
+    .Some(match low(tincan.trim_space(raw)) {
+        "" => "",
+        "full-access" | "full" | "normal" | "yolo" => "full-access",
+        "auto" => "auto",
+        "auto-accept-edits" | "accept-edits" | "edits" => "auto-accept-edits",
+        "approval-required" | "supervised" | "approve" => "approval-required",
+        "inherit" => "inherit",
+        _ => return .None,
+    })
+}
+
+/// How much a mode allows, or `.None` for a mode that is not known.
+fn mode_rank(mode: str) -> Option<u64> {
+    match mode_named(mode) ?? "" {
+        "approval-required" => .Some(0),
+        "auto-accept-edits" => .Some(1),
+        "auto" => .Some(2),
+        "full-access" => .Some(3),
+        _ => .None,
+    }
+}
+
+/// Whether a sign-in with `ceiling` cannot act on a thread in `mode`. Not said
+/// of a mode that is not known.
+fn mode_below(ceiling: str, mode: str) -> bool {
+    if mode_rank(ceiling) is .Some(c) { if mode_rank(mode) is .Some(m) { return c < m } }
+    false
+}
+
+/// Whether `ceiling` is known and allows `mode`.
+fn mode_allowed(ceiling: str, mode: str) -> bool { mode_rank(ceiling) is .Some(_) && !mode_below(ceiling, mode) }
+
+/// The mode that --require-mode, --full-access and --yolo ask for, "" for none.
+fn required_mode(g: tincan.Given) -> str fails { Trouble } {
+    let given = tincan.value(g, "require-mode")
+    let .Some(mode) = mode_named(given) else { fail plain("invalid --require-mode ${tincan.quote(given)}: want full-access (or yolo), auto, auto-accept-edits, or approval-required (or supervised)") }
+    if mode == "inherit" { fail plain("invalid --require-mode \"inherit\": specify a concrete mode such as full-access, auto, auto-accept-edits, or approval-required") }
+    if !tincan.on(g, "full-access") && !tincan.on(g, "yolo") { return mode }
+    if mode != "" && mode != "full-access" { fail plain("--full-access/--yolo cannot be combined with --require-mode $given") }
+    "full-access"
+}
+
+/// The mode that --runtime-mode and --yolo give threads, `otherwise` for none.
+fn launch_mode(g: tincan.Given, otherwise: str) -> str fails { Trouble } {
+    let given = tincan.opt(g, "runtime-mode") ?? otherwise
+    let .Some(mode) = mode_named(given) else { fail plain("invalid --runtime-mode ${tincan.quote(given)}: want full-access (or yolo), auto, auto-accept-edits, approval-required (or supervised), or inherit") }
+    if tincan.on(g, "yolo") {
+        if mode != "" && mode != "full-access" { fail plain("--yolo cannot be combined with --runtime-mode $given") }
+        return "full-access"
+    }
+    if mode == "" { otherwise.clone() } else { mode }
+}

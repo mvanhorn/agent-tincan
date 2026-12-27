@@ -5,6 +5,7 @@ namespace tincan.t3
 fn shape(name: str) -> Option<tincan.Shape> {
     match name {
         "t3 watch" => .Some(tincan.Shape { takes: "notify events note", switches: "once", least: 1, most: 1 }),
+        "t3 auth" => .Some(tincan.Shape { takes: "t3-url t3-home token-file listen-host require-mode", switches: "remote-approve no-browser full-access yolo no-restart" }),
         "t3 threads" => .Some(tincan.Shape { takes: "t3-url t3-home project limit", switches: "running json" }),
         "t3 models" => .Some(tincan.Shape { takes: "t3-url t3-home", switches: "json" }),
         "t3 switch" => .Some(tincan.Shape { takes: "t3-url t3-home provider model effort", least: 1, most: 1 }),
@@ -16,6 +17,7 @@ fn shape(name: str) -> Option<tincan.Shape> {
 fn run(name: str, g: tincan.Given, mut h: tincan.Handover) -> Option<u8> needs { tincan.Main } {
     if (try tincan.whole(g, "limit", 0)) is .Err(_) { return .None }
     let done = match name {
+        "t3 auth" => try { auth_command(g)?; "" },
         "t3 threads" => try threads_command(g),
         "t3 models" => try models_command(g),
         "t3 switch" => try switch_command(g),

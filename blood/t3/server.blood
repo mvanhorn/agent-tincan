@@ -76,7 +76,7 @@ fn message(s: Server, method: str, params: Members) -> str {
 
 fn call_headers(s: Server, method: str, name: str) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = [
-        ("Authorization", "Bearer ${s.token.with { mut t => t.clone() }}"), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream"),
+        ("Authorization", tincan.trim_space("Bearer ${s.token.with { mut t => t.clone() }}")), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream"),
         ("MCP-Protocol-Version", PROTOCOL.clone()), ("MCP-Method", method.clone()),
     ]
     if name != "" { out.push(("MCP-Name", name.clone())) }
