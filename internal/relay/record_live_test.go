@@ -50,6 +50,37 @@ type stalledFile struct {
 
 func (f stalledFile) Write(p []byte) (int, error) { f.wait(); return f.WriteCloser.Write(p) }
 
+// peerResolver answers with a long list, new each time.
+type peerResolver struct{ nodeResolver }
+
+func (peerResolver) Peers(context.Context) ([]identity.Peer, error) {
+	ps := make([]identity.Peer, 500)
+	for i := range ps {
+		ps[i].ID, ps[i].DNSName = "n", strings.Repeat("x", 100)
+	}
+	return ps, nil
+}
+
+// Lists of peers that wait for the disk count toward what may wait.
+func TestRecordingCountsWaitingPeers(t *testing.T) {
+	release := make(chan struct{})
+	r := openRecording(t, RecordOptions{StateDir: recordState(t, nil), MaxQueued: 1 << 20, CloseWait: 100 * time.Millisecond})
+	t.Cleanup(func() { close(release) })
+	r.settle()
+	r.record(0, func() { <-release })
+	who := r.Resolver(peerResolver{}).(identity.PeerLister)
+	n := 0
+	for ; r.on.Load() && n < 100; n++ {
+		if ps, err := who.Peers(t.Context()); err != nil || len(ps) != 500 {
+			t.Fatalf("%d peers, %v", len(ps), err)
+		}
+	}
+	// Each holds 100 bytes of name for each of 500 peers, and more.
+	if n > 1<<20/(500*100) {
+		t.Errorf("%d lists were taken for a bound of 1 MiB", n)
+	}
+}
+
 // A disk that stops answering holds up no request, no lookup and no
 // shutdown. What piles up is bounded, and reaching the bound ends the
 // recording.

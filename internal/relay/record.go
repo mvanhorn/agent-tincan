@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/mvanhorn/agent-tincan/internal/client"
 	"github.com/mvanhorn/agent-tincan/internal/identity"
@@ -540,9 +541,22 @@ func (r *Recording) node(n identity.Node) nodeLine {
 	return l
 }
 
+// nodeBytes is about what n takes in memory.
+func nodeBytes(n identity.Node) int {
+	held := int(unsafe.Sizeof(identity.Peer{})) + len(n.ID) + len(n.Name) + len(n.User) + len(n.Key) + len(n.DNSName)
+	for _, t := range n.Tags {
+		held += int(unsafe.Sizeof(t)) + len(t)
+	}
+	for _, a := range n.Addrs {
+		held += int(unsafe.Sizeof(a))
+	}
+	return held
+}
+
 // lookup writes one question to Tailscale, and its answer when it is new.
-func (r *Recording) lookup(ctx context.Context, at time.Time, call, arg string, answer func() map[string]any, err error) {
-	r.record(0, func() {
+// The answer is kept until then and holds about held bytes.
+func (r *Recording) lookup(ctx context.Context, at time.Time, call, arg string, held int, answer func() map[string]any, err error) {
+	r.record(held, func() {
 		var a map[string]any
 		if err != nil {
 			m := r.message("")
@@ -586,7 +600,7 @@ type recordedResolver struct {
 func (v recordedResolver) WhoIs(ctx context.Context, addr string) (identity.Node, error) {
 	at := now()
 	n, err := v.who.WhoIs(ctx, addr)
-	v.r.lookup(ctx, at, "whois", addr, func() map[string]any { return map[string]any{"node": v.r.node(n)} }, err)
+	v.r.lookup(ctx, at, "whois", addr, nodeBytes(n), func() map[string]any { return map[string]any{"node": v.r.node(n)} }, err)
 	return n, err
 }
 
@@ -597,7 +611,7 @@ func (v recordedResolver) LookupNode(ctx context.Context, id string) (identity.N
 	}
 	at := now()
 	n, found, err := lk.LookupNode(ctx, id)
-	v.r.lookup(ctx, at, "node", id, func() map[string]any {
+	v.r.lookup(ctx, at, "node", id, nodeBytes(n), func() map[string]any {
 		if !found {
 			return map[string]any{"found": false}
 		}
@@ -613,7 +627,11 @@ func (v recordedResolver) Peers(ctx context.Context) ([]identity.Peer, error) {
 	}
 	at := now()
 	ps, err := pl.Peers(ctx)
-	v.r.lookup(ctx, at, "peers", "", func() map[string]any {
+	held := 0
+	for _, p := range ps {
+		held += nodeBytes(p.Node)
+	}
+	v.r.lookup(ctx, at, "peers", "", held, func() map[string]any {
 		lines := []nodeLine{}
 		for _, p := range ps {
 			l := v.r.node(p.Node)
@@ -632,7 +650,7 @@ func (v recordedResolver) NodeOnline(ctx context.Context, id string) (online, fo
 	}
 	at := now()
 	online, found, err = ns.NodeOnline(ctx, id)
-	v.r.lookup(ctx, at, "online", id, func() map[string]any { return map[string]any{"online": online, "found": found} }, err)
+	v.r.lookup(ctx, at, "online", id, 0, func() map[string]any { return map[string]any{"online": online, "found": found} }, err)
 	return online, found, err
 }
 

@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdh"
@@ -455,6 +456,29 @@ func (r *recordedRelay) trySubscribe(token, event, callback, secret string) stri
 	return string(raw)
 }
 
+// stream reads events of a gateway agent until the one that happen causes, and
+// hangs up.
+func (r *recordedRelay) stream(token, event string, happen func()) {
+	r.t.Helper()
+	ctx, cancel := context.WithTimeout(r.t.Context(), 20*time.Second)
+	defer cancel()
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "events/stream", "params": map[string]any{"name": event}})
+	req, _ := http.NewRequestWithContext(ctx, "POST", r.gateway+"/mcp", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	r.must(err)
+	defer resp.Body.Close()
+	happen()
+	for lines := bufio.NewScanner(resp.Body); lines.Scan(); {
+		if strings.HasPrefix(lines.Text(), "data:") && strings.Contains(lines.Text(), "request_id") {
+			return
+		}
+	}
+	r.t.Fatal("the stream ended without the event")
+}
+
 func newSigningSecret() string {
 	return "whsec_" + base64.StdEncoding.EncodeToString([]byte(rand.Text()))
 }
@@ -624,6 +648,10 @@ func TestRecordingReplays(t *testing.T) {
 	cs = now.mcp(access2)
 	now.tool(cs, "list_agents", nil)
 	cs.Close()
+	now.stream(access2, "inbox.request", func() {
+		_, err := alpha.Send(ctx, "web", "an event for a stream", envelope.KindAsk, "", false)
+		now.must(err)
+	})
 	bad, _ := http.NewRequest("POST", now.gateway+"/mcp", strings.NewReader(`{}`))
 	bad.Header.Set("Authorization", "Bearer "+secret("bad token", rand.Text()))
 	resp, err = http.DefaultClient.Do(bad)
@@ -825,6 +853,18 @@ func TestRecordingReplays(t *testing.T) {
 		if !slices.ContainsFunc(problems, func(p string) bool { return strings.HasPrefix(p, tc.kind) && !strings.Contains(p, "headers") }) {
 			t.Errorf("a changed %s of a %s was accepted: %q", tc.header, tc.kind, problems)
 		}
+	}
+	// It notices an event that a stream lost before its reader hung up.
+	_, problems = replay(t, rec.Dir(), func(p *replayer) {
+		p.alterBody = func(b []byte) []byte {
+			events := strings.SplitAfter(string(b), "\n\n")
+			return []byte(strings.Join(slices.DeleteFunc(events, func(e string) bool {
+				return strings.Contains(e, "notifications/events") && strings.Contains(e, "request_id")
+			}), ""))
+		}
+	})
+	if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, "events, recorded") }) {
+		t.Errorf("a lost event was accepted: %q", problems)
 	}
 	extra := func(h http.Header) { h.Set("Set-Cookie", "a=b"); h.Set("Mcp-Session-Id", "s") }
 	for what, change := range map[string]func(*replayer){"answer headers": func(p *replayer) { p.alterAnswer = extra }, "headers": func(p *replayer) { p.alter = extra }} {

@@ -91,19 +91,23 @@ type line struct {
 
 type replayBody struct {
 	JSON   json.RawMessage `json:"json"`
-	Events []struct {
-		Event string          `json:"event"`
-		ID    string          `json:"id"`
-		JSON  json.RawMessage `json:"json"`
-	} `json:"events"`
-	Form   url.Values `json:"form"`
-	Text   string     `json:"text"`
-	Base64 string     `json:"base64"`
-	Opaque *struct {
-		Bytes  int64  `json:"bytes"`
-		Type   string `json:"type"`
-		SHA256 string `json:"sha256"`
-	} `json:"opaque"`
+	Events []replayEvent   `json:"events"`
+	Form   url.Values      `json:"form"`
+	Text   string          `json:"text"`
+	Base64 string          `json:"base64"`
+	Opaque *replayOpaque   `json:"opaque"`
+}
+
+type replayOpaque struct {
+	Bytes  int64  `json:"bytes"`
+	Type   string `json:"type"`
+	SHA256 string `json:"sha256"`
+}
+
+type replayEvent struct {
+	Event string          `json:"event"`
+	ID    string          `json:"id"`
+	JSON  json.RawMessage `json:"json"`
 }
 
 type replayNode struct {
@@ -385,6 +389,8 @@ type replayer struct {
 	// alter and alterAnswer change the headers of each send and each answer
 	// before they are looked at.
 	alter, alterAnswer func(http.Header)
+	// alterBody changes the body of each answer.
+	alterBody func([]byte) []byte
 	// unsure is when the first request came that a cut-off recording lost,
 	// and maybe the differences since then. It is zero for a whole one.
 	unsure time.Time
@@ -1023,21 +1029,36 @@ func (p *replayer) request(l *line) {
 	p.mu.Unlock()
 	w := &directWriter{header: http.Header{}}
 	h.ServeHTTP(w, req)
-	if l.Gone {
+	what := fmt.Sprintf("request %d, %s %s", l.N, l.Method, l.Path)
+	if l.Gone && l.Status == 0 {
+		if w.status != 0 {
+			p.problem("%s: status %d, recorded no answer before the caller hung up", what, w.status)
+		}
+		return
+	}
+	if l.Gone && w.status == 0 {
+		p.problem("%s: no answer before the caller hung up, recorded status %d", what, l.Status)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
+	got := w.body.Bytes()
+	if p.alterBody != nil {
+		got = p.alterBody(got)
+	}
 	if p.alterAnswer != nil {
 		p.alterAnswer(w.sent)
 	}
-	what := fmt.Sprintf("request %d, %s %s", l.N, l.Method, l.Path)
 	p.note(what, p.ids.times(l.End, time.Now().UTC()))
 	if w.status != l.Status {
-		p.problem("%s: status %d, recorded %d: %s", what, w.status, l.Status, w.body.Bytes())
+		p.problem("%s: status %d, recorded %d: %s", what, w.status, l.Status, got)
 		return
 	}
 	p.note(what+" answer headers", p.ids.headers(l.Got, w.sent, l.Hidden))
-	p.note(what+" answer", p.ids.body(l.answered, w.body.Bytes()))
+	if l.Gone {
+		p.note(what+" answer", p.ids.begun(l.answered, got))
+	} else {
+		p.note(what+" answer", p.ids.body(l.answered, got))
+	}
 }
 
 // idMap lines up what the recorded relay made up with what the replay did.
@@ -1366,32 +1387,15 @@ func (m *idMap) body(rec *replayBody, got []byte) []string {
 		}
 		return nil
 	}
-	compare := func(r, g json.RawMessage) []string {
-		var rv, gv any
-		if err := json.Unmarshal(g, &gv); err != nil {
-			return []string{fmt.Sprintf("not JSON: %.200q", g)}
-		}
-		_ = json.Unmarshal(r, &rv)
-		return m.compare("", rv, gv)
-	}
 	switch {
 	case rec.JSON != nil:
-		return compare(rec.JSON, got)
+		return m.json(rec.JSON, got)
 	case rec.Events != nil:
-		var data [][]byte
-		for l := range bytes.Lines(got) {
-			if d, ok := bytes.CutPrefix(l, []byte("data: ")); ok {
-				data = append(data, d)
-			}
+		return m.events(rec.Events, eventsOf(got))
+	case rec.Base64 != "":
+		if base64.StdEncoding.EncodeToString(got) != rec.Base64 {
+			return []string{fmt.Sprintf("%d other bytes", len(got))}
 		}
-		if len(data) != len(rec.Events) {
-			return []string{fmt.Sprintf("%d events, recorded %d", len(data), len(rec.Events))}
-		}
-		var out []string
-		for i, e := range rec.Events {
-			out = append(out, compare(e.JSON, data[i])...)
-		}
-		return out
 	case rec.Text != "":
 		return m.text("text", rec.Text, string(got))
 	case rec.Opaque != nil && rec.Opaque.SHA256 != "":
@@ -1400,8 +1404,134 @@ func (m *idMap) body(rec *replayBody, got []byte) []string {
 		}
 	case rec.Opaque != nil && rec.Opaque.Type != "text/html" && int64(len(got)) != rec.Opaque.Bytes: // a page has values with stand-ins of another length
 		return []string{fmt.Sprintf("%d bytes, recorded %d", len(got), rec.Opaque.Bytes)}
+	case rec.Form != nil:
+		return []string{"a form, which no answer or send of the relay is"}
+	case rec.Opaque == nil: // a stream without events
+		return m.events(nil, eventsOf(got))
 	}
 	return nil
+}
+
+// begun compares an answer whose caller hung up. The replay has to have all
+// that the recorded relay wrote until then. It can have a little more: the
+// recorded relay may have seen the caller leave just before its next write.
+func (m *idMap) begun(rec *replayBody, got []byte) []string {
+	if rec != nil && rec.Opaque != nil {
+		if n := rec.Opaque.Bytes; int64(len(got)) > n {
+			got = got[:n]
+		}
+		return m.body(rec, got)
+	}
+	if rec != nil && (rec.JSON != nil || rec.Text != "" || rec.Base64 != "" || rec.Form != nil) {
+		return m.body(rec, got)
+	}
+	var want []replayEvent
+	if rec != nil {
+		want = rec.Events
+	}
+	if n := len(want); n > 0 && want[n-1].JSON == nil {
+		want = want[:n-1] // the write that failed
+	}
+	have := eventsOf(got)
+	if len(have) == len(want)+1 {
+		have = have[:len(want)]
+	}
+	return m.events(want, have)
+}
+
+func (m *idMap) json(rec, got json.RawMessage) []string {
+	var rv, gv any
+	if err := json.Unmarshal(got, &gv); err != nil {
+		return []string{fmt.Sprintf("not JSON: %.200q", got)}
+	}
+	_ = json.Unmarshal(rec, &rv)
+	return m.compare("", rv, gv)
+}
+
+func (m *idMap) events(rec, got []replayEvent) []string {
+	if len(got) != len(rec) {
+		return []string{fmt.Sprintf("%d events, recorded %d", len(got), len(rec))}
+	}
+	var out []string
+	for i, e := range rec {
+		out = append(out, m.compare("event", e.Event, got[i].Event)...)
+		out = append(out, m.compare("id", e.ID, got[i].ID)...)
+		if e.JSON != nil || got[i].JSON != nil {
+			out = append(out, m.json(e.JSON, got[i].JSON)...)
+		}
+	}
+	return out
+}
+
+// eventsOf takes an event stream apart.
+func eventsOf(raw []byte) []replayEvent {
+	var out []replayEvent
+	for block := range strings.SplitSeq(string(raw), "\n\n") {
+		var e replayEvent
+		var data []string
+		for l := range strings.SplitSeq(block, "\n") {
+			switch name, v, _ := strings.Cut(l, ":"); name {
+			case "event":
+				e.Event = strings.TrimPrefix(v, " ")
+			case "id":
+				e.ID = strings.TrimPrefix(v, " ")
+			case "data":
+				data = append(data, strings.TrimPrefix(v, " "))
+			}
+		}
+		if data != nil {
+			e.JSON = json.RawMessage(strings.Join(data, "\n"))
+		}
+		if data != nil || e.Event != "" {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// The comparison of answers notices each of these.
+func TestReplayComparesBodies(t *testing.T) {
+	stream := "event: message\nid: 1\ndata: {\"a\":1}\n\n: still here\n\nid: 2\ndata: {\"a\":2}\n\n"
+	two := &replayBody{Events: []replayEvent{{"message", "1", json.RawMessage(`{"a":1}`)}, {"", "2", json.RawMessage(`{"a":2}`)}}}
+	cut := &replayBody{Events: append(slices.Clone(two.Events), replayEvent{Event: "message"})}
+	upload := &replayBody{Base64: base64.StdEncoding.EncodeToString([]byte("line one"))}
+	more := stream + "id: 3\ndata: {\"a\":3}\n\n"
+	for _, tc := range []struct {
+		what       string
+		rec        *replayBody
+		got        string
+		same, gone bool // without and with a caller that hung up
+	}{
+		{"the same stream", two, stream, true, true},
+		{"one event more", two, more, false, true},
+		{"two events more", two, more + more[len(stream):], false, false},
+		{"an event less", two, stream[:strings.Index(stream, "id: 2")], false, false},
+		{"another event", two, strings.Replace(stream, `"a":2`, `"a":3`, 1), false, false},
+		{"another cursor", two, strings.Replace(stream, "id: 2", "id: 9", 1), false, false},
+		{"another name", two, strings.Replace(stream, "message", "error", 1), false, false},
+		{"no stream", two, "", false, false},
+		{"a write that failed", cut, more, false, true},
+		{"nothing after a write that failed", cut, stream, false, true},
+		{"events where there were none", &replayBody{}, stream, false, false},
+		{"the same upload", upload, "line one", true, true},
+		{"an upload changed in place", upload, "line two", false, false},
+		{"no upload", upload, "", false, false},
+		{"a file cut short", &replayBody{Opaque: opaqueOf("line")}, "line one", false, true},
+		{"another file cut short", &replayBody{Opaque: opaqueOf("lone")}, "line one", false, false},
+		{"less of a file", &replayBody{Opaque: opaqueOf("line one")}, "line", false, false},
+	} {
+		if d := newIDMap().body(tc.rec, []byte(tc.got)); (d == nil) != tc.same {
+			t.Errorf("%s: %q", tc.what, d)
+		}
+		if d := newIDMap().begun(tc.rec, []byte(tc.got)); (d == nil) != tc.gone {
+			t.Errorf("%s, and the caller hung up: %q", tc.what, d)
+		}
+	}
+}
+
+func opaqueOf(s string) *replayOpaque {
+	h := sha256.Sum256([]byte(s))
+	return &replayOpaque{Bytes: int64(len(s)), SHA256: hex.EncodeToString(h[:])}
 }
 
 // standInHosts replaces the webhook hosts of the state in dir, which the
