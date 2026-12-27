@@ -19,9 +19,7 @@ fn named_relay(path: str) -> str needs { std.sys.Env, std.sys.Fs } {
 
 /// The config at `path`. A relay that only the Go program reaches is for it.
 fn relay_config(path: str) -> tincan.Config needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Trouble } {
-    let to_go = Trouble { kind: .ForGo, text: "" }
-    for v in ["TINCAN_PROXY", "HTTP_PROXY", "http_proxy"] { if tincan.env_or(v) != "" { fail to_go } }
-    tincan.read_config(path, tincan.env_or("TINCAN_RELAY")) catch { tincan.NeedsGo { .. } => fail to_go }
+    tincan.load_config_at(path) catch { tincan.NeedsGo { .. } => fail Trouble { kind: .ForGo, text: "" } }
 }
 
 /// Prints what it finds, and says whether nothing is broken.
@@ -123,7 +121,7 @@ fn auth_check(a: Signin, path: str) -> Check needs { std.sys.Clock } {
     let detail = "credentials valid in $file (origin ${a.origin}"
     if a.source != "" { detail.push(", source ${a.source}") }
     if tincan.trim_space(a.refresh) != "" { detail.push(", refresh_token present") }
-    let .Some(ends) = set_time(a.expires) else { return check("t3 auth", "ok", "$detail)", "") }
+    let .Some(ends) = tincan.set_time(a.expires) else { return check("t3 auth", "ok", "$detail)", "") }
     let left = ends - std.sys.Clock.wall().ns
     if left <= 0 { return check("t3 auth", "fail", "T3 OAuth token in $file expired at ${whole_second(a.expires)}", "Run `tincan t3 auth --config $path` to re-authorize.") }
     detail.push(", expires in ${hours_text(left)})")
@@ -154,31 +152,6 @@ fn events_check(s: Server) -> Check needs { Stay } {
     if !missing.is_empty() { return check("t3 events", "fail", "$server is missing required MCP events: ${std.text.join(missing, ", ")}", "Upgrade T3 Code Nightly to a build that exposes thread.run_settled, thread.needs_input, thread.input_resolved, and pr.watch_wake on /mcp.") }
     if (try try_events(s, SETTLED, LOOK_MS)) is .Err(e) { return check("t3 events", "fail", "events/stream probe at ${s.origin} failed: ${e.text}", "Confirm T3 Code Nightly supports SEP-3415 SSE streaming on /mcp and re-run `tincan t3 auth` if unauthorized.") }
     check("t3 events", "ok", "$server (${has.len()} SEP-3415 event types; events/stream handshake ok)", "")
-}
-
-/// The mode the installed service gives threads.
-fn service_mode(home: str) -> str needs { std.sys.Fs } {
-    let plist = std.bytes.to_str(std.sys.Fs.read("$home/Library/LaunchAgents/$LABEL.plist") ?? []) ?? ""
-    if plist_value(plist, "<string>--runtime-mode</string>") is .Some(v) { if mode_word(v) == v && v != "" { return v } }
-    let unit = std.bytes.to_str(std.sys.Fs.read("$home/.config/systemd/user/$UNIT") ?? []) ?? ""
-    for line in unit.split("\n") {
-        if !line.starts_with("ExecStart=") { continue }
-        let at = line.rfind("--runtime-mode") catch { NotFound => continue }
-        let rest = line[at + "--runtime-mode".len()..].clone()
-        if rest.starts_with("'") { rest = rest[1..].clone() }
-        let value = tincan.trim_space(rest)
-        if value.starts_with("'") { value = value[1..].clone() }
-        let mode = mode_word(value)
-        if mode != "" { return mode }
-    }
-    "full-access"
-}
-
-/// The small letters and hyphens `s` begins with.
-fn mode_word(s: str) -> str {
-    let n: u64 = 0
-    while n < s.len() && (s.byte(n) >= 'a' && s.byte(n) <= 'z' || s.byte(n) == '-') { n += 1 }
-    s[0..n].clone()
 }
 
 /// Whether the sign-in may act on threads in the mode that the bridge gives

@@ -218,7 +218,7 @@ struct Calls { until: u64 = 0, names_held: bool = false, hook: bool = false }
 /// Runs `body` with a caller for the relay and config `g` names, or returns
 /// `.None` when Go must run the command.
 fn with_relay(g: Given, how: Calls, mut h: Handover, body: Caller -> Result<End, ToolError>) -> Option<u8> needs { Work, std.sys.Env, std.sys.FsSys } {
-    for v in ["TINCAN_PROXY", "HTTP_PROXY", "http_proxy"] { if env_or(v) != "" { return .None } }
+    if names_proxy() { return .None }
     let chosen = chosen_config(g) catch { NeedsGo { .. } => return .None }
     let path = if chosen != "" { chosen } else { config_path() catch { NeedsGo { .. } => return .None } }
     let over = value(g, "relay")

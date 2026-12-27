@@ -12,11 +12,13 @@ fn num(v: std.json.Value, key: str) -> i64 {
 }
 
 /// A time in relay JSON as Unix nanoseconds, or `.None` when absent or zero.
-fn when(v: std.json.Value, key: str) -> Option<i64> {
-    let s = field(v, key)
-    if s == "" || s.starts_with("0001-") { return .None }
-    moment(s)
-}
+fn when(v: std.json.Value, key: str) -> Option<i64> { set_time(field(v, key)) }
+
+/// Whether a time is there and not the one that Go writes for none.
+fn is_set(time: str) -> bool { time != "" && !time.starts_with("0001-") }
+
+/// A time as Unix nanoseconds, or `.None` when it is not set.
+fn set_time(time: str) -> Option<i64> { if is_set(time) { moment(time) } else { .None } }
 
 /// The last moment handled here, in 2258. Sums with a later one might not fit.
 const LAST_MOMENT: i64 = 9_100_000_000 * SECOND

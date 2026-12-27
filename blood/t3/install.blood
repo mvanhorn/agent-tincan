@@ -5,7 +5,9 @@ namespace tincan.t3
 const LABEL: str = "com.agenttincan.t3"
 const UNIT: str = "tincan-t3.service"
 
-fn service_file(home: str) -> str { if std.os.target() is .MacOs { "$home/Library/LaunchAgents/$LABEL.plist" } else { "$home/.config/systemd/user/$UNIT" } }
+fn plist_path(home: str) -> str { "$home/Library/LaunchAgents/$LABEL.plist" }
+fn unit_path(home: str) -> str { "$home/.config/systemd/user/$UNIT" }
+fn service_file(home: str) -> str { if std.os.target() is .MacOs { plist_path(home) } else { unit_path(home) } }
 
 /// What stands between the first `from` in `text` and the `to` after it.
 fn between(text: str, from: str, to: str) -> Option<str> {
@@ -33,6 +35,31 @@ fn service_config(text: str) -> str {
         if line.starts_with("Environment=\"TINCAN_CONFIG=") && line.ends_with("\"") { return tincan.trim_space(line["Environment=\"TINCAN_CONFIG=".len()..line.len() - 1]) }
     }
     ""
+}
+
+/// The mode the installed service gives threads.
+fn service_mode(home: str) -> str needs { std.sys.Fs } {
+    let plist = std.bytes.to_str(std.sys.Fs.read(plist_path(home)) ?? []) ?? ""
+    if plist_value(plist, "<string>--runtime-mode</string>") is .Some(v) { if mode_word(v) == v && v != "" { return v } }
+    let unit = std.bytes.to_str(std.sys.Fs.read(unit_path(home)) ?? []) ?? ""
+    for line in unit.split("\n") {
+        if !line.starts_with("ExecStart=") { continue }
+        let at = line.rfind("--runtime-mode") catch { NotFound => continue }
+        let rest = line[at + "--runtime-mode".len()..].clone()
+        if rest.starts_with("'") { rest = rest[1..].clone() }
+        let value = tincan.trim_space(rest)
+        if value.starts_with("'") { value = value[1..].clone() }
+        let mode = mode_word(value)
+        if mode != "" { return mode }
+    }
+    "full-access"
+}
+
+/// The small letters and hyphens `s` begins with.
+fn mode_word(s: str) -> str {
+    let n: u64 = 0
+    while n < s.len() && (s.byte(n) >= 'a' && s.byte(n) <= 'z' || s.byte(n) == '-') { n += 1 }
+    s[0..n].clone()
 }
 
 /// Restarts the bridge if it runs as a service with this config, and says so.

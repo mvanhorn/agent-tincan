@@ -43,7 +43,7 @@ fn mind_signin(b: Bridge, mut k: Keeping) needs { Running } {
     k.checked = .Some(since)
     let path = b.at.auth.clone()
     let a = load_auth(path) catch { Trouble { .. } => return }
-    let .Some(ends) = set_time(a.expires) else { return }
+    let .Some(ends) = tincan.set_time(a.expires) else { return }
     let now = std.sys.Clock.wall()
     let left = ends - now.ns
     if a.refresh != "" && left <= RENEW_NS {

@@ -101,7 +101,9 @@ fn rpc(s: Server, method: str, name: str, params: Members, limit_ms: u64) -> std
     let v = std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => fail plain(if good { "decode T3 MCP $method JSON-RPC: it is not valid JSON" } else { "T3 MCP $method returned HTTP ${r.status}" }) }
     if told_error(v) is .Some(e) { fail e }
     if !good { fail plain("T3 MCP $method returned HTTP ${r.status}") }
-    tincan.node(v, "result")
+    let res = tincan.node(v, "result")
+    if !(v.get_view("result") is .Some(_)) || !res.is_null() && !res.is_object() { fail plain("decode $method${if name == "" { "" } else { " ($name)" }}: it is not valid JSON") }
+    res
 }
 
 /// Calls a tool and does not look at what it returns.

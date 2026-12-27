@@ -225,8 +225,10 @@ fn fork_thread(s: Server, w: Wish) -> (str, str) needs { Wire } fails { Trouble 
 }
 
 fn organize(s: Server, w: Wish) -> str needs { Wire } fails { Trouble } {
+    // The sum with a longer one would not fit, which would end the bridge.
     let now = std.sys.Clock.wall().ns
-    let until = if w.action == "snooze" { std.time.format_rfc3339(std.time.Timestamp { ns: (now + w.snooze) / tincan.SECOND * tincan.SECOND }) } else { "" }
+    let span = std.num.min(w.snooze, tincan.LAST_MOMENT - now)
+    let until = if w.action == "snooze" { std.time.format_rfc3339(std.time.Timestamp { ns: (now + span) / tincan.SECOND * tincan.SECOND }) } else { "" }
     let a = members()
     a.always("threadId", w.thread)
     a.always("action", w.action)

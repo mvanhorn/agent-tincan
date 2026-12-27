@@ -89,8 +89,7 @@ fn sorted_object(list: Vec<(str, str)>) -> str {
 /// Whether `text`, a time, was more than `KEEP_NS` before `now`. One that was
 /// never set is not.
 fn long_past(text: str, now: i64) -> bool {
-    if text == "" || text.starts_with("0001-") { return false }
-    if tincan.moment(text) is .Some(at) { now - at > KEEP_NS } else { false }
+    if tincan.set_time(text) is .Some(at) { now - at > KEEP_NS } else { false }
 }
 
 /// An ask sent from a T3 Code thread, and what came of its reply.
@@ -161,7 +160,7 @@ fn update_routes(path: str, change: (mut Vec<(str, Route)>) -> ()) needs { std.s
     let now = std.sys.Clock.wall().ns
     let kept: Vec<(str, str)> = []
     for (id, r) in all {
-        let at = if r.updated == "" || r.updated.starts_with("0001-") { r.created.clone() } else { r.updated.clone() }
+        let at = if tincan.is_set(r.updated) { r.updated.clone() } else { r.created.clone() }
         if !long_past(at, now) { kept.push((id.clone(), route_text(r))) }
     }
     write_private(path, "${tincan.pretty(if kept.is_empty() { "{}" } else { "{\"routes\":${sorted_object(kept)}}" })}\n")?

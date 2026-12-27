@@ -85,7 +85,7 @@ fn reply_in(v: std.json.Value) -> Option<Reply> {
     let r = tincan.node(v, "reply")
     if r.is_null() { return .None }
     let ask = tincan.node(v, "request")
-    .Some(Reply { id: tincan.field(ask, "id"), to: tincan.field(ask, "to"), status: tincan.field(v, "status"), from: tincan.field(r, "from"), said: tincan.field(r, "status"), text: tincan.field(r, "body"), generation: tincan.num(r, "generation"), at: set_time(tincan.field(r, "created_at")) })
+    .Some(Reply { id: tincan.field(ask, "id"), to: tincan.field(ask, "to"), status: tincan.field(v, "status"), from: tincan.field(r, "from"), said: tincan.field(r, "status"), text: tincan.field(r, "body"), generation: tincan.num(r, "generation"), at: tincan.set_time(tincan.field(r, "created_at")) })
 }
 
 /// The generation of a reply. A relay too old to count them has one.

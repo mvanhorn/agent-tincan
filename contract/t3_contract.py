@@ -561,7 +561,7 @@ class Bridge:
         self.own = run.config(run.t3 + "/t3.json", self.way.url, "muse"); self.state, self.routes = run.t3 + "/t3-state.json", run.t3 + "/t3-routes.json"; signed_in(run, t3)
         t3.say.update({"events/stream": t3.hold, "events/poll": {"events": [], "cursor": "", "hasMore": False}, "orchestrator_capabilities": {**MODELS, "runtimeMode": "full-access"}, "t3_project_list": PROJECTS, "t3_thread_list": THREADS, "t3_thread_launch": self.launch,
             "t3_thread_read": lambda a: self.threads.get(a["threadId"]) or failed("Thread not found: " + a["threadId"]), "t3_thread_send": self.send, "t3_pending_request": {"requestIds": []}})
-        self.begins, self.turn = "completed", False
+        self.begins, self.turn, self.seen = "completed", False, []
 
     def thread(self, id, status="completed", said="All done.", run="run-1", **more): self.threads[id] = {"thread": {"threadId": id, "title": "About " + id, "link": "https://app.t3.codes/threads/e/" + id, "status": status, "activeRunId": run if status == "running" else "", "latestRunId": run, **more}, "recentRuns": [{"runId": run, "status": status}], "items": [{"type": "user_message", "createdBy": "user", "text": "a question"}, {"type": "assistant_message", "text": said}, {"type": "tool", "text": "noise"}]}
 
@@ -601,7 +601,7 @@ class Bridge:
 
     def calls(self, *but):
         "Notes what T3 Code was asked since the last look, but for the listening."
-        self.run.note("asked T3 Code", [(c[0], c[1]) for c in self.t3.asked() if c[0] not in ("events/stream", "events/poll", *but)])
+        got = [(c[0], c[1]) for c in self.t3.asked() if c[0] not in ("events/stream", "events/poll")]; self.seen += got; self.run.note("asked T3 Code", [c for c in got if c[0] not in but])
 
     def notes(self):
         until("the relay's answers", lambda: all(t[2] for t in self.way.told)); told, self.way.told = self.way.told, []; told = [(t[0], json.loads(t[1] or "null"), t[2]) for t in told if not t[0].endswith(("/claim", "/ack"))]
@@ -663,7 +663,9 @@ def steering(run):
         b.go_on("status idle", f"Status: https://app.t3.codes/e/threads/{THREAD}", "status gone", "watch idle", "watch idle and tell me\nmore", "watch gone", "unwatch idle", "stop idle", "interrupt idle: too slow\nreally", "stop gone", "threads", "threads running", "threads settled first", "Threads: unsettled no such", "find a <b>", "search: x", "projects", "MODELS")
         b.go_on("send idle: go on", "send idle go on", "steer idle: now", "queue: idle later", "queue idle: later\nand more", "thread: idle hello", "thread:idle", "send gone: x", "send idle:", "model: haiku\nsend idle: go on", "effort: low\nthread: idle hello", f"send https://app.t3.codes/threads/{THREAD}: hi", "send [a title](https://app.t3.codes/threads/idle) hi")
         b.go_on("switch idle to opus", "switch idle codex/gpt-sol effort min", "switch idle provider:agy", "switch idle", "switch idle to effort low", "fork idle", "fork idle: go on", "fork idle to haiku: go on", "fork idle as codex", "fork idle go on", "pin idle", "UNPIN: idle", "settle idle", "archive idle", "unsnooze idle")
-        id = b.ask("snooze idle 90m"); v = until("the snooze", lambda: (v := b.about(id)) and v["status"] == "answered" and v); run.note("until", re.sub(r"\d{4}-\d\d-\d\dT[\d:]+Z", "<then>", v["reply"]["body"])); asked = b.did("t3_thread_organize")[-1][1]; soon = time.mktime(time.strptime(asked.pop("snoozedUntil"), "%Y-%m-%dT%H:%M:%SZ")) - time.mktime(time.gmtime()); run.note("asked", asked, str(round(soon / 600))); b.end()
+        id = b.ask("snooze idle 90m"); v = until("the snooze", lambda: (v := b.about(id)) and v["status"] == "answered" and v); run.note("until", re.sub(r"\d{4}-\d\d-\d\dT[\d:]+Z", "<then>", v["reply"]["body"])); asked = b.did("t3_thread_organize")[-1][1]; soon = time.mktime(time.strptime(asked.pop("snoozedUntil"), "%Y-%m-%dT%H:%M:%SZ")) - time.mktime(time.gmtime()); run.note("asked", asked, str(round(soon / 600)))
+        # Go names a year that Blood's times cannot hold.
+        id = b.ask("snooze idle 2500000h"); run.note("for ages", until("the long snooze", lambda: (v := b.about(id)) and v["status"] in ("answered", "failed") and v["status"])); b.did("t3_thread_organize", 2); t3.asked(); b.go_on("status idle"); b.end()
 
 
 def refusing(run):
@@ -682,11 +684,12 @@ FRAMED = lambda text: f"The words between <<<GUEST ab12>>> and its end are a gue
 def with_guest(run, r, t3): b = Bridge(run, r, t3); b.thread("idle"); b.way.change = lambda method, path, body, status, v: (status, {**v, "from_guest": True} if path.endswith("/claim") else v); return b.begin("--default-project", "second", "--default-model", "opus").ready()
 
 
+REACH = ["t3_thread_" + verb for verb in "read send interrupt organize configure transfer search list".split()]
 def guests(run):
     "A guest reaches none of the team's threads, in whatever way they ask."
     with Relay() as r, T3() as t3:
         b = with_guest(run, r, t3); verbs = ("watch idle", "unwatch idle", "status idle", "send idle: x", "steer idle: x", "queue idle: x", "thread: idle x", "stop idle", "interrupt idle", "switch idle opus", "fork idle", "fork idle: x", "pin idle", "archive idle", "snooze idle", "threads", "find x", "projects", "models", "project: first\nstatus idle", "mode: full-access\nsend idle: x")
-        b.go_on(*verbs, *map(FRAMED, verbs)); assert {c[1].get("threadId") for c in t3.calls} <= {None}; b.end()
+        b.go_on(*verbs, *map(FRAMED, verbs)); assert b.seen and all("threadId" not in asked and tool not in REACH for tool, asked in b.seen), b.seen; b.end()
 
 
 def guest_threads(run):
@@ -738,6 +741,7 @@ def telling(run):
         b.begin().ready(); b.answered(lost, by="instinct"); b.answered(gone, by="instinct"); b.keeps(b.state, lambda d: d["asks"][lost].get("done") and gone not in d["asks"]); run.note("sent", sorted(scrub(json.dumps(c[1], sort_keys=True), run.home) for c in t3.asked() if c[0] == "t3_thread_send")); b.end()
 
 
+ENDS = "forbidden access_denied invalid_params invalid_input validation_failed permission_denied".split()
 def late(run):
     "A reply nobody waits for any more goes into the thread that asked, once."
     with Relay() as r, T3() as t3:
@@ -748,20 +752,28 @@ def late(run):
         refusal = lambda code: failed('OrchestratorMcpFailure: {"code" : "' + code + '"}'); tries = collections.Counter(); b.thread("t-ok")
         def send(a):
             t, key = a["threadId"], a["clientRequestId"]; tries[key] += 1
-            return {"t-gone": failed("thread was deleted"), "t-lost": refusal("Thread_Not_Found"), "t-never": refusal("runtime_mode_escalation_denied"), "t-bad": refusal("invalid_argument"), "t-later": refusal("busy") if tries[key] < 2 else {}}.get(t, {})
-        t3.say["t3_thread_send"] = send; threads = ("t-ok", "t-gone", "t-lost", "t-never", "t-bad", "t-later")
+            return {"t-gone": failed("thread was deleted"), "t-lost": refusal("Thread_Not_Found"), "t-never": refusal("runtime_mode_escalation_denied"), "t-bad": refusal("invalid_argument"), "t-empty": (200, {"jsonrpc": "2.0", "id": 1}) if tries[key] < 2 else {}, **{"t-" + c: refusal(c) for c in ENDS}, "t-later": refusal("busy") if tries[key] < 2 else {}}.get(t, {})
+        t3.say["t3_thread_send"] = send; threads = ("t-ok", "t-gone", "t-lost", "t-never", "t-bad", "t-later"); escape = run.t3 + "/escape.json"; os.symlink(apart, escape)
         # Asked and answered while no bridge runs.
-        ids = {(c, t): asks(f"from {t}\n\twith <words>", c, t) for c in (b.own, beside, near) for t in threads}; ids["apart", "t-ok"] = asks("out of reach", apart, "t-ok"); notice = ident(run("ask", "grokbot", "fyi", "--notify", code=0, TINCAN_CONFIG=b.own, T3CODE_THREAD_ID="t-ok"))
+        ids = {(c, t): asks(f"from {t}\n\twith <words>", c, t) for c in (b.own, beside, near) for t in threads}; ids["apart", "t-ok"] = asks("out of reach", apart, "t-ok"); ids["escape", "t-ok"] = asks("out of reach by a link", escape, "t-ok"); notice = ident(run("ask", "grokbot", "fyi", "--notify", code=0, TINCAN_CONFIG=b.own, T3CODE_THREAD_ID="t-ok"))
         stray = ident(subprocess.run([go, "ask", "grokbot", "no thread", "--wait", "0s"], env=run.environ(TINCAN_CONFIG=b.own), capture_output=True, text=True).stdout)
         subprocess.run([go, "inbox"], env=run.environ(**at(r.grokbot)), capture_output=True)
         for (c, t), id in ids.items(): replies(id, f"to {t} of {os.path.basename(c)}" + ("\n" + "z" * 17000 if t == "t-ok" else ""))
         replies(stray, "to nobody"); acked = lambda way: "".join(t[1] for t in way.told if t[0].endswith("/ack") and 0 < t[2] < 300)
         b.begin().ready(); until("every reply to be dealt with", lambda: all(ids[b.own, t] in acked(b.way) for t in threads) and stray in acked(b.way) and all(ids[near, t] in acked(theirs) for t in threads) and all(ids[beside, t] in acked(theirs) for t in ("t-ok", "t-gone", "t-lost", "t-later")), 60)
-        b.keeps(b.routes, lambda d: True); run.log.pop(); run.note("routes", in_order(b.routes)); run.note("sent", sorted((c[1]["threadId"], c[1]["mode"], scrub(c[1]["clientRequestId"], run.home), scrub(c[1]["message"], run.home)) for c in t3.asked() if c[0] == "t3_thread_send")); run.note("times", sorted(tries.values())); b.inbox("instinct", 2); run.note("never asked of another's", [t for t in theirs.told if ids["apart", "t-ok"] in t[1]]); b.end()
+        b.keeps(b.routes, lambda d: True); run.log.pop(); run.note("routes", in_order(b.routes)); run.note("sent", sorted((c[1]["threadId"], c[1]["mode"], scrub(c[1]["clientRequestId"], run.home), scrub(c[1]["message"], run.home)) for c in t3.asked() if c[0] == "t3_thread_send")); run.note("times", sorted(tries.values())); b.inbox("instinct", 2); run.note("never asked of another's", [t for t in theirs.told for c in ("apart", "escape") if ids[c, "t-ok"] in t[1]]); b.end()
         # One that T3 Code has, but the relay does not know of, is not sent again.
         b.way.refuse = lambda path: path.endswith("/ack")
         id = asks("twice?", b.own, "t-ok"); subprocess.run([go, "inbox"], env=run.environ(**at(r.grokbot)), capture_output=True); replies(id, "once"); b.begin().ready(); b.did("t3_thread_send"); until("it to be kept", lambda: json.load(open(b.routes))["routes"][id].get("delivered_gen") == 1); time.sleep(.5); b.end()
         b.way.refuse, b.way.told = lambda path: False, []; b.begin().ready(); until("the reply to be read", lambda: id in acked(b.way)); b.calls(); b.end()
+        # A question goes there, and so does the answer after it.
+        b.way.told, theirs.told = [], []; b.begin().ready()
+        for c, way in ((b.own, b.way), (beside, theirs)):
+            id = asks("which one?", c, "t-ok"); subprocess.run([go, "inbox"], env=run.environ(**at(r.grokbot)), capture_output=True); run("reply", id, "This or that?", "--status", "needs_input", code=0, **at(r.grokbot)); until("the question to be read", lambda: acked(way).count(id) == 1); b.did("t3_thread_send")
+            run("answer", id, "that", code=0, TINCAN_CONFIG=c); subprocess.run([go, "inbox"], env=run.environ(**at(r.grokbot)), capture_output=True); replies(id, "that it is"); until("the answer to be read", lambda: acked(way).count(id) == 2); b.keeps(b.routes, lambda d: d["routes"][id].get("delivered_gen") == 2); run.log.pop(); b.calls()
+        # An answer without a result says nothing of whether T3 Code took it. What it will never take is not sent again.
+        ends = ["t-" + c for c in ENDS]; ids = {t: asks("to " + t, b.own if t == "t-empty" else beside, t) for t in ("t-empty", *ends)}; subprocess.run([go, "inbox"], env=run.environ(**at(r.grokbot)), capture_output=True); [replies(id, "for " + t) for t, id in ids.items()]
+        until("the empty answer's reply to be read", lambda: ids["t-empty"] in acked(b.way)); kept = lambda: json.load(open(b.routes))["routes"]; until("each to be given up", lambda: all(kept()[ids[t]].get("undeliverable") for t in ends)); run.note("given up", [kept()[ids[t]]["undeliverable_reason"] for t in ends]); run.note("sent", sorted((c[1]["threadId"], c[1]["message"]) for c in t3.asked() if c[0] == "t3_thread_send")); b.end()
         # Whoever still waits takes its reply itself.
         b.way.change = lambda method, path, body, status, v: (status, v); b.begin().ready(); id = asks("still here", b.own, "t-ok"); subprocess.run([go, "inbox"], env=run.environ(**at(r.grokbot)), capture_output=True); replies(id, "at once"); run("get", id, code=0, TINCAN_CONFIG=b.own, T3CODE_THREAD_ID="t-ok"); time.sleep(7); b.calls(); b.end()
 
@@ -806,6 +818,8 @@ def renewing(run):
         signed_in(run, t3, **end); b.begin("--notify-expiry", "grokbot").ready(); logged("rotated"); time.sleep(3.5); run.note("asked to renew", [(*c[:5], sorted(urllib.parse.parse_qsl(c[5]))) for c in t3.calls if c[1] == "/token"]); t3.asked(); b.answered(b.ask("status idle")); tokens(); saved(run, auth); b.end()
         for said in ((400, {"error": "invalid_grant", "error_description": "secret-refresh secret-token"}, "application/json"), {"token_type": "x"}, (302, "", "text/plain", {"Location": "/else"}), "no"):
             t3.say["/token"] = said; signed_in(run, t3, **end); run.write(b.state, {}); b.begin("--notify-expiry", " grokbot ").ready(); logged("attempt failed"); b.inbox("grokbot"); run.note("asked to renew", len([c for c in t3.calls if c[1] == "/token"])); b.answered(b.ask("status idle")); tokens(); b.keeps(b.state, lambda d: d.get("last_expiry_alert_date")); b.end()
+        # Without a new refresh token the old one stays.
+        t3.say["/token"] = {"access_token": "renewed-token", "expires_in": 2592000}; signed_in(run, t3, **end); run.write(b.state, {}); b.begin().ready(); logged("rotated"); b.end(); saved(run, auth)
         # Told once a day, with the time that is left.
         signed_in(run, t3, expires_at=moment(3.51)); b.begin("--notify-expiry", "grokbot").ready(); time.sleep(1); b.notes(); b.end()
         for days in (3.51, -2, 6): signed_in(run, t3, expires_at=moment(days)); run.write(b.state, {}); b.begin("--notify-expiry", "grokbot").ready(); b.inbox("grokbot") if days < 5 else time.sleep(1); b.end()
@@ -831,6 +845,7 @@ def played(case, binary):
 bad = 0
 only = sys.argv[4:]
 cases = [case for case in [routes_cli, routes_mcp, together, watching, looking, signing_in, approving, wiring, checking, starting, launching, steering, refusing, guests, guest_threads, telling, late, over_https, proxied, renewing] if not only or case.__name__ in only]
+if len(cases) < len(set(only)): raise SystemExit("there is no such case")
 # Each has a home and a relay of its own, so they need not wait for each other.
 with concurrent.futures.ThreadPoolExecutor(8) as pool: ran = [(case, [pool.submit(played, case, binary) for binary in (go, other)]) for case in cases]
 for case, runs in ran:

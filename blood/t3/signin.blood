@@ -88,10 +88,6 @@ fn save_ceiling(path: str, token: str, ceiling: str) -> bool needs { std.sys.Fs,
     true
 }
 
-/// The nanoseconds a time in a sign-in stands for, or `.None` when it is not
-/// set.
-fn set_time(text: str) -> Option<i64> { if text == "" || text.starts_with("0001-") { .None } else { tincan.moment(text) } }
-
 /// Where T3 Code keeps its files.
 fn t3_home(given: str) -> str needs { std.sys.Env } {
     if tincan.trim_space(given) != "" { return tincan.expand_home(given) catch { tincan.NeedsGo { .. } => given.clone() } }

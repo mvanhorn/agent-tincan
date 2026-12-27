@@ -67,11 +67,18 @@ const RELAY_INFO_NS: i64 = 86_400_000_000_000
 
 /// Loads the config, or fails `NeedsGo` when the relay is one this program
 /// cannot reach itself: none configured, https, or behind a proxy.
-fn load_config() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { NeedsGo } {
-    for name in ["TINCAN_PROXY", "HTTP_PROXY", "http_proxy"] {
-        if env_or(name) != "" { fail NeedsGo {} }
-    }
-    read_config(config_path()?, env_or("TINCAN_RELAY"))?
+fn load_config() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { NeedsGo } { load_config_at(config_path()?)? }
+
+/// `load_config` for the config at `path`.
+fn load_config_at(path: str) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { NeedsGo } {
+    if names_proxy() { fail NeedsGo {} }
+    read_config(path, env_or("TINCAN_RELAY"))?
+}
+
+/// Whether the environment names a proxy for the relay.
+fn names_proxy() -> bool needs { std.sys.Env } {
+    for name in ["TINCAN_PROXY", "HTTP_PROXY", "http_proxy"] { if env_or(name) != "" { return true } }
+    false
 }
 
 const CONFIG_KEYS: [str; 7] = ["relay", "proxy", "agent", "relay_key", "relay_urls", "relay_info_at", "proxy_credentials_from_env"]
