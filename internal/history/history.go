@@ -231,6 +231,14 @@ type Options struct {
 	// Whole reads a ModeConversation result whole, past
 	// MaxConversationMessages: a pass packs the whole chat into its seed.
 	Whole bool
+	// Offset and Archived pick which of ChatGPT's conversations List
+	// lists: Offset skips that many of the newest, and Archived lists the
+	// archived ones instead. Paged keeps a page to exactly the count
+	// conversations at Offset, so that pages never overlap; left out ones
+	// make it shorter. Other sources ignore them.
+	Paged    bool
+	Offset   int
+	Archived bool
 }
 
 // Limit says why a page may be missing conversations.

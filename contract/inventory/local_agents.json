@@ -26,6 +26,7 @@
     ],
     "history": [
       "all",
+      "archived",
       "days",
       "id",
       "images-dir",
@@ -33,6 +34,7 @@
       "latest",
       "list",
       "max",
+      "offset",
       "search"
     ],
     "history install": [

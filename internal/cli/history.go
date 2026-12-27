@@ -67,8 +67,8 @@ func historyReader(source string) (history.Reader, error) {
 }
 
 func historyCmd() *cobra.Command {
-	var list, days, maxConvs int
-	var all, latest, asJSON bool
+	var list, offset, days, maxConvs int
+	var all, latest, asJSON, archived bool
 	var search, id, imagesDir string
 	cmd := &cobra.Command{
 		Use:   "history <chatgpt|claude-ai|grok|gemini|copilot|codex|claude-code|grok-cli|cursor-cli|cursor-ide|copilot-cli|gemini-cli|opencode>",
@@ -98,6 +98,11 @@ func historyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if cmd.Flags().Changed("offset") || archived {
+				if err := checkListPage(r.Source(), cmd.Flags().Changed("list"), list, offset); err != nil {
+					return err
+				}
+			}
 			window, err := windowFlags(cmd, days, maxConvs)
 			if err != nil {
 				return err
@@ -108,6 +113,7 @@ func historyCmd() *cobra.Command {
 				if list <= 0 || list > 200 {
 					return errors.New("--list must be between 1 and 200")
 				}
+				opts.Paged, opts.Offset, opts.Archived = cmd.Flags().Changed("offset"), offset, archived
 				page, err = r.List(cmd.Context(), list, opts)
 			} else {
 				q := history.Query{Source: r.Source(), Mode: history.ModeLatest, WantImages: imagesDir != ""}
@@ -146,6 +152,8 @@ func historyCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().IntVar(&list, "list", 20, "list the N most recent conversations with their working directory")
+	cmd.Flags().IntVar(&offset, "offset", 0, "with chatgpt --list, skip this many of the newest conversations")
+	cmd.Flags().BoolVar(&archived, "archived", false, "with chatgpt --list, list the archived conversations instead")
 	cmd.Flags().BoolVar(&all, "all", false, "include unattended runs (codex exec, Claude Code SDK, CLI wakes) and the web agents' chats")
 	cmd.Flags().BoolVar(&latest, "latest", false, "show the latest prompt and its reply (default)")
 	cmd.Flags().StringVar(&search, "search", "", "find recent conversations whose title or a prompt contains every word")
@@ -156,6 +164,22 @@ func historyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&imagesDir, "images-dir", "", "save the selected turn's images here (created 0700, files 0600)")
 	cmd.AddCommand(historyInstallCmd(), historyNativeHostCmd(), historyServeCmd())
 	return cmd
+}
+
+// checkListPage checks --offset and --archived: only ChatGPT's list takes
+// them. One request reads at most MaxListCount conversations, so a larger
+// --list next to them is refused: a caller stepping --offset by it would
+// skip the rest unseen.
+func checkListPage(source history.Source, listing bool, list, offset int) error {
+	switch {
+	case source != history.SourceChatGPT || !listing:
+		return errors.New("--offset and --archived work only with chatgpt --list")
+	case offset < 0 || offset > history.MaxListOffset:
+		return fmt.Errorf("--offset must be between 0 and %d", history.MaxListOffset)
+	case list > history.MaxListCount:
+		return fmt.Errorf("--list must be between 1 and %d with --offset or --archived", history.MaxListCount)
+	}
+	return nil
 }
 
 // windowFlags is the owner window from --days and --max. Only flags that
@@ -176,6 +200,9 @@ func limitNote(page history.Page, source history.Source, listing bool) string {
 	const prefix = "tincan history: results may be incomplete: "
 	switch page.Limited {
 	case history.LimitCount:
+		if listing && source == history.SourceChatGPT {
+			return fmt.Sprintf(prefix+"at most %d conversations are listed at a time (use --offset for older ones).", history.MaxListCount)
+		}
 		if listing {
 			return fmt.Sprintf(prefix+"only the newest %d conversations could be listed.", history.MaxListCount)
 		}
