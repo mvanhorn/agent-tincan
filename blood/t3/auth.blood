@@ -49,10 +49,15 @@ fn check_signin(s: Server) -> std.json.Value needs { Wire } fails { Trouble } { 
 fn approve(g: tincan.Given, origin: str) -> Signin needs { tincan.Main } fails { Trouble } {
     let host = tincan.trim_space(tincan.value(g, "listen-host"))
     let away = tincan.on(g, "remote-approve")
-    if away && host == "" { host = tailnet_address() catch { e => fail plain("--remote-approve needs a Tailscale IPv4 address (${e.text}); pass --listen-host <ip> explicitly") } }
-    sign_in(origin, host) { page =>
+    sign_in(origin, host) { page, back =>
         tincan.say("Open this URL to approve Agent Tincan in T3 Code (pick Full access for unattended threads):\n  $page\n")
-        if host != "" && origin.starts_with("http://") {
+        // T3 Code refuses a way back that is neither https nor on loopback, so
+        // ssh carries the port to a browser on another computer.
+        if away && (host == "" || is_loopback(host)) {
+            let here = tailnet_address() catch { _ => "<this machine>" }
+            tincan.say("To approve from another computer, first run this there and leave it running until you have approved:\n  ssh -N -L $back:$back $here\n")
+        }
+        if (away || host != "") && origin.starts_with("http://") {
             tincan.say("Note: T3 Code is listening on loopback ($origin). If approving from another device on Tailscale, open T3 over Tailscale Serve (--t3-url https://<host>) or open the URL on this Mac.\n")
         }
         let code = pairing_code()

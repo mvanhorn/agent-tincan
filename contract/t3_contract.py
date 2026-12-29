@@ -382,7 +382,7 @@ def signing_in(run):
 
 def approving(run):
     "t3 auth in a browser, which this plays, and every way that can end."
-    own = run.config(run.t3 + "/t3.json", "http://127.0.0.1:1", "t3"); auth = run.t3 + "/t3-auth.json"; run.stand_in(run.home + "/bin/tailscale", "#!/bin/sh\necho nothing\necho ' 127.0.0.1'\n")
+    own = run.config(run.t3 + "/t3.json", "http://127.0.0.1:1", "t3"); auth = run.t3 + "/t3-auth.json"; run.stand_in(run.home + "/bin/tailscale", "#!/bin/sh\necho nothing\necho ' 100.64.0.7'\n")
     with T3() as t3:
         resource, server, register, token = "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server", "/register", "/token?x=1"
         ends = {"authorization_endpoint": t3.url + "/authorize?a=1&a=2&b=c%20d", "token_endpoint": t3.url + token, "registration_endpoint": t3.url + register}

@@ -144,8 +144,9 @@ and fail non-zero instead of saving a Supervised-clamped token.
 
 When T3 Code is installed locally, tincan also mints a fresh one-time sign-in
 code beside the approval URL in case your browser asks to pair first. Pass
---remote-approve (or --listen-host <tailscale-ip>) to bind the OAuth callback
-listener to your Tailscale IPv4 address for approving from another device.
+--remote-approve to approve from another computer: T3 Code takes a plain http
+callback on loopback only, so tincan prints the ssh command that forwards the
+callback port from that computer to this one.
 
 For headless machines where you already have a bearer token file (mode 0600),
 pass --token-file <path>. Note that T3 CLI-issued mcp-client tokens are clamped
@@ -185,13 +186,6 @@ to approval-required (Supervised); use browser OAuth for Full access.`,
 				}
 			} else {
 				cbHost := strings.TrimSpace(listenHost)
-				if remoteApprove && cbHost == "" {
-					tsIP, err := detectTailscaleIPv4(cmd.Context())
-					if err != nil {
-						return fmt.Errorf("--remote-approve needs a Tailscale IPv4 address (%w); pass --listen-host <ip> explicitly", err)
-					}
-					cbHost = tsIP
-				}
 				var openFn func(string) error
 				if !noBrowser && !remoteApprove {
 					openFn = openBrowser
@@ -203,7 +197,10 @@ to approval-required (Supervised); use browser OAuth for Full access.`,
 					OpenBrowser:  openFn,
 					PrintURL: func(u string) {
 						cmd.Printf("Open this URL to approve Agent Tincan in T3 Code (pick Full access for unattended threads):\n  %s\n", u)
-						if cbHost != "" && isLoopbackURL(origin) {
+						if remoteApprove {
+							cmd.Print(t3CallbackForwardHint(cmd.Context(), u))
+						}
+						if (remoteApprove || cbHost != "") && isLoopbackURL(origin) {
 							cmd.Printf("Note: T3 Code is listening on loopback (%s). If approving from another device on Tailscale, open T3 over Tailscale Serve (--t3-url https://<host>) or open the URL on this Mac.\n", origin)
 						}
 						if code := tryCreateLocalT3PairingCode(cmd.Context()); code != "" {
@@ -272,8 +269,8 @@ to approval-required (Supervised); use browser OAuth for Full access.`,
 	cmd.Flags().StringVar(&t3URL, "t3-url", "", "T3 Code server origin (default: discovered from ~/.t3/userdata/server-runtime.json)")
 	cmd.Flags().StringVar(&t3HomeFlag, "t3-home", "", "T3 Code data directory (default: $T3CODE_HOME, else ~/.t3)")
 	cmd.Flags().StringVar(&tokenFile, "token-file", "", "read an existing bearer token from a private 0600 file instead of running OAuth")
-	cmd.Flags().StringVar(&listenHost, "listen-host", "", "bind the OAuth callback listener to this host/IP instead of 127.0.0.1")
-	cmd.Flags().BoolVar(&remoteApprove, "remote-approve", false, "bind the OAuth callback listener to this machine's Tailscale IPv4 and skip opening a local browser")
+	cmd.Flags().StringVar(&listenHost, "listen-host", "", "bind the OAuth callback listener to this host/IP instead of 127.0.0.1 (T3 Code refuses a plain http callback that is not on loopback)")
+	cmd.Flags().BoolVar(&remoteApprove, "remote-approve", false, "approve from another computer: print the ssh command that forwards the OAuth callback port, and skip opening a local browser")
 	cmd.Flags().BoolVar(&noBrowser, "no-browser", false, "print the OAuth approval URL without opening a browser")
 	cmd.Flags().StringVar(&requireMode, "require-mode", "", "require T3 Code to grant at least this runtime-mode ceiling (full-access/yolo, auto, auto-accept-edits, approval-required)")
 	cmd.Flags().BoolVar(&fullAccess, "full-access", false, "require T3 Code to grant a full-access ceiling (shorthand for --require-mode full-access)")
@@ -1118,6 +1115,27 @@ func isLoopbackURL(raw string) bool {
 	}
 	ip := net.ParseIP(h)
 	return ip != nil && ip.IsLoopback()
+}
+
+// t3CallbackForwardHint says how a browser on another computer reaches the
+// OAuth callback of the approval page authURL. T3 Code refuses a redirect that
+// is neither https nor on loopback, so the listener stays on loopback here and
+// ssh carries the port. It is "" when the callback is not on loopback.
+func t3CallbackForwardHint(ctx context.Context, authURL string) string {
+	u, err := url.Parse(authURL)
+	if err != nil {
+		return ""
+	}
+	redirect := u.Query().Get("redirect_uri")
+	cb, err := url.Parse(redirect)
+	if err != nil || !isLoopbackURL(redirect) {
+		return ""
+	}
+	host, err := detectTailscaleIPv4(ctx)
+	if err != nil {
+		host = "<this machine>"
+	}
+	return fmt.Sprintf("To approve from another computer, first run this there and leave it running until you have approved:\n  ssh -N -L %s:%s %s\n", cb.Host, cb.Host, host)
 }
 
 func detectTailscaleIPv4(ctx context.Context) (string, error) {

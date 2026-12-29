@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -758,6 +759,90 @@ func TestT3AuthRequireFullAccessAndAutoRestart(t *testing.T) {
 	}
 	if restartCalls != 1 {
 		t.Fatalf("expected --no-restart not to restart service, got %d calls", restartCalls)
+	}
+}
+
+// T3 Code refuses a redirect that is neither https nor on loopback, so
+// --remote-approve keeps the callback on loopback and prints how to reach it.
+func TestT3AuthRemoteApproveKeepsCallbackOnLoopback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script as tailscale")
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "tailscale"), []byte("#!/bin/sh\necho 100.64.0.7\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("T3_ACP_MCP_NODE", "/bin/echo")
+	t.Setenv("T3_ACP_MCP_ENTRYPOINT", "Token: ABCD1234")
+
+	redirects := make(chan string, 1)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/.well-known/oauth-protected-resource/mcp":
+			_ = json.NewEncoder(w).Encode(map[string]any{"resource": srv.URL + "/mcp", "authorization_servers": []string{srv.URL}})
+		case "/.well-known/oauth-authorization-server":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"authorization_endpoint": srv.URL + "/authorize",
+				"token_endpoint":         srv.URL + "/token",
+				"registration_endpoint":  srv.URL + "/register",
+			})
+		case "/register":
+			var body struct {
+				RedirectURIs []string `json:"redirect_uris"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.RedirectURIs) != 1 {
+				http.Error(w, "bad registration", http.StatusBadRequest)
+				return
+			}
+			redirect := body.RedirectURIs[0]
+			if !strings.HasPrefix(redirect, "https://") && !isLoopbackURL(redirect) {
+				http.Error(w, "Redirect URIs must be https, or http on localhost, 127.0.0.1 or [::1]", http.StatusBadRequest)
+				return
+			}
+			redirects <- redirect
+			_ = json.NewEncoder(w).Encode(map[string]any{"client_id": "c"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "t3.json")
+	if err := client.SaveConfigTo(cfgPath, client.Config{Agent: "t3", Relay: "http://relay"}); err != nil {
+		t.Fatal(err)
+	}
+	cmd := t3AuthCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--config", cfgPath, "--t3-url", srv.URL, "--remote-approve", "--no-restart"})
+	done := make(chan error, 1)
+	go func() { done <- cmd.ExecuteContext(t.Context()) }()
+
+	var redirect string
+	select {
+	case redirect = <-redirects:
+	case err := <-done:
+		t.Fatalf("auth ended before T3 Code took the callback: %v\n%s", err, out.String())
+	}
+	// Deny it, which ends the command once it has printed what to do.
+	resp, err := http.Get(redirect + "?error=access_denied")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "access_denied") {
+		t.Fatalf("want the denial, got %v", err)
+	}
+	u, err := url.Parse(redirect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "ssh -N -L " + u.Host + ":" + u.Host + " 100.64.0.7\n"; !strings.Contains(out.String(), want) {
+		t.Fatalf("output lacks %q:\n%s", want, out.String())
 	}
 }
 
