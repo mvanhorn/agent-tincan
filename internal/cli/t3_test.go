@@ -765,6 +765,9 @@ func TestT3AuthRequireFullAccessAndAutoRestart(t *testing.T) {
 // T3 Code refuses a redirect that is neither https nor on loopback, so
 // --remote-approve keeps the callback on loopback and prints how to reach it.
 func TestT3AuthRemoteApproveKeepsCallbackOnLoopback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script as tailscale")
+	}
 	bin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(bin, "tailscale"), []byte("#!/bin/sh\necho 100.64.0.7\n"), 0o755); err != nil {
 		t.Fatal(err)
