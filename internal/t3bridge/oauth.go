@@ -347,7 +347,7 @@ func writePrivateAtomic(path string, data []byte) error {
 // OAuthOptions configures the interactive OAuth 2.1 PKCE login against T3 Code.
 type OAuthOptions struct {
 	Origin       string
-	CallbackHost string // default "127.0.0.1"; set to a Tailscale IP for remote/iPhone approval
+	CallbackHost string // default "127.0.0.1"; T3 Code refuses a plain http callback that is not on loopback
 	ClientName   string
 	Scopes       []string
 	OpenBrowser  func(string) error

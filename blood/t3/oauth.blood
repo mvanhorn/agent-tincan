@@ -64,8 +64,9 @@ fn ends_at(v: std.json.Value, now: i64) -> str {
     if n <= 0 || n > tincan.LAST_MOMENT / tincan.SECOND - now / tincan.SECOND { "" } else { std.time.format_rfc3339(std.time.Timestamp { ns: now + n * tincan.SECOND }) }
 }
 
-/// Signs in to the server at `origin`. `show` gets the page to approve it on.
-fn sign_in(origin: str, host: str, show: |str| -> ()) -> Signin needs { Wire, std.sys.Net } fails { Trouble } {
+/// Signs in to the server at `origin`. `show` gets the page to approve it on and
+/// the address the browser comes back to.
+fn sign_in(origin: str, host: str, show: |str, str| -> ()) -> Signin needs { Wire, std.sys.Net } fails { Trouble } {
     let resource = json_at("GET", "$origin/.well-known/oauth-protected-resource/mcp", [("Accept", "application/json")], "") catch { e => fail plain("discover T3 OAuth resource metadata: ${e.text}") }
     let other = tincan.texts(resource, "authorization_servers")
     let server = if !other.is_empty() && other[0] != "" { origin_of(other[0]) catch { e => fail plain("invalid T3 authorization server URL: ${e.text}") } } else { origin.clone() }
@@ -93,7 +94,7 @@ fn sign_in(origin: str, host: str, show: |str| -> ()) -> Signin needs { Wire, st
         show(approval_page(page, [
             ("response_type", "code"), ("client_id", client.clone()), ("redirect_uri", back.clone()), ("scope", "orchestration:read orchestration:operate"), ("state", state.clone()),
             ("code_challenge", std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(proof)), .UrlNoPad)), ("code_challenge_method", "S256"), ("resource", about_what.clone()),
-        ]))
+        ]), door.address.clone())
         let code = wait_for_code(door, state)?
         let v = token_from(tokens, [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", back), ("client_id", client.clone()), ("code_verifier", proof), ("resource", about_what)],
             "exchange T3 OAuth code", "T3 OAuth token exchange", "T3 OAuth token response", "T3 OAuth token response")?

@@ -38,7 +38,7 @@ This runs OAuth 2.1 PKCE (with a 15-minute approval window) against T3 Code's lo
 
 When T3 Code is installed locally, `tincan t3 auth` also runs T3's local `auth pairing create` command and prints a fresh sign-in code right below the approval URL in case your browser asks to pair first.
 
-To approve from another device on your tailnet (for example when T3 Code is exposed over Tailscale Serve), pass `--remote-approve` (auto-binds the OAuth callback listener to this machine's Tailscale IPv4 and skips opening a local browser) or `--listen-host <ip>`.
+To approve from another device on your tailnet (for example when T3 Code is exposed over Tailscale Serve), pass `--remote-approve`. T3 Code takes a plain http callback on loopback only, so the callback listener stays on `127.0.0.1`, no local browser opens, and `tincan` prints an `ssh -N -L ...` command. Run it on the computer with the browser, leave it running, then open the approval URL there. A phone cannot forward the port, so approve from a computer. `--listen-host <ip>` binds the listener elsewhere, but T3 Code refuses a plain http callback on any other address.
 
 For headless setups with an existing `0600` bearer token file, pass `--token-file <path>`. Note that T3 CLI-issued `mcp-client` tokens are clamped by T3 Code to `approval-required` (`Supervised`); use browser OAuth and pick `Full access` so dispatched threads run in normal mode.
 
