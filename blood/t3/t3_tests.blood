@@ -67,3 +67,64 @@ test "what a guest wrote" {
     assert guest_words("<<<GUEST a>>>\n x ") == "x"
     assert guest_words("status thr-1") == ""
 }
+
+/// Everything a bridge uses. Its relay and T3 Code are the canned answers of
+/// `http.Client.Stub`, so nothing goes out.
+bundle Canned = { Running, http.ClientStubCtrl }
+
+/// The relay takes what is said of an ask with `code`, and says it is `status`.
+fn relay_says(code: u16, status: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_get("/v1/capabilities", 200, "{\"needs_input\":true,\"progress\":true}")
+    http.ClientStubCtrl.on(.Get, .Prefix { prefix: "/v1/requests/" }, 200, "{\"request\":{\"id\":\"q1\"},\"status\":\"$status\"}")
+    http.ClientStubCtrl.on(.Post, .Prefix { prefix: "/v1/requests/" }, code, "{\"error\":\"request is not in a state that allows this\"}")
+    // The thread's run is over, and it has the question p1.
+    http.ClientStubCtrl.on_post("/mcp", 200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"structuredContent\":{\"thread\":{\"threadId\":\"t1\",\"latestRunId\":\"r1\"},\"items\":[{\"type\":\"assistant_message\",\"text\":\"Done.\"}],\"requestIds\":[\"p1\"]}}}")
+}
+
+/// Tells a new bridge, once for each of `says`, of the same event of thread t1,
+/// which the ask q1 started and the ask q2 watches. Returns what became of the
+/// event each time and what was left.
+fn told_of(kind: str, says: Vec<(u16, str)>) -> str needs { Canned } fails { Trouble, std.sys.IoError } {
+    let dir = std.test.TempDir.new_in("/tmp", "tincan-t3")?
+    defer std.test.TempDir.close(move dir)?
+    let at = Places { state: dir.join("t3-state.json")?, routes: dir.join("t3-routes.json")?, auth: dir.join("t3-auth.json")? }
+    update_state(at.state) { mut s =>
+        s.tasks.push(("q1", Task { id: "q1", from: "muse", thread: "t1" }))
+        add_watch(mut s, Watch { thread: "t1", notify: "muse", ask: "q2", once: true, events: [SETTLED.clone()] })
+    }?
+    let config = tincan.Config { relay: "http://127.0.0.1:1", agent: "t3", path: dir.join("t3.json")?, key: "", urls: [], fixed: false, stale: false }
+    let b = new_bridge(tincan.new_caller(config, "", "", 0), open_server("http://127.0.0.1:2", "x"), at, Usual { project: "", provider: "", model: "", mode: "" }, "")
+    let out = ""
+    for (code, status) in says {
+        relay_says(code, status)
+        out.push(if on_event(b, kind, tincan.json_value("{\"eventId\":\"e1\",\"data\":{\"threadId\":\"t1\",\"outcome\":\"completed\"}}")) { "over, " } else { "again, " })
+    }
+    close_bridge(move b)
+    let s = state_now(at.state)?
+    "$out${if s.tasks[0].1.done { "done" } else { "open" }}, ${s.watches.len()} watched"
+}
+
+test "a reply to an ask that is closed is not tried again" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for status in ["answered", "failed", "declined", "cancelled", "expired"] {
+            assert told_of(SETTLED, [(409, status.clone())])? == "over, done, 0 watched"
+            // The relay may still take a final reply where it takes no question.
+            assert told_of(NEEDS_INPUT, [(409, status.clone())])? == "over, open, 1 watched"
+        }
+    }
+}
+
+test "a reply that an open ask did not get is tried again" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        // Refused for now: it waits for an answer, or its claim ran out.
+        for status in ["needs_input", "claimed", "queued", "held", ""] {
+            assert told_of(SETTLED, [(409, status.clone())])? == "again, open, 1 watched"
+            assert told_of(NEEDS_INPUT, [(409, status.clone())])? == "again, open, 1 watched"
+        }
+        // A failure of the relay's says nothing of the ask.
+        assert told_of(SETTLED, [(500, "answered")])? == "again, open, 1 watched"
+        assert told_of(SETTLED, [(500, "claimed"), (409, "needs_input"), (200, "claimed")])? == "again, again, over, done, 0 watched"
+        assert told_of(NEEDS_INPUT, [(409, "queued"), (200, "claimed")])? == "again, over, open, 1 watched"
+    }
+}

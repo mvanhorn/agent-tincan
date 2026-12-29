@@ -103,9 +103,12 @@ fn on_settled(b: Bridge, st: State, m: Milestone, event: str) -> bool needs { Ru
     for t in asks {
         if t.ignore != "" && t.ignore == run { continue }
         answer(b, t.id, if gone == "" { r.summary(m.outcome, "") } else { gone.clone() }, status) catch { e => {
-            log(if gone == "" { "t3 bridge: reply to ask ${t.id} failed (will retry): ${e.text}" } else { "t3 bridge: reply gone thread for ask ${t.id} failed: ${e.text}" })
-            all = false
-            continue
+            if !is_closed(b, t.id, e) {
+                log(if gone == "" { "t3 bridge: reply to ask ${t.id} failed (will retry): ${e.text}" } else { "t3 bridge: reply gone thread for ask ${t.id} failed: ${e.text}" })
+                all = false
+                continue
+            }
+            log("t3 bridge: ask ${t.id} is already closed, so its reply is dropped: ${e.text}")
         } }
         task_done(b, t.id)
     }
@@ -117,9 +120,12 @@ fn on_settled(b: Bridge, st: State, m: Milestone, event: str) -> bool needs { Ru
         let text = if gone == "" { r.summary(m.outcome, w.note) } else { gone.clone() }
         if w.once && w.ask != "" {
             answer(b, w.ask, text, status) catch { e => {
-                if gone == "" { log("t3 bridge: reply to watch ask ${w.ask} failed (will retry): ${e.text}") }
-                all = false
-                continue
+                if !is_closed(b, w.ask, e) {
+                    if gone == "" { log("t3 bridge: reply to watch ask ${w.ask} failed (will retry): ${e.text}") }
+                    all = false
+                    continue
+                }
+                log("t3 bridge: watch ask ${w.ask} is already closed, so its watch is dropped: ${e.text}")
             } }
             done.push(watch_key(w))
             continue
@@ -155,15 +161,18 @@ fn on_needs_input(b: Bridge, st: State, m: Milestone, event: str) -> bool needs 
     let question = ""
     if asked { question = question_text(b.s, m.thread, id) catch { Trouble { .. } => "T3 thread ${m.thread} asked a question (request $id)." } }
     let all = true
+    // A closed ask is not told again, but only `on_settled` marks it done: the
+    // relay can still take a final reply where it refuses a question.
     for t in asks {
         let link = shown(m.thread, t.link)
         if asked {
             if t.question == id { continue }
-            answer(b, t.id, "T3 thread $link needs your answer:\n\n$question", "needs_input") catch { e => { log("t3 bridge: post needs_input for ${t.id} failed (will retry): ${e.text}"); all = false; continue } }
+            answer(b, t.id, "T3 thread $link needs your answer:\n\n$question", "needs_input") catch { e => { if is_closed(b, t.id, e) { continue }; log("t3 bridge: post needs_input for ${t.id} failed (will retry): ${e.text}"); all = false; continue } }
             change_task(b, t.id) { mut x => x.question = id.clone() }
         } else {
             if t.told { continue }
             progress(b, t.id, "T3 thread $link is paused waiting for the owner to approve a permission prompt directly in T3 Code (permission prompts are never approved over Agent Tincan).") catch { e => {
+                if is_closed(b, t.id, e) { continue }
                 log("t3 bridge: post permission notice for ${t.id} failed (will retry): ${e.text}")
                 all = false
                 continue

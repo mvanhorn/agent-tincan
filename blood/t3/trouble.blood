@@ -14,6 +14,8 @@ enum Kind {
     Auth,
     /// Only the Go program can do this. Nothing has been done or said yet.
     ForGo,
+    /// The relay refused it for the state the ask is in, which may pass.
+    WrongState,
 }
 
 fn plain(text: str) -> Trouble { Trouble { kind: .Plain, text: text.clone() } }

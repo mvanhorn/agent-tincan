@@ -85,6 +85,24 @@ fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(
 
 fn relay_words(b: Bridge, e: tincan.CallError) -> str { match e { .Refused { code, message, .. } => tincan.refusal_text(b.c, code, message), _ => tincan.call_error_text(e) } }
 
+/// Why the relay did not take what was said of an ask.
+fn refused_ask(b: Bridge, e: tincan.CallError) -> Trouble {
+    let state = match e { .Refused { code, .. } => code == 409, _ => false }
+    Trouble { kind: if state { .WrongState } else { .Plain }, text: relay_words(b, e) }
+}
+
+/// Whether the ask `id`, for which the relay refused something with `e`, is
+/// closed. The refusal alone does not say so: an ask that waits for its asker's
+/// answer, or whose claim ran out, is refused in the same way and is still open.
+fn is_closed(b: Bridge, id: str, e: Trouble) -> bool needs { Running } {
+    if e.kind != .WrongState { return false }
+    let a = tincan.relay_call(b.c, "GET", "/v1/requests/${tincan.path_id(id)}?wait=0", "", tincan.API_TIMEOUT_MS) catch { _ => return false }
+    is_end(tincan.field(a.body, "status"))
+}
+
+/// Whether an ask with this status is over.
+fn is_end(status: str) -> bool { ["answered", "failed", "declined", "cancelled", "expired"].to_vec().contains(status) }
+
 /// Answers an ask of a teammate's.
 fn answer(b: Bridge, id: str, text: str, status: str) needs { Running } fails { Trouble } {
     if status == "needs_input" {
@@ -94,7 +112,7 @@ fn answer(b: Bridge, id: str, text: str, status: str) needs { Running } fails { 
     let m = members()
     m.always("body", text)
     m.always("status", status)
-    let _ = tincan.relay_call(b.c, "POST", "/v1/requests/${tincan.path_id(id)}/reply", m.done(), tincan.API_TIMEOUT_MS) catch { e => fail plain(relay_words(b, e)) }
+    let _ = tincan.relay_call(b.c, "POST", "/v1/requests/${tincan.path_id(id)}/reply", m.done(), tincan.API_TIMEOUT_MS) catch { e => fail refused_ask(b, e) }
 }
 
 /// `answer`, for an ask that is not tried again.
@@ -104,7 +122,7 @@ fn say_once(b: Bridge, id: str, text: str, status: str) needs { Running } { let 
 fn progress(b: Bridge, id: str, text: str) needs { Running } fails { Trouble } {
     let can = tincan.relay_call(b.c, "GET", "/v1/capabilities", "", tincan.API_TIMEOUT_MS) catch { e => fail plain("check relay capabilities: ${relay_words(b, e)}") }
     if !tincan.flag(can.body, "progress") { fail plain("this relay does not support progress notes (upgrade the relay)") }
-    let _ = tincan.tell_relay(b.c, "POST", "/v1/requests/${tincan.path_id(id)}/progress", tincan.object([("note", std.json.encode(text))]), tincan.API_TIMEOUT_MS) catch { e => fail plain(relay_words(b, e)) }
+    let _ = tincan.tell_relay(b.c, "POST", "/v1/requests/${tincan.path_id(id)}/progress", tincan.object([("note", std.json.encode(text))]), tincan.API_TIMEOUT_MS) catch { e => fail refused_ask(b, e) }
 }
 
 /// Sends a teammate something of the bridge's own, whose replies go nowhere.

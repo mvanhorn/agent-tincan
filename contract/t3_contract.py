@@ -741,6 +741,24 @@ def telling(run):
         b.begin().ready(); b.answered(lost, by="instinct"); b.answered(gone, by="instinct"); b.keeps(b.state, lambda d: d["asks"][lost].get("done") and gone not in d["asks"]); run.note("sent", sorted(scrub(json.dumps(c[1], sort_keys=True), run.home) for c in t3.asked() if c[0] == "t3_thread_send")); b.end()
 
 
+def closing(run):
+    "A reply to an ask that is closed is given up, and one to an ask that is still open is not. Go tries both again, so it has no part in this."
+    if run.is_go: return
+    with Relay() as r, T3() as t3:
+        b = Bridge(run, r, t3); b.begins = "running"; b.begin().ready(); kept = lambda: json.load(open(b.state)); noted = lambda text: until("a note of " + text, lambda: any(text in t[1] for t in b.way.told))
+        refused = lambda id: [t for t in b.way.told if t[0].endswith(f"/{id}/reply") and t[2] == 409]
+        # Someone else answers it while its thread is at work.
+        id = b.ask("take long"); noted("Started"); until("the ask to be kept", lambda: id in kept().get("asks", {}))
+        urllib.request.urlopen(urllib.request.Request(f"{r.muse}/v1/requests/{id}/reply", json.dumps({"body": "By hand.", "status": "answered"}).encode(), {"Content-Type": "application/json"}))
+        b.thread("thr-1", said="Too late."); t3.tell("thread.run_settled", "c1", threadId="thr-1", outcome="completed"); until("the ask to be let go", lambda: kept()["asks"][id].get("done")); until("the cursor", lambda: kept()["cursors"].get("thread.run_settled") == "after-c1")
+        time.sleep(4); assert len(refused(id)) == 1, refused(id); assert b.about(id)["reply"]["body"] == "By hand."
+        # The thread asks something and goes on without the answer: the relay takes no reply until the asker gives it.
+        id = b.ask("ask me"); b.did("t3_thread_launch", 2); until("the ask to be kept", lambda: id in kept()["asks"]); t3.say["t3_pending_request"] = lambda a: {"requestIds": ["q1"]} if a["action"] == "list" else {"questions": [{"question": "Which?"}]}
+        t3.tell("thread.needs_input", "c2", threadId="thr-2", requestId="q1"); until("the question", lambda: b.about(id)["status"] == "needs_input"); t3.say["t3_pending_request"] = {"requestIds": []}
+        b.thread("thr-2", said="Went on."); t3.tell("thread.run_settled", "c3", threadId="thr-2", outcome="completed"); until("two refusals", lambda: len(refused(id)) > 1); assert not kept()["asks"][id].get("done") and kept()["cursors"]["thread.run_settled"] == "after-c1"
+        t3.say["t3_thread_send"] = {}; run("answer", id, "that one", code=0, **at(r.grokbot)); v = until("the answer", lambda: (v := b.about(id)) and v["status"] == "answered" and v); assert "Went on." in v["reply"]["body"], v; until("the cursor", lambda: kept()["cursors"]["thread.run_settled"] == "after-c3"); b.end(); run.log.clear()
+
+
 ENDS = "forbidden access_denied invalid_params invalid_input validation_failed permission_denied".split()
 def late(run):
     "A reply nobody waits for any more goes into the thread that asked, once."
@@ -844,7 +862,7 @@ def played(case, binary):
 
 bad = 0
 only = sys.argv[4:]
-cases = [case for case in [routes_cli, routes_mcp, together, watching, looking, signing_in, approving, wiring, checking, starting, launching, steering, refusing, guests, guest_threads, telling, late, over_https, proxied, renewing] if not only or case.__name__ in only]
+cases = [case for case in [routes_cli, routes_mcp, together, watching, looking, signing_in, approving, wiring, checking, starting, launching, steering, refusing, guests, guest_threads, telling, closing, late, over_https, proxied, renewing] if not only or case.__name__ in only]
 if len(cases) < len(set(only)): raise SystemExit("there is no such case")
 # Each has a home and a relay of its own, so they need not wait for each other.
 with concurrent.futures.ThreadPoolExecutor(8) as pool: ran = [(case, [pool.submit(played, case, binary) for binary in (go, other)]) for case in cases]

@@ -239,7 +239,7 @@ fn bring_others_replies(b: Bridge) needs { Running } {
         let .Some(route) = now else { continue }
         if route.done || r.is_fresh() { continue }
         r.id = w.id.clone()
-        let over = ["answered", "failed", "declined", "cancelled", "expired"].to_vec().contains(r.status)
+        let over = is_end(r.status)
         if route.delivered >= r.turn() {
             mark_others_read(path, r)
             if over { note_delivered(b, r, true) }
