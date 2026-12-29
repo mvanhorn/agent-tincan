@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -47,6 +48,7 @@ type RelayClient interface {
 	SetSession(session string)
 	Poll(ctx context.Context, hold time.Duration) (client.Inbox, error)
 	Claim(ctx context.Context, id string) (envelope.Request, error)
+	Get(ctx context.Context, id string, wait time.Duration) (client.Result, error)
 	Progress(ctx context.Context, id, note string) error
 	Reply(ctx context.Context, id, body string, status envelope.Status) (envelope.Reply, error)
 	Send(ctx context.Context, to, body string, kind envelope.Kind, parent string, urgent bool) (envelope.Request, error)
@@ -1108,6 +1110,9 @@ func (b *Bridge) onThreadSettledLocked(ctx context.Context, snap StateData, m Mi
 		allOK := true
 		for _, ask := range matchingAsks {
 			if _, rErr := b.cfg.Relay.Reply(ctx, ask.RequestID, goneMsg, envelope.StatusFailed); rErr != nil {
+				if b.dropClosedRequest(ctx, ask.RequestID, rErr) {
+					continue
+				}
 				b.cfg.Logger.Printf("t3 bridge: reply gone thread for ask %s failed: %v", ask.RequestID, rErr)
 				allOK = false
 				continue
@@ -1121,6 +1126,10 @@ func (b *Bridge) onThreadSettledLocked(ctx context.Context, snap StateData, m Mi
 			}
 			if w.OneShot && w.RequestID != "" {
 				if _, rErr := b.cfg.Relay.Reply(ctx, w.RequestID, goneMsg, envelope.StatusFailed); rErr != nil {
+					if b.isRequestClosed(ctx, w.RequestID, rErr) {
+						consumed[w.Key()] = struct{}{}
+						continue
+					}
 					allOK = false
 					continue
 				}
@@ -1154,6 +1163,9 @@ func (b *Bridge) onThreadSettledLocked(ctx context.Context, snap StateData, m Mi
 			body = fmt.Sprintf("T3 thread %s finished (%s).", threadDisplay(m.ThreadID, ask.Link), m.Outcome)
 		}
 		if _, err := b.cfg.Relay.Reply(ctx, ask.RequestID, body, status); err != nil {
+			if b.dropClosedRequest(ctx, ask.RequestID, err) {
+				continue
+			}
 			b.cfg.Logger.Printf("t3 bridge: reply to ask %s failed (will retry): %v", ask.RequestID, err)
 			allOK = false
 			continue
@@ -1180,6 +1192,11 @@ func (b *Bridge) onThreadSettledLocked(ctx context.Context, snap StateData, m Mi
 		body := formatSettledSummary(tr, m.Outcome, w.Note)
 		if w.OneShot && w.RequestID != "" {
 			if _, err := b.cfg.Relay.Reply(ctx, w.RequestID, body, status); err != nil {
+				if b.isRequestClosed(ctx, w.RequestID, err) {
+					b.cfg.Logger.Printf("t3 bridge: watch ask %s is already closed on the relay; dropping the watch: %v", w.RequestID, err)
+					consumed[w.Key()] = struct{}{}
+					continue
+				}
 				b.cfg.Logger.Printf("t3 bridge: reply to watch ask %s failed (will retry): %v", w.RequestID, err)
 				allOK = false
 				continue
@@ -1271,6 +1288,12 @@ func (b *Bridge) onThreadNeedsInputLocked(ctx context.Context, snap StateData, m
 			}
 			body := fmt.Sprintf("T3 thread %s needs your answer:\n\n%s", link, questionBody)
 			if _, err := b.cfg.Relay.Reply(ctx, ask.RequestID, body, envelope.StatusNeedsInput); err != nil {
+				if b.isRequestClosed(ctx, ask.RequestID, err) {
+					// Drop the question, not the ask: one closed with only an
+					// acknowledgment still takes the final reply.
+					b.cfg.Logger.Printf("t3 bridge: ask %s is already closed on the relay; not retrying the question: %v", ask.RequestID, err)
+					continue
+				}
 				b.cfg.Logger.Printf("t3 bridge: post needs_input for %s failed (will retry): %v", ask.RequestID, err)
 				allOK = false
 				continue
@@ -1290,6 +1313,10 @@ func (b *Bridge) onThreadNeedsInputLocked(ctx context.Context, snap StateData, m
 			}
 			note := fmt.Sprintf("T3 thread %s is paused waiting for the owner to approve a permission prompt directly in T3 Code (permission prompts are never approved over Agent Tincan).", link)
 			if err := b.cfg.Relay.Progress(ctx, ask.RequestID, note); err != nil {
+				if b.isRequestClosed(ctx, ask.RequestID, err) {
+					b.cfg.Logger.Printf("t3 bridge: ask %s is already closed on the relay; not retrying the permission notice: %v", ask.RequestID, err)
+					continue
+				}
 				b.cfg.Logger.Printf("t3 bridge: post permission notice for %s failed (will retry): %v", ask.RequestID, err)
 				allOK = false
 				continue
@@ -1663,6 +1690,42 @@ func watchWantsEvent(w ThreadWatch, ev string) bool {
 		return true
 	}
 	return slices.Contains(w.Events, ev)
+}
+
+// isRequestClosed reports whether a reply or progress note to reqID failed with
+// err because the request is over: answered by someone else, expired,
+// cancelled, withdrawn or moved to another agent. The relay will refuse every
+// one after it, so retrying only spins.
+//
+// A 409 alone does not prove that. The relay also answers 409 while the
+// request is open: to a question when the claim's lease has run out, and to
+// any reply while an earlier question waits for its answer. Those replies
+// succeed later, so the relay is asked for the request's state, and anything
+// but a clear "closed" is retried.
+func (b *Bridge) isRequestClosed(ctx context.Context, reqID string, err error) bool {
+	if !client.IsStatus(err, http.StatusConflict) && !client.IsStatus(err, http.StatusNotFound) {
+		return false
+	}
+	res, getErr := b.cfg.Relay.Get(ctx, reqID, 0)
+	if getErr == nil {
+		return res.Done()
+	}
+	// The relay's own answer, not a 404 from a proxy or an unknown route.
+	apiErr, ok := errors.AsType[*client.APIError](getErr)
+	return ok && apiErr.Code == http.StatusNotFound && strings.Contains(apiErr.Message, "request not found")
+}
+
+// dropClosedRequest marks reqID done when the relay refused its final reply
+// because it is closed, logging once, and reports whether it did. Callers then
+// move on instead of failing the event, which would replay it and retry the
+// reply forever.
+func (b *Bridge) dropClosedRequest(ctx context.Context, reqID string, err error) bool {
+	if !b.isRequestClosed(ctx, reqID, err) {
+		return false
+	}
+	b.cfg.Logger.Printf("t3 bridge: ask %s is already closed on the relay; not retrying the reply: %v", reqID, err)
+	b.markAskDone(reqID)
+	return true
 }
 
 func isThreadGoneError(err error) bool {
