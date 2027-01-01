@@ -19,7 +19,7 @@ on:
         description: names this run for the one who asked for it
 
 env:
-  BLOOD_VERSION: 0.0.27
+  BLOOD_VERSION: 0.0.29
   BLOOD_PKG_CACHE: ${{ github.workspace }}/.blood-pkgs
 
 jobs:
@@ -34,15 +34,15 @@ jobs:
           - os: ubuntu-24.04
             platform: linux_amd64
             archive: linux-x86_64
-            sha256: cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
+            sha256: 9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083
           - os: ubuntu-24.04-arm
             platform: linux_arm64
             archive: linux-arm64
-            sha256: ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8
+            sha256: 7d89c373b932ae318c022644e7101fa9a2cd792ff293e76012c19abcc5b51025
           - os: macos-15
             platform: darwin_arm64
             archive: macos-arm64
-            sha256: cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a
+            sha256: f9d08c66232ecf20ac9b57653e9556fd1f21e956e72cae2ba7cf829e303e7e86
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
