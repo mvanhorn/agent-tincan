@@ -119,16 +119,11 @@ fn oops(d: Done) -> End { End { code: 1, error: d.text.clone() } }
 
 /// Whether what this program was given as `raw` is a terminal: 1 is standard
 /// output and 2 standard error.
-fn to_terminal(raw: i32) -> bool needs { std.sys.Fs } {
-    let fd = std.os.from_raw(raw)
-    let st = try std.sys.Fs.stat_fd(fd)
-    let _ = std.os.into_raw(move fd)
-    if st is .Ok(s) { s.mode.to_u64() / 4096 == 2 } else { false }
-}
+fn to_terminal(raw: i32) -> bool needs { std.sys.Stdio } { std.sys.Stdio.is_tty(raw) }
 
 /// Prints a command's text. On a terminal teammates' text is data, so what
 /// could drive the terminal is left out. Anything else gets it as it is.
-fn say(text: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+fn say(text: str) needs { std.sys.Stdio, std.sys.Process } {
     say_raw(std.bytes.of_str(if to_terminal(1) { plain_lines(text) } else { text.clone() }))
 }
 
@@ -144,7 +139,7 @@ fn plain_lines(text: str) -> str {
 }
 
 /// Prints a line to standard error, which can quote the relay, as `say` does.
-fn complain(text: str) needs { std.sys.Stdio, std.sys.Fs } {
+fn complain(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(if to_terminal(2) { plain_lines(text) } else { text.clone() })
 }
 
@@ -287,7 +282,7 @@ fn tool_command(c: Caller, name: str, g: Given) -> End needs { Work } fails { To
 }
 
 /// A tool's result as a command's, its text on a line of its own.
-fn tool_end(d: Done) -> End needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+fn tool_end(d: Done) -> End needs { std.sys.Stdio, std.sys.Process } {
     if d.is_error { return oops(d) }
     say(if d.text.ends_with("\n") { d.text.clone() } else { "${d.text}\n" })
     ok()
@@ -317,7 +312,7 @@ fn say_result(res: std.json.Value, target: std.json.Value) -> End needs { std.sy
     End { code, error: "" }
 }
 
-fn say_group(g: Group, json: bool, notify: bool) -> End needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn say_group(g: Group, json: bool, notify: bool) -> End needs { std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     let code = group_code(g)
     let shown = g.clone()
     if notify { code = if has_failed(g) { 1 } else { 0 }; shown.outcome = if code == 1 { "failed" } else { "sent" } }
